@@ -20,6 +20,8 @@ use crate::a11y::roles;
 #[doc(hidden)] pub mod actions;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
 #[doc(hidden)] pub mod focus;
+#[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
+#[doc(hidden)] pub mod hook;
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod patch;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -66,6 +68,7 @@ struct FrameStamp {
     is_page: bool,
     #[doc(hidden)] pub web_automation: bool,
     web_focus_default: bool,
+    labelled_buttons_keep_text: bool,
     #[doc(hidden)] pub has_portal: bool,
     scroll_digest: u64,
     positioned_digest: u64,
@@ -203,6 +206,7 @@ impl MirrorAriaFlags {
     #[doc(hidden)] pub const READ_ONLY: u8 = 1 << 3;
     #[doc(hidden)] pub const INVALID: u8 = 1 << 4;
     #[doc(hidden)] pub const MODAL: u8 = 1 << 5;
+    #[doc(hidden)] pub const PLACEHOLDER_HTML_ONLY: u8 = 1 << 6;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -306,6 +310,18 @@ impl MirrorAria {
         self.flags.set(MirrorAriaFlags::MODAL, on);
     }
 
+    /// Whether `placeholder` applies only to the HTML `placeholder` attribute of an automation
+    /// input (non-textbox role where `aria-placeholder` is not permitted).
+    #[inline]
+    #[doc(hidden)] pub const fn placeholder_html_only(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::PLACEHOLDER_HTML_ONLY)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_placeholder_html_only(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::PLACEHOLDER_HTML_ONLY, on);
+    }
+
     #[inline]
     #[doc(hidden)] pub const fn sorted_aria(&self) -> Option<&'static str> {
         match self.sorted {
@@ -348,6 +364,8 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
     /// Explicit per-span BCP 47 language override (`SpanStyle::lang`), when differing from the
     /// enclosing item's language.
     pub lang: Option<crate::text::Language>,
+    /// Whether this run is inside a semantic `mark` highlight (`TextHighlight::mark(true)`).
+    pub mark: bool,
     /// Shaped glyph advance in zoomed CSS pixels for an inline calibrated line run.
     pub shaped_width: Option<f32>,
     /// Remaining width in zoomed CSS pixels to the wrap boundary after a soft-wrapped inline line.
@@ -360,11 +378,11 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 impl A11yRun {
     #[doc(hidden)] pub fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None, sep_before: false }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, mark: false, shaped_width: None, soft_wrap_slack: None, sep_before: false }
     }
 
     #[doc(hidden)] pub fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none() && !self.mark
             && self.shaped_width.is_none() && self.soft_wrap_slack.is_none() && !self.sep_before
     }
 }

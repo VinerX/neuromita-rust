@@ -23,6 +23,8 @@ use rune_core::color::Color;
 pub mod flatten;
 #[path = "hint.rs"]
 pub mod hint;
+#[path = "overlap.rs"]
+mod overlap;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use flatten::flatten;
@@ -288,13 +290,13 @@ impl Smoothing {
         self.sync_gauge();
     }
 
-    /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
-    /// stage). The radius, not the bucket, keys the atlas: buckets that reach the cap share
-    /// masks.
+    /// The luminance bucket (`0..=4`) glyphs in `ink` rasterise for.
+    #[inline] pub fn bucket(&self, ink: u32) -> u8 { self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0) }
+    /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without dilation); the
+    /// radius, not the bucket, keys the atlas so buckets that reach the cap share masks.
     pub fn radius(&mut self, ink: u32, ppem: f32) -> f64 {
         if !self.resolve().dilate { return 0.0; }
-        let bucket = self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0);
-        radius_for_bucket(ppem as f64, bucket)
+        radius_for_bucket(ppem as f64, self.bucket(ink))
     }
 
     fn face_metrics(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16]) -> Option<HintMetrics> {
@@ -354,7 +356,6 @@ impl Smoothing {
     }
 
     /// The glyph's coverage and placement (`top` is rows above the baseline).
-    #[cfg(any(test, feature = "test-hooks"))]
     pub fn mask(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
         let out = self.rasterize_into_scratch(job).map(|at| (self.scratch.mask_buf.clone(), at));
         self.scratch.finish_call();
@@ -364,7 +365,9 @@ impl Smoothing {
 
     fn rasterize_into_scratch(&mut self, job: &Job<'_>) -> Option<Placement> {
         let pipeline = self.resolve();
-        if !self.scratch.glyph.with_font_id(job.key.0, job.key.1, |g| design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, g, &mut self.scratch.path_a)) {
+        if !(job.phase_x.is_finite() && job.shift_y.is_finite() && job.radius.is_finite())
+            || !self.scratch.glyph.with_font_id(job.key.0, job.key.1, |g| design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, g, &mut self.scratch.path_a))
+        {
             return None;
         }
         if job.skew != 0 {
@@ -377,25 +380,13 @@ impl Smoothing {
         } else {
             None
         };
-        prepare_outline_into(
-            &mut self.scratch,
-            pipeline,
-            job.ppem as f64,
-            job.radius,
-            [job.phase_x as f64, 0.0],
-            metrics,
-        );
+        let cell_acc = prepare_outline_inner(&mut self.scratch, pipeline, job.ppem as f64, job.radius, [job.phase_x as f64, 0.0], metrics);
         if job.shift_y != 0.0 {
             let dy = -job.shift_y as f64;
             map_path_in_place(&mut self.scratch.path_a, |v| [v[0], v[1] + dy]);
         }
         (!self.scratch.path_a.is_empty()).then(|| {
-            mask_with_cmds_into(
-                &self.scratch.path_a,
-                &mut self.scratch.cmds,
-                &mut self.scratch.raster,
-                &mut self.scratch.mask_buf,
-            )
+            mask_with_cmds_into(&self.scratch.path_a, &mut self.scratch.cmds, &mut self.scratch.raster, &mut self.scratch.mask_buf, cell_acc)
         })
     }
 }
@@ -434,8 +425,10 @@ fn design_outline_into(
     out: &mut Path,
 ) -> bool {
     out.clear();
+    if !(ppem.is_finite() && ppem > 0.0) { return false; }
     let Ok(head) = font.head() else { return false };
     let upem = head.units_per_em;
+    if upem == 0 { return false; }
     let mut stack_loc = [F2Dot14::ZERO; 16];
     let heap_loc: Vec<F2Dot14>;
     let location: &[F2Dot14] = if coords.len() <= stack_loc.len() {
@@ -472,14 +465,16 @@ pub fn prepare_outline_into(
     phase: Point,
     metrics: Option<HintMetrics>,
 ) {
+    let _ = prepare_outline_inner(scratch, pipeline, ppem, radius, phase, metrics);
+}
+
+fn prepare_outline_inner(
+    scratch: &mut SmoothingScratch, pipeline: ApplePipeline, ppem: f64, radius: f64, phase: Point, metrics: Option<HintMetrics>,
+) -> bool {
     // Always add `phase` even when zero: IEEE-754 `-0.0 + 0.0` normalizes to `+0.0`.
     map_path_in_place(&mut scratch.path_a, |v| [v[0] + phase[0], v[1] + phase[1]]);
-    let radius = if pipeline.dilate {
-        dilate_into(scratch, radius, radius);
-        radius
-    } else {
-        0.0
-    };
+    let plain = pipeline.dilate && overlap::resolve_into(scratch, false);
+    let radius = if pipeline.dilate { dilate_into(scratch, radius, radius); radius } else { 0.0 };
     if pipeline.hint && phase[1] == 0.0 && let Some(t) = metrics.and_then(|m| autohint(m, ppem, radius)) {
         map_path_in_place(&mut scratch.path_a, |v| [v[0], t.apply(v[1])]);
     }
@@ -487,6 +482,8 @@ pub fn prepare_outline_into(
         flatten::flatten_into(&scratch.path_a, &mut scratch.path_b);
         std::mem::swap(&mut scratch.path_a, &mut scratch.path_b);
     }
+    // CoreText dilates each contour by its own direction, then hints and flattens; unite after.
+    plain || overlap::resolve_into(scratch, true)
 }
 
 /// Steps 2–5 of the recipe, each stage as `pipeline` selects: fractional origin first, then
@@ -500,7 +497,7 @@ pub fn prepare_outline(path: &[Cmd], pipeline: ApplePipeline, ppem: f64, radius:
     scratch.path_a
 }
 
-fn mask_with_cmds_into(path: &[Cmd], cmds: &mut Vec<Command>, raster: &mut MaskScratch, out: &mut Vec<u8>) -> Placement {
+fn mask_with_cmds_into(path: &[Cmd], cmds: &mut Vec<Command>, raster: &mut MaskScratch, out: &mut Vec<u8>, cell_acc: bool) -> Placement {
     let p = |v: Point| rune_svg::Point::new(v[0] as f32, v[1] as f32);
     cmds.clear();
     cmds.reserve(path.len());
@@ -516,7 +513,7 @@ fn mask_with_cmds_into(path: &[Cmd], cmds: &mut Vec<Command>, raster: &mut MaskS
     Mask::with_scratch(&cmds[..], raster)
         .format(Format::Alpha)
         .origin(Origin::BottomLeft)
-        .cell_accumulation(true)
+        .cell_accumulation(cell_acc)
         .render_into_vec(out)
 }
 
@@ -524,7 +521,7 @@ fn mask_with_cmds_into(path: &[Cmd], cmds: &mut Vec<Command>, raster: &mut MaskS
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
     let mut scratch = SmoothingScratch::default();
-    let at = mask_with_cmds_into(path, &mut scratch.cmds, &mut scratch.raster, &mut scratch.mask_buf);
+    let at = mask_with_cmds_into(path, &mut scratch.cmds, &mut scratch.raster, &mut scratch.mask_buf, true);
     (scratch.mask_buf, at)
 }
 
@@ -534,12 +531,7 @@ pub fn srgb_to_linear(v: f64) -> f64 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
-/// The bucket (q × 4) of a linear-sRGB colour: Rec. 709 luminance rounded to quarters, half
-/// away from zero. Alpha and the background play no part.
-pub fn luminance_bucket([r, g, b]: [f64; 3]) -> u8 {
-    let y = b.mul_add(0.0722, r.mul_add(0.2126, g * 0.7152));
-    (y * 4.0).round().clamp(0.0, 4.0) as u8
-}
+pub use rune_text_types::raster::luminance_bucket;
 
 pub fn color_bucket(c: Color) -> u8 {
     luminance_bucket([c.r, c.g, c.b].map(f64::from))

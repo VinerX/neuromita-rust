@@ -7,9 +7,10 @@ use super::Native;
 use super::custom::{DeferredCustomHooks, PendingAttach, create_for_custom};
 use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
-use super::state::FrameSample;
+use super::state::{FrameSample, should_cancel_rvfc_on_pause};
 use super::state::{
-    HAVE_METADATA, WebMediaHost, effective_duration, item_from_dom, parse_metadata, sanitize_time,
+    HAVE_METADATA, WebMediaHost, classify_buffering, effective_duration, item_from_dom,
+    parse_metadata, sanitize_time,
 };
 #[cfg(feature = "web-video")]
 use super::tracks;
@@ -216,6 +217,7 @@ impl WebMediaHost for DomMediaHost<'_> {
                 self.deferred.dropped_attaches.push(uninvoked);
             }
             self.native.pip_active = false;
+            self.native.ass_tracks.reset_active();
             let _ = self.native.tracks.clear_active_cues();
         }
     }
@@ -308,6 +310,8 @@ impl WebMediaHost for DomMediaHost<'_> {
         if el.is_live_stream() {
             return;
         }
+        #[cfg(feature = "web-video")]
+        el.arm_rvfc();
         let at = sanitize_time(at);
         if !exact
             && el.media.ready_state() >= HAVE_METADATA
@@ -334,10 +338,13 @@ impl WebMediaHost for DomMediaHost<'_> {
             }
             el.primed_play = false;
         } else {
+            el.waiting.set(false);
             el.play_gen.set(el.play_gen.get().wrapping_add(1));
             el.primed_play = false;
             #[cfg(feature = "web-video")]
-            el.cancel_rvfc();
+            if should_cancel_rvfc_on_pause(el.tracker.has_uploaded(), el.media.seeking()) {
+                el.cancel_rvfc();
+            }
             if !el.media.paused() {
                 el.media.pause().ok();
             }
@@ -378,6 +385,7 @@ impl WebMediaHost for DomMediaHost<'_> {
             return;
         };
         if el.primed_play {
+            el.waiting.set(false);
             el.primed_play = false;
             el.play_gen.set(el.play_gen.get().wrapping_add(1));
             if !el.media.paused() {
@@ -413,6 +421,18 @@ impl WebMediaHost for DomMediaHost<'_> {
             return true;
         }
         false
+    }
+
+    fn buffering(&self) -> bool {
+        let Some(el) = &self.native.element else {
+            return false;
+        };
+        classify_buffering(
+            el.media.error().is_some(),
+            self.ended(),
+            el.media.ready_state(),
+            el.waiting.get(),
+        )
     }
 
     fn arm_video_frame(&mut self) {

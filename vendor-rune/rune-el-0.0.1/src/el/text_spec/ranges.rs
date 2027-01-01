@@ -530,6 +530,7 @@ impl TextCold {
         } else {
             e.helps.clear();
         }
+        e.span_hovers.clear();
         e.rings.clear();
         e.strikes.clear();
         e.double_strikes.clear();
@@ -538,6 +539,8 @@ impl TextCold {
         e.text_decorations.clear();
         e.span_boxes.clear();
         e.case_ranges.clear();
+        e.text_stroke_ranges.clear();
+        e.text_shadow_ranges.clear();
         e.concealed.clear();
         if wipe_sensitive {
             wipe_replacements(&mut e.replacements);
@@ -604,6 +607,9 @@ impl TextSpec {
             for help in &mut extra.helps {
                 (help.start, help.end) = map_range(help.start, help.end);
             }
+            for r in &mut extra.span_hovers {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
             for r in &mut extra.rings {
                 (r.0, r.1) = map_range(r.0, r.1);
             }
@@ -628,6 +634,8 @@ impl TextSpec {
             for r in &mut extra.case_ranges {
                 (r.0, r.1) = map_range(r.0, r.1);
             }
+            for r in &mut extra.text_stroke_ranges { (r.0, r.1) = map_range(r.0, r.1); }
+            for r in &mut extra.text_shadow_ranges { (r.0, r.1) = map_range(r.0, r.1); }
             for r in &mut extra.concealed {
                 *r = map_range(r.0, r.1);
             }
@@ -683,6 +691,14 @@ impl TextSpec {
                 extra.hanging_indent = crate::text::HangingIndent::None;
                 extra.line_layouts.clear();
                 extra.line_height_mode = crate::text::LineHeightMode::Relative;
+                extra.word_break = crate::text::WordBreak::Normal;
+                extra.wrap_trailing_spaces = false;
+                extra.text_wrap = None;
+                extra.text_box_trim = crate::text::TextBoxTrim::None;
+                extra.text_box_edge = crate::text::TextBoxEdge::TEXT;
+                extra.word_spacing = 0.0;
+                extra.font_width = crate::text::FontWidth::NORMAL;
+                extra.font_synthesis = crate::text::FontSynthesis::ALL;
             }
         }
         self.cold.secure_concealed = true;

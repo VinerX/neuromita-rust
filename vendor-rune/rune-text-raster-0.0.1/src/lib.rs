@@ -1,6 +1,12 @@
 //! Glyph atlas, Windfoil outline storage and filling, SVG icon rasterization, platform glyph
 //! rasterizers, and [`raster::RasterState`] for Rune.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)]
 pub mod atlas;
 #[cfg(any(feature = "icons", test))]
@@ -36,7 +42,7 @@ use {
     },
     outline::Outline,
     raster::{
-        coretext_match::{self, FontSmoothing},
+        coretext_match::{self, FontSmoothing, TextTuning},
         effects::GlyphEffect,
         macos::{self, smoothing::ApplePipeline},
         subpixel::SubpixelOrder,

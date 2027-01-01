@@ -9,9 +9,9 @@ use rune_alloc::bitflags;
 use rune_core::{FxBuildHasher, FxHashMap, FxHashSet};
 use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
-    VIRTUAL_KEY, VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK, VK_BROWSER_BACK,
-    VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
+    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+    ToUnicodeEx, VIRTUAL_KEY, VK_ABNT_C2, VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK,
+    VK_BROWSER_BACK, VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
     VK_BROWSER_SEARCH, VK_BROWSER_STOP, VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_CONVERT,
     VK_CRSEL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_EREOF, VK_ESCAPE, VK_EXECUTE,
     VK_EXSEL, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11,
@@ -29,8 +29,10 @@ use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     VK_XBUTTON1, VK_XBUTTON2, VK_ZOOM,
 };
 
-use crate::keyboard::scancode::from_win32_scancode;
-use crate::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr};
+use crate::keyboard::scancode::{from_win32_scancode, to_win32_scancode};
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
+};
 
 use crate::win32::{loword, primarylangid};
 
@@ -46,6 +48,7 @@ thread_local! {
 
 #[inline]
 fn thread_locale_id(thread_id: u32) -> u64 {
+    assert_layout_cache_unlocked();
     // SAFETY: `GetKeyboardLayout` accepts any thread id (or 0 for the calling thread).
     let hkl = unsafe { GetKeyboardLayout(thread_id) };
     hkl as usize as u64
@@ -57,25 +60,100 @@ pub(super) fn cached_alt_graph() -> Option<(u64, bool)> {
 }
 
 /// Returns the process-global Win32 keyboard layout cache.
-pub(crate) fn layout_cache() -> &'static Mutex<LayoutCache> {
+fn layout_cache() -> &'static Mutex<LayoutCache> {
     static CACHE: OnceLock<Mutex<LayoutCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LayoutCache::default()))
 }
+
+#[cfg(not(test))]
+#[inline]
+fn lock_layout_cache() -> std::sync::MutexGuard<'static, LayoutCache> {
+    layout_cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn assert_layout_cache_unlocked() {}
+
+#[cfg(test)]
+mod lock_tracking {
+    use std::cell::Cell;
+    use std::ops::{Deref, DerefMut};
+    use std::sync::MutexGuard;
+
+    use super::{LayoutCache, layout_cache};
+
+    thread_local! {
+        static LAYOUT_CACHE_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) struct LayoutCacheGuard {
+        guard: MutexGuard<'static, LayoutCache>,
+    }
+
+    impl Deref for LayoutCacheGuard {
+        type Target = LayoutCache;
+
+        fn deref(&self) -> &Self::Target {
+            &self.guard
+        }
+    }
+
+    impl DerefMut for LayoutCacheGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.guard
+        }
+    }
+
+    impl Drop for LayoutCacheGuard {
+        fn drop(&mut self) {
+            LAYOUT_CACHE_LOCK_HELD.try_with(|held| held.set(false)).ok();
+        }
+    }
+
+    /// Returns whether the calling thread currently holds [`layout_cache`].
+    pub(crate) fn layout_cache_held_by_current_thread() -> bool {
+        LAYOUT_CACHE_LOCK_HELD.try_with(Cell::get).unwrap_or(false)
+    }
+
+    /// Acquires [`layout_cache`] while recording current-thread ownership so parallel tests can
+    /// verify the calling thread never holds the lock without racing sibling threads on `try_lock`.
+    pub(crate) fn lock_layout_cache() -> LayoutCacheGuard {
+        assert!(
+            !layout_cache_held_by_current_thread(),
+            "re-entrant lock of layout_cache on the same thread"
+        );
+        let guard = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+        LAYOUT_CACHE_LOCK_HELD.try_with(|held| held.set(true)).ok();
+        LayoutCacheGuard { guard }
+    }
+
+    #[inline]
+    pub(super) fn assert_layout_cache_unlocked() {
+        assert!(
+            !layout_cache_held_by_current_thread(),
+            "layout_cache must never be held across Win32 calls"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) use self::lock_tracking::{
+    layout_cache_held_by_current_thread, lock_layout_cache,
+};
+#[cfg(test)]
+use self::lock_tracking::assert_layout_cache_unlocked;
 
 /// Pre-warms the `ToUnicodeEx` 256-VK table for UI thread `thread_id` off the UI thread,
 /// avoiding an 8–10 ms stall on the first key or mouse event.
 pub(crate) fn warm_layout(thread_id: u32) {
     let hkl = thread_locale_id(thread_id);
-    let cached = layout_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .layouts
-        .contains_key(&hkl);
+    let cached = lock_layout_cache().layouts.contains_key(&hkl);
     if cached {
         return;
     }
     let layout = Arc::new(LayoutCache::prepare_layout(hkl));
-    let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock_layout_cache();
     cache.layouts.entry(hkl).or_insert(layout);
 }
 
@@ -85,11 +163,13 @@ pub(crate) fn hkl_from_u64(locale_id: u64) -> HKL {
 }
 
 fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
+    assert_layout_cache_unlocked();
     // SAFETY: `GetKeyState` queries the thread's synchronous key state table.
     unsafe { (GetKeyState(i32::from(vkey)) as u16 & 0x8000) != 0 }
 }
 
 fn key_toggled(vkey: VIRTUAL_KEY) -> bool {
+    assert_layout_cache_unlocked();
     // SAFETY: `GetKeyState` queries the thread's synchronous toggle bit.
     unsafe { (GetKeyState(i32::from(vkey)) & 0x01) != 0 }
 }
@@ -211,12 +291,20 @@ impl Layout {
         physical_key: &PhysicalKey,
     ) -> Key {
         let native_code = NativeKey::Windows(vkey);
-        if vkey != VK_MENU {
-            let non_char =
-                vkey_to_non_char_key(vkey, native_code.clone(), self.hkl, self.has_alt_graph);
-            if !matches!(non_char, Key::Unidentified(_)) {
-                return non_char;
-            }
+        if vkey == VK_MENU {
+            return Key::Named(
+                if self.has_alt_graph && matches!(physical_key, PhysicalKey::Code(KeyCode::AltRight))
+                {
+                    NamedKey::AltGraph
+                } else {
+                    NamedKey::Alt
+                },
+            );
+        }
+        let non_char =
+            vkey_to_non_char_key(vkey, native_code.clone(), self.hkl, self.has_alt_graph);
+        if !matches!(non_char, Key::Unidentified(_)) {
+            return non_char;
         }
         if num_lock_on {
             if let Some(key) = self.numlock_on_keys.get(&vkey) {
@@ -243,17 +331,12 @@ pub(crate) struct LayoutCache {
 
 impl LayoutCache {
     fn layout_for(locale_id: u64) -> Arc<Layout> {
-        let cached = layout_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .layouts
-            .get(&locale_id)
-            .cloned();
+        let cached = lock_layout_cache().layouts.get(&locale_id).cloned();
         if let Some(layout) = cached {
             return layout;
         }
         let prepared = Arc::new(Self::prepare_layout(locale_id));
-        let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = lock_layout_cache();
         Arc::clone(cache.layouts.entry(locale_id).or_insert(prepared))
     }
 
@@ -293,6 +376,7 @@ impl LayoutCache {
     }
 
     pub(crate) fn prepare_layout(locale_id: u64) -> Layout {
+        assert_layout_cache_unlocked();
         LAST_ALT_GRAPH.try_with(|cell| cell.set(None)).ok();
         let hkl = hkl_from_u64(locale_id);
         let mods_end = WindowsModifiers::FLAGS_END.bits();
@@ -697,5 +781,75 @@ pub(super) fn vkey_to_non_char_key(
         VK_PLAY => Key::Named(NamedKey::Play),
         VK_ZOOM => Key::Named(NamedKey::ZoomToggle),
         _ => Key::Unidentified(native_code),
+    }
+}
+
+/// Standard Win32 hardware scancode fallback for sided modifier VKs when the active layout
+/// omits a reverse `MAPVK_VK_TO_VSC_EX` mapping (such as Korean `kbd101a.dll`, where `0xE01D`
+/// and `0xE038` map to `VK_HANJA`/`VK_HANGUL` so `VK_RCONTROL`/`VK_RMENU` map to `0`).
+pub(crate) fn fallback_modifier_scancode(vkey: VIRTUAL_KEY) -> u16 {
+    let code = match vkey {
+        VK_LCONTROL => KeyCode::ControlLeft,
+        VK_RCONTROL => KeyCode::ControlRight,
+        VK_LSHIFT => KeyCode::ShiftLeft,
+        VK_RSHIFT => KeyCode::ShiftRight,
+        VK_LMENU => KeyCode::AltLeft,
+        VK_RMENU => KeyCode::AltRight,
+        VK_LWIN => KeyCode::SuperLeft,
+        VK_RWIN => KeyCode::SuperRight,
+        _ => return 0,
+    };
+    to_win32_scancode(PhysicalKey::Code(code)).unwrap_or(0) as u16
+}
+
+pub(super) fn resolve_vk_scancode(vkey: VIRTUAL_KEY, hkl: HKL) -> u16 {
+    // SAFETY: valid VK, map type, and HKL handle.
+    let scancode = unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+    if scancode != 0 { scancode } else { fallback_modifier_scancode(vkey) }
+}
+
+pub(super) fn get_location(vkey: VIRTUAL_KEY, scancode: u16, hkl: HKL) -> KeyLocation {
+    // SAFETY: valid scancode, map type, and HKL handle.
+    let mapped_vk = unsafe { MapVirtualKeyExW(u32::from(scancode), MAPVK_VSC_TO_VK_EX, hkl) } as u16;
+    resolve_location(vkey, scancode, mapped_vk)
+}
+
+pub(super) fn resolve_location(
+    vkey: VIRTUAL_KEY,
+    scancode: u16,
+    mapped_vk: VIRTUAL_KEY,
+) -> KeyLocation {
+    let extended = (scancode & 0xe000) == 0xe000;
+    match vkey {
+        VK_LSHIFT | VK_LCONTROL | VK_LMENU | VK_LWIN => return KeyLocation::Left,
+        VK_RSHIFT | VK_RCONTROL | VK_RMENU | VK_RWIN => return KeyLocation::Right,
+        VK_CONTROL | VK_MENU => {
+            return match mapped_vk {
+                VK_LCONTROL | VK_LMENU => KeyLocation::Left,
+                VK_RCONTROL | VK_RMENU => KeyLocation::Right,
+                _ if extended => KeyLocation::Right,
+                _ => KeyLocation::Left,
+            };
+        }
+        VK_SHIFT => {
+            return match mapped_vk {
+                VK_LSHIFT => KeyLocation::Left,
+                VK_RSHIFT => KeyLocation::Right,
+                _ if scancode == fallback_modifier_scancode(VK_RSHIFT) => KeyLocation::Right,
+                _ => KeyLocation::Left,
+            };
+        }
+        _ => {}
+    }
+    match mapped_vk {
+        VK_RETURN if extended => KeyLocation::Numpad,
+        VK_INSERT | VK_DELETE | VK_END | VK_DOWN | VK_NEXT | VK_LEFT | VK_CLEAR | VK_RIGHT
+        | VK_HOME | VK_UP | VK_PRIOR => {
+            if extended { KeyLocation::Standard } else { KeyLocation::Numpad }
+        }
+        VK_NUMPAD0 | VK_NUMPAD1 | VK_NUMPAD2 | VK_NUMPAD3 | VK_NUMPAD4 | VK_NUMPAD5
+        | VK_NUMPAD6 | VK_NUMPAD7 | VK_NUMPAD8 | VK_NUMPAD9 | VK_DECIMAL | VK_DIVIDE
+        | VK_MULTIPLY | VK_SUBTRACT | VK_ADD | VK_ABNT_C2 => KeyLocation::Numpad,
+        _ => KeyLocation::Standard,
     }
 }

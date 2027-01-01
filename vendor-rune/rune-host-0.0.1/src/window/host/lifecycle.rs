@@ -432,7 +432,10 @@ impl Host {
     fn apply_pending_app_hide(&mut self, exiting: bool) {
         let Some((order, req)) = self.app.rt_mut().host.take_app_hide_ordered() else { return };
         if crate::platform::reopen::should_apply_app_hide_on_finish(exiting, crate::quit::cleanup::has_pending_quit()) {
+            self.revoke_stall_present();
             crate::platform::reopen::dispatch_app_hide_ordered(order, req);
+            #[cfg(target_os = "macos")]
+            self.on_macos_app_hide_applied(req);
         }
     }
 
@@ -463,12 +466,12 @@ impl Host {
                 w.apply_cursor_core(rt, focused);
             }
         }
-        if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
+        if self.app.rt_mut().take_toggle_maximized() && let Some(w) = { self.revoke_stall_present(); self.shown_win() } {
             w.toggle_maximized();
             #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
         }
-        if let Some(req) = self.app.rt_mut().take_full_screen_request() && let Some(w) = self.shown_win() {
+        if let Some(req) = self.app.rt_mut().take_full_screen_request() && let Some(w) = { self.revoke_stall_present(); self.shown_win() } {
             match req {
                 crate::el::FullScreenRequest::Toggle => w.toggle_full_screen(),
                 crate::el::FullScreenRequest::Set(on) => w.set_full_screen(on),
@@ -513,8 +516,7 @@ impl Host {
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
-                if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-                if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+                self.app.cancel_registered_sheets();
                 return;
             }
             self.apply_pending_app_hide(false);
@@ -546,9 +548,11 @@ impl Host {
                 if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
                 if !self.file_dialog.virtual_dialogs() && self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
                 if crate::overlay::runtime_hooks::shell_presenters::share_show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+                if crate::runtime::hooks::auth_session_show_in_window(self.app.rt_mut(), window.map(|w| &**w as &dyn std::any::Any), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
                 #[cfg(target_os = "macos")]
                 if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
                 if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
+                if crate::runtime::hooks::payment_registered() && self.app.rt_mut().refuse_payment("payment sheets are unavailable on this platform") && let Some(w) = shown { w.request_redraw(); }
             } else {
                 self.refuse_offscreen_in_shell();
             }
@@ -595,10 +599,12 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             #[cfg(target_os = "macos")]
-            let prev_rest = self.rest;
+            let prev_rest = { self.revoke_stall_present(); self.rest };
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
-            if should_shrink_on_system_cover(was, prev_rest, self.is_minimized_now()) {
+            let away_now = self.is_minimized_now() || crate::platform::reopen::is_hidden();
+            #[cfg(target_os = "macos")]
+            if should_shrink_on_system_cover(was, prev_rest, away_now) {
                 self.shrink_macos_unseen_drawable();
             } else if !self.launcher()
                 && crate::window::surface::hidden_drawable::is_system_cover_only(self.life, false)
@@ -612,16 +618,22 @@ impl Host {
                         self.rest_after,
                     );
             }
+            #[cfg(target_os = "macos")]
+            if away_now { self.note_hidden_surface_away(crate::time::now()); }
             if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
             {
                 self.app.rt_mut().drop_images();
             }
+            #[cfg(target_os = "windows")]
+            self.sync_draws_while_covered();
             return;
         }
         // Its first frame uncovered draws what a covered one owed.
         #[cfg(target_os = "windows")]
         { l.covered_draw = l.covered_draw.step(CoveredDrawEvent::Drawn); }
         self.app.set_live_visible(live);
+        #[cfg(target_os = "macos")]
+        let restored_surface = self.life.uncovered() && !crate::platform::reopen::is_hidden() && self.note_hidden_surface_shown();
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         {
@@ -634,11 +646,7 @@ impl Host {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         #[cfg(target_os = "macos")]
-        let restored = if crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) {
-            l.restore_hidden_drawable_internal()
-        } else {
-            false
-        };
+        let restored = restored_surface || (crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) && l.restore_hidden_drawable_internal());
         #[cfg(not(target_os = "macos"))]
         let restored = false;
         if was || restored {
@@ -678,6 +686,7 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
+        self.revoke_stall_present();
         let (stale, comp_dropped) = super::app::trim_unused_app_with_drop(&mut *self.app);
         if stale {
             self.request_active_redraw();
@@ -712,8 +721,10 @@ impl Host {
         memory_warning: bool,
         rest_before: crate::window::Rest,
     ) {
+        self.revoke_stall_present();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
+            if all { w.damage.reset(); }
         }
         let launcher = self.launcher();
         let (stale, comp_dropped) = if memory_warning {

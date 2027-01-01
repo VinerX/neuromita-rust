@@ -107,18 +107,36 @@ pub(crate) fn unlayer(shared: &Arc<Shared>, surface: &NativeSurface) {
         vsync::snap(rune_core::time::now()),
         lead,
     );
+    let changed = native.sync_buffering(&mut c);
+    drop(c);
+    drop(native);
+    if changed {
+        shared.settle(true);
+    }
 }
 
 pub(in crate::video) fn created(shared: &Arc<Shared>) {
     // Media Foundation's network source sends no headers of ours.
-    if !shared.headers.is_empty() {
+    if !shared.headers.is_empty()
+        || shared.audio.as_ref().is_some_and(|a| !a.headers.is_empty())
+    {
         lock(&shared.ctl).fail("request headers aren't supported for clips on Windows yet".into());
         return;
     }
-    if let MediaSource::Url(url) = &shared.source
-        && super::target::is_remote_hls_url(url)
+    if matches!(&shared.source, MediaSource::Url(url) if super::target::is_remote_hls_url(url))
+        || shared.audio.as_ref().is_some_and(|a| matches!(&a.source, MediaSource::Url(url) if super::target::is_remote_hls_url(url)))
     {
         lock(&shared.ctl).fail(super::target::HLS_UNSUPPORTED_ERROR.to_owned());
+        return;
+    }
+    if let MediaSource::Stream(stream) = &shared.source {
+        if stream.is_live_segments() {
+            lock(&shared.ctl).fail(super::target::LIVE_SEGMENTS_UNSUPPORTED_ERROR.to_owned());
+        } else if stream.is_live()
+            && let Some(err) = super::target::unsupported_live_container(stream.ext())
+        {
+            lock(&shared.ctl).fail(err);
+        }
     }
 }
 
@@ -150,10 +168,18 @@ pub(in crate::video) fn decode(
 
 pub(in crate::video) fn preload(shared: &Arc<Shared>) {
     let mut native = lock(&shared.native);
-    let c = lock(&shared.ctl);
-    if !c.failed() && native.pipe.is_none() {
+    let mut c = lock(&shared.ctl);
+    let changed = if !c.failed() && native.pipe.is_none() {
         let play = c.playing();
         native.event(shared, &c, Event::Open { play });
+        native.sync_buffering(&mut c)
+    } else {
+        false
+    };
+    drop(c);
+    drop(native);
+    if changed {
+        shared.settle(true);
     }
 }
 
@@ -168,6 +194,19 @@ pub(in crate::video) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     c.pending.is_some() || native.phase.is_seeking()
+}
+
+/// Whether active playback is waiting for the source to open or for buffered media to arrive.
+pub(in crate::video) fn is_buffering(shared: &Shared) -> bool {
+    let native = lock(&shared.native);
+    let c = lock(&shared.ctl);
+    if !c.playing() || c.failed() || c.ended() {
+        return false;
+    }
+    if !playback_enabled() && native.pipe.is_none() {
+        return false;
+    }
+    native.phase.is_buffering()
 }
 
 /// Media presentation timestamp of the picture currently on screen (surface or layer).

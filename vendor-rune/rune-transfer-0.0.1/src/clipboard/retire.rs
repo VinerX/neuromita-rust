@@ -273,15 +273,23 @@ impl<R: Send + 'static> RetireSlot<R> {
     /// Stops the active worker (if any) with `shutdown_msg`, waiting up to 250 ms for clean exit
     /// so a hung OS owner never blocks application shutdown.
     pub fn shutdown(&self, shutdown_msg: R) {
+        self.shutdown_with_timeout(shutdown_msg, Duration::from_millis(250));
+    }
+
+    /// Stops the active worker (if any) with `shutdown_msg`, waiting up to `timeout` for clean
+    /// exit so a hung OS owner never blocks application shutdown.
+    pub fn shutdown_with_timeout(&self, shutdown_msg: R, timeout: Duration) {
+        let timeout = timeout.min(Duration::from_secs(3600));
         let running = lock(&self.inner.state).worker.take();
         if let Some(worker) = running {
             worker.sender.send(shutdown_msg).ok();
-            if worker.completed.recv_timeout(Duration::from_millis(250)).is_ok() {
+            if worker.completed.recv_timeout(timeout).is_ok() {
                 worker.handle.join().ok();
             }
             return;
         }
-        let deadline = rune_core::time::now() + Duration::from_millis(250);
+        let now = rune_core::time::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
         let mut state = lock(&self.inner.state);
         while state.active_threads > 0 {
             let remaining = deadline.saturating_duration_since(rune_core::time::now());
@@ -289,6 +297,62 @@ impl<R: Send + 'static> RetireSlot<R> {
                 break;
             }
             state = self.inner.exited.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Like [`shutdown_with_timeout`](Self::shutdown_with_timeout), invoking `pump` between short
+    /// wait slices so a main-thread caller can service queued worker callbacks (such as macOS
+    /// `NSPasteboard` teardown/secret-wipe jobs) without deadlocking until `timeout`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn shutdown_with_pump(
+        &self,
+        shutdown_msg: R,
+        timeout: Duration,
+        mut pump: impl FnMut(),
+    ) {
+        const SLICE: Duration = Duration::from_millis(2);
+        let timeout = timeout.min(Duration::from_secs(3600));
+        let running = lock(&self.inner.state).worker.take();
+        let now = rune_core::time::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
+        if let Some(worker) = running {
+            worker.sender.send(shutdown_msg).ok();
+            loop {
+                pump();
+                let remaining = deadline.saturating_duration_since(rune_core::time::now());
+                if remaining.is_zero() {
+                    if worker.completed.try_recv().is_ok() {
+                        worker.handle.join().ok();
+                    }
+                    break;
+                }
+                match worker.completed.recv_timeout(remaining.min(SLICE)) {
+                    Ok(()) => {
+                        worker.handle.join().ok();
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            return;
+        }
+        loop {
+            pump();
+            let state = lock(&self.inner.state);
+            if state.active_threads == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(rune_core::time::now());
+            if remaining.is_zero() {
+                break;
+            }
+            drop(
+                self.inner
+                    .exited
+                    .wait_timeout(state, remaining.min(SLICE))
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
         }
     }
 

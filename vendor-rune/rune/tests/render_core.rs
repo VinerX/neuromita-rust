@@ -100,9 +100,15 @@ pub mod render {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_tree_tests.rs"]
     mod spatial_tree_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "virtual-list"))]
+    #[path = "spatial_nested_scroll_tests.rs"]
+    mod spatial_nested_scroll_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_live_rect_tests.rs"]
     mod spatial_live_rect_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+    #[path = "spatial_keep_reuse_tests.rs"]
+    mod spatial_keep_reuse_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_offscreen_rounded_tests.rs"]
     mod spatial_offscreen_rounded_tests;
@@ -110,14 +116,19 @@ pub mod render {
     #[path = "spatial_rigid_translate_tests.rs"]
     mod spatial_rigid_translate_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+    #[path = "spatial_stall_hit_tests.rs"]
+    mod spatial_stall_hit_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_fade_chain_tests.rs"]
     mod spatial_fade_chain_tests;
-    #[cfg(all(test, target_os = "windows", feature = "uber-shaders", feature = "layer-effects", feature = "icons", feature = "embedded-fonts"))]
+    #[cfg(all(test, target_os = "windows", feature = "dx12-backend", feature = "uber-shaders", feature = "layer-effects", feature = "icons", feature = "embedded-fonts"))]
     #[path = "warp_spatial_lcd_tests.rs"]
     mod warp_spatial_lcd_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
     #[path = "upload_surfaces_tests.rs"]
     mod upload_surfaces_tests;
+    #[path = "core_rim_tests.rs"]
+    mod core_rim_tests;
     #[path = "vs_clip_tests.rs"]
     mod vs_clip_tests;
     #[path = "warm_tests.rs"]
@@ -176,6 +187,9 @@ pub mod render {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         #[path = "gpu_loss_tap_tests.rs"]
         mod gpu_loss_tap_tests;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        #[path = "gpu_loss_peer_tests.rs"]
+        mod peer_tests;
     }
     #[doc(hidden)]
     #[path = "."]

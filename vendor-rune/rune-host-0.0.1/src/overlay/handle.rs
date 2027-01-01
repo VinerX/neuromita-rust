@@ -1,4 +1,8 @@
 mod controls;
+mod raw;
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub use raw::RawHandleSlot;
 
 use super::*;
 
@@ -37,7 +41,16 @@ use super::*;
     /// Latest requested `pointer_edge` policy (`OverlaySpec::pointer_edge` or the most recent
     /// `OverlayHandle::set_pointer_edge`), readable immediately before the event loop applies it.
     #[doc(hidden)] pub pointer_edge: AtomicU8,
+    /// Latest requested CSS-order `[top, right, bottom, left]` `pointer_insets`.
+    #[doc(hidden)] pub pointer_insets: Mutex<[f32; 4]>,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
+    /// Live Wayland `zwlr_layer_surface_v1` popup-parent snapshot for `PopupHost::bind_overlay`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub wayland_layer_popup: crate::platform::layer_shell::role::LayerPopupSlot,
+    /// Live native `(display, window)` handle snapshot for `with_raw_handle` /
+    /// `with_raw_display_handle`, readable only on the owning UI thread.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub raw_handles: RawHandleSlot,
     #[doc(hidden)] pub closed: AtomicBool,
 }
 
@@ -57,6 +70,22 @@ impl SharedCore {
         }
     }
 
+    /// Wakes the overlay to run its `poll` callback without invalidating or redrawing its view
+    /// unless `poll` itself reports a change. Repeated calls before the loop drains coalesce.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub fn wake_poll(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let first = !std::mem::replace(
+            &mut self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll,
+            true,
+        );
+        if first {
+            self.wake();
+        }
+    }
+
     #[doc(hidden)] pub fn request(&self, f: impl FnOnce(&mut Requests)) {
         if self.is_closed() {
             return;
@@ -72,6 +101,13 @@ impl SharedCore {
         }
     }
 
+    #[doc(hidden)] pub fn init_pointer_insets(&self, insets: [f32; 4]) {
+        let q = crate::sync::lock_unpoisoned(&self.requests);
+        if q.pointer_insets.is_none() {
+            *crate::sync::lock_unpoisoned(&self.pointer_insets) = insets;
+        }
+    }
+
     fn mark_closed(&self) -> bool {
         !self.closed.swap(true, Ordering::AcqRel)
     }
@@ -79,6 +115,7 @@ impl SharedCore {
     #[doc(hidden)] pub fn finish_close(&self) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
+            self.raw_handles.clear();
             let pending = self
                 .requests
                 .lock()

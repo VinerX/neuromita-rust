@@ -4,6 +4,21 @@ use crate::overlay::*;
 use crate::window::DriverBridge;
 
 impl OverlayCore {
+    /// macOS CPU work-interval budget when this overlay is visible and unoccluded.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.closed || !self.presence.drawing() || self.presence.occluded() {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = self
+            .surface
+            .live()
+            .and_then(|l| l.pacing.as_ref())
+            .map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, None, now))
+    }
+
     /// Windows: its next frame waits for room in the swap chain, and comes when there is
     /// (`slot`).
     #[doc(hidden)] pub fn waits_for_slot(&self) -> bool {
@@ -171,6 +186,8 @@ impl OverlayCore {
             rt.enable_async_system_fallbacks();
             rt.host.open_urls_natively = true;
             rt.host.set_open_with_waker(wake.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            rt.host.set_open_url_waker(wake.clone());
             rt.frame.set_record_events(false);
         }
         self.clipboard.connect(wake.clone());

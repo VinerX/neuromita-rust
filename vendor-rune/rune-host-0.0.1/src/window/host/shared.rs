@@ -23,6 +23,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[doc(hidden)] pub retain_large_damage: bool,
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[doc(hidden)] pub unfocused_period: Option<std::time::Duration>,
     #[doc(hidden)] pub rest_after: std::time::Duration,
@@ -36,6 +37,7 @@ struct SharedFrameConfigInput {
     vsync: Option<bool>,
     present_mode: Option<rune_gpu::PresentMode>,
     retain_large_damage: Option<bool>,
+    layer_cache_budget: Option<u64>,
     ambient_period: Option<Option<std::time::Duration>>,
     unfocused_period: Option<Option<std::time::Duration>>,
     rest_after: Option<std::time::Duration>,
@@ -54,6 +56,7 @@ struct SharedFrameConfigCore {
     vsync: bool,
     present_mode: Option<rune_gpu::PresentMode>,
     retain_large_damage: bool,
+    layer_cache_budget: Option<u64>,
     ambient_period: Option<std::time::Duration>,
     unfocused_period: Option<std::time::Duration>,
     rest_after: std::time::Duration,
@@ -89,6 +92,8 @@ struct SharedHostFinish {
     options: crate::windows::WindowOptions,
     logical_position: Option<(f64, f64)>,
     initial_placement: Option<crate::WindowPlacement>,
+    offscreen_placement: crate::OffscreenPlacement,
+    full_screen_display: Option<crate::DisplayTarget>,
     centered: bool,
     open_as: crate::windows::OpenAs,
     macos_window: crate::MacWindowOptions,
@@ -109,7 +114,12 @@ struct SharedHostFinish {
     #[allow(clippy::type_complexity)]
     on_created: Option<Box<dyn FnOnce(WindowHandle) + Send>>,
     #[allow(clippy::type_complexity)]
+    on_window: Option<crate::app::OnWindow>,
+    #[allow(clippy::type_complexity)]
+    on_window_released: Option<crate::app::OnWindow>,
+    #[allow(clippy::type_complexity)]
     on_ready: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+    keep_app_alive: bool,
 }
 
 #[inline(never)]
@@ -130,6 +140,7 @@ fn build_shared_frame_config_core(
         (None, None) => (defaults.vsync, defaults.present_mode),
     };
     let retain_large_damage = input.retain_large_damage.unwrap_or(defaults.retain_large_damage);
+    let layer_cache_budget = input.layer_cache_budget.or(defaults.layer_cache_budget);
     let ambient_period = input.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = input.unfocused_period.unwrap_or(defaults.unfocused_period);
     let rest_after = input
@@ -166,6 +177,7 @@ fn build_shared_frame_config_core(
         vsync,
         present_mode,
         retain_large_damage,
+        layer_cache_budget,
         ambient_period,
         unfocused_period,
         rest_after,
@@ -223,6 +235,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
         vsync,
         present_mode,
         retain_large_damage,
+        layer_cache_budget,
         ambient_period,
         unfocused_period,
         rest_after,
@@ -234,9 +247,16 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
     let _ = (ambient_period, unfocused_period);
     let on_created_erased: Option<Box<dyn FnOnce(WindowHandle)>> =
         p.on_created.map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
+    let on_window_erased: Option<crate::app::OnWindow> = p.on_window;
+    let on_window_released_erased: Option<crate::app::OnWindow> = p.on_window_released;
     let on_ready_erased: Option<crate::app::OnWindow> =
         p.on_ready.map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
-    let hooks = crate::window::geometry::WindowHooks::new(on_created_erased, None, None, on_ready_erased);
+    let hooks = crate::window::geometry::WindowHooks::new(
+        on_created_erased,
+        on_window_erased,
+        on_window_released_erased,
+        on_ready_erased,
+    );
     let defaults = p.defaults;
     let app = app_overlay_defaults(&defaults);
     let overlay_defaults = crate::overlay::OverlayDefaults {
@@ -267,6 +287,8 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             options: p.options,
             logical_position: p.logical_position,
             initial_placement: p.initial_placement,
+            offscreen_placement: p.offscreen_placement,
+            full_screen_display: p.full_screen_display,
             centered: p.centered,
             macos_window: p.macos_window,
             windows_window: p.windows_window,
@@ -287,6 +309,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             vsync,
             present_mode,
             retain_large_damage,
+            layer_cache_budget,
             native_handle: prep.native_handle,
             hooks,
             on_frame_encoded,
@@ -304,6 +327,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             inspect_socket: prep.inspect_socket,
             release_gpu: false,
             release_gpu_minimized: None,
+            release_surface_hidden: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
@@ -317,7 +341,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             open_at_start: true,
             fit_height: p.fit_content_height,
             float_on_open: false,
-            app_id: None,
+            app_id: defaults.app_id.clone(),
             flash_wait: None,
             transient: p.transient,
             open_inactive: p.open_inactive,
@@ -328,7 +352,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             initial_gpu: None,
             gpu_pool: prep.gpu_pool,
             wayland: prep.wayland,
-            keeps_loop: false,
+            keeps_loop: p.keep_app_alive,
             incoming: IncomingListeners::default(),
         },
     )
@@ -345,6 +369,7 @@ fn take_shared_frame_config_parts<S: 'static>(
             vsync: spec.vsync,
             present_mode: spec.present_mode,
             retain_large_damage: spec.retain_large_damage,
+            layer_cache_budget: spec.layer_cache_budget,
             ambient_period: spec.ambient_period,
             unfocused_period: spec.unfocused_period,
             rest_after: spec.rest_after,
@@ -374,6 +399,7 @@ fn take_shared_frame_config_parts<S: 'static>(
         vsync: core.vsync,
         present_mode: core.present_mode,
         retain_large_damage: core.retain_large_damage,
+        layer_cache_budget: core.layer_cache_budget,
         ambient_period: core.ambient_period,
         unfocused_period: core.unfocused_period,
         rest_after: core.rest_after,
@@ -393,14 +419,25 @@ impl Host {
         cx: crate::window::Start<'_>,
     ) -> Self {
         let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
+        let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
+        let keep_app_alive = spec.keep_app_alive;
+        let live_peer_count = Arc::clone(&defaults.live_peer_count);
         let extract_startup_token =
             should_extract_startup_token(spec.macos_window.launcher, true, spec.options.visible);
         let prep = prepare_shared_host(&spec.key, handle, cx, extract_startup_token, spec.size, &args);
         let shared: Arc<Shared<S>> = Arc::default();
         let shared_core = connect_shared_core(&shared.core, &prep.prepared.waker);
+        prep.native_handle.bind_update_sink(defaults.owner_app_id, &shared);
         let shortcuts =
             ShortcutsGuard::attach(&shared, prep.prepared.waker.clone(), false, prep.wayland);
-        let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
+        let mut menus = if keep_app_alive
+            && let Some(owner) = defaults.owner_shared_weak::<S>().and_then(|weak| weak.upgrade())
+        {
+            owner.register_menu_peer(&shared.core);
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&owner, false)
+        } else {
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false)
+        };
         // Bind `on_frame_drawn` before `frame` so unwind drops `frame` first.
         let (on_frame_drawn, frame) =
             take_shared_frame_config_parts(&mut spec, &defaults, prep.native_handle.key());
@@ -422,6 +459,7 @@ impl Host {
             spec.options.borderless,
             defaults.trackpad_momentum,
         );
+        menus.sync_app_menu_title(&mut shared_rt.core);
         let comp = spec.take_compositor();
         let turn_scope = shared_rt.take_turn_scope();
         let typed: Box<dyn WindowApp> = Box::new(TypedWindowApp {
@@ -462,7 +500,15 @@ impl Host {
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         });
-        finish_shared_host(
+        let on_window = spec
+            .on_window
+            .take()
+            .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
+        let on_window_released = spec
+            .on_window_released
+            .take()
+            .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
+        let mut host = finish_shared_host(
             typed,
             SharedHostFinish {
                 prep,
@@ -477,6 +523,8 @@ impl Host {
                 options: spec.options,
                 logical_position: spec.placement.logical_position,
                 initial_placement: spec.placement.initial_placement,
+                offscreen_placement: spec.placement.offscreen_placement,
+                full_screen_display: spec.placement.full_screen_display,
                 centered: spec.placement.centered,
                 open_as: spec.open_as,
                 macos_window: spec.macos_window,
@@ -485,7 +533,7 @@ impl Host {
                 transient: spec.transient,
                 chrome: spec.chrome,
                 titlebar: spec.titlebar,
-                color_scheme: spec.color_scheme,
+                color_scheme,
                 inhibit_shortcuts: spec.inhibit_shortcuts,
                 window_backdrop: spec.window_backdrop,
                 resize_anchor: spec.resize_anchor,
@@ -495,8 +543,17 @@ impl Host {
                 keep_running: spec.keep_running,
                 prewarm_shaders: spec.prewarm_shaders,
                 on_created: spec.on_created,
+                on_window,
+                on_window_released,
                 on_ready: spec.on_ready,
+                keep_app_alive,
             },
-        )
+        );
+        if keep_app_alive {
+            host.peer_guard = Some(
+                crate::app::shared_runtime::SharedPeerGuard::new(&live_peer_count),
+            );
+        }
+        host
     }
 }

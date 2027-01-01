@@ -6,7 +6,7 @@ use rune_objc::foundation::NSThread;
 use rune_objc::{AnyObject, BOOL, NSPoint, RcBlock, Retained, autoreleasepool, from_objc_bool, msg_send};
 use crate::input::pointer_observer::FollowMode;
 use crate::{OverlayInput, OverlaySupport};
-use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_rect_in_appkit_screen, overlay_rect_on_sized_with, resolve_follow_screen_id, rune_screen_id, rune_screens}, hold::{self, Effect, Event, Hold, Point}};
+use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_rect_in_appkit_screen_with_insets, overlay_rect_on_sized_with, resolve_follow_screen_id, rune_screen_id, rune_screens}, hold::{self, Effect, Event, Hold, Point}};
 
 #[allow(unsafe_code)]
 fn ignores_mouse_events(panel: &NSPanel) -> bool {
@@ -20,6 +20,7 @@ fn ignores_mouse_events(panel: &NSPanel) -> bool {
 #[doc(hidden)] pub struct FollowTrack {
     pub offset: (f32, f32),
     pub policy: crate::PointerEdgePolicy,
+    pub insets: [f32; 4],
     pub cross_display: bool,
     pub managed: bool,
 }
@@ -34,6 +35,7 @@ impl FollowTrack {
             Some(crate::OverlayPlacement::FollowPointer { offset }) => Some(Self {
                 offset,
                 policy,
+                insets: options.pointer_insets,
                 cross_display: options.follow_pointer
                     && options.display == crate::DisplayTarget::UnderPointer,
                 managed,
@@ -242,12 +244,13 @@ impl PointerState {
                 return;
             }
             let current_frame = panel.frame();
-            let next_frame = follow_rect_in_appkit_screen(
+            let next_frame = follow_rect_in_appkit_screen_with_insets(
                 current_screen.frame(),
                 current_frame.size,
                 track.offset,
                 pt,
                 track.policy,
+                track.insets,
             );
             if current_frame != next_frame {
                 window.set_frame(next_frame, false);
@@ -272,7 +275,9 @@ impl PointerState {
             self.display_changed.set(true);
         }
         let moved = self.read(buttons, crate::time::now(), (x, y), inside, display_changed);
-        let ignore = !self.hit(x, y);
+        let wanted_ignore = !self.hit(x, y);
+        let held = rune_transfer::drag_out::macos::hold_mouse_passthrough(panel, wanted_ignore);
+        let ignore = wanted_ignore || held;
         if ignores_mouse_events(panel) != ignore {
             panel.set_ignores_mouse_events(ignore);
             self.trace(panel, "flip", None);
@@ -430,6 +435,13 @@ impl Panel {
             None => {}
         }
         if was.is_some() != cursor.is_some() { self.refresh_monitors(); }
+    }
+    /// Stops reapplying the overlay's cursor without resetting `NSCursor`, leaving AppKit's
+    /// drag-operation badge intact while an external drag hovers the panel.
+    pub fn yield_cursor(&self) {
+        if self.pointer.cursor.replace(None).is_some() {
+            self.refresh_monitors();
+        }
     }
     pub fn set_follow_mode(&self, follow: FollowMode, track: Option<FollowTrack>) {
         self.follow_mode.set(follow);

@@ -113,6 +113,10 @@ web-browser = [
     "dep:js-sys",
     "dep:wasm-bindgen",
 ]
+webm = [
+    "runtime",
+    "dep:libc",
+]
 webp = [
     "runtime",
     "dep:rune-webp",
@@ -129,6 +133,10 @@ path = "tests/scaled_indexed_png.rs"
 [[test]]
 name = "svg_cache_text"
 path = "tests/svg_cache_text.rs"
+
+[[test]]
+name = "svg_seeded_fallback"
+path = "tests/svg_seeded_fallback.rs"
 
 [dependencies.procwatch]
 path = '..\procwatch'
@@ -180,7 +188,9 @@ default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
 optional = true
+default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-exr]
 path = '..\rune-exr'
@@ -240,4 +250,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

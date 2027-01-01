@@ -8,6 +8,8 @@
 mod facade_parity_tests;
 pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod bind_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod builtin_lib;
 pub mod builtin_dxbc;
 pub mod builtin_spv;
@@ -18,8 +20,11 @@ pub mod configure;
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod direct;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 pub mod dx12;
+#[cfg(all(test, not(all(target_os = "windows", feature = "dx12-backend"))))]
+#[path = "dx12/blob.rs"]
+mod dx12_blob;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_win_com as win_com;
@@ -35,17 +40,31 @@ mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
-#[cfg(any(test, target_os = "windows", all(target_vendor = "apple", feature = "metal-backend")))]
+#[cfg(any(test, all(target_os = "windows", feature = "dx12-backend"), all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
 pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+#[cfg(all(test, not(all(target_vendor = "apple", feature = "metal-backend"))))]
+#[path = "metal/pipeline_check.rs"]
+mod metal_pipeline_check;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    not(all(target_vendor = "apple", feature = "metal-backend")),
+))]
+#[path = "metal/cache_temp.rs"]
+mod metal_cache_temp;
 pub mod mipmap;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod msl_version;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pace_state;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod pass_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod pass_validate;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 pub(crate) mod present_gate;
 #[cfg(not(target_arch = "wasm32"))]
@@ -55,7 +74,9 @@ pub mod present_policy;
 pub mod purgeable;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod query_check;
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod render_pass_check;
+#[cfg(any(all(target_os = "windows", feature = "dx12-backend"), target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
 mod retire;
 pub mod selector;
 mod shader_hash;
@@ -69,6 +90,7 @@ mod texture_clear;
     test,
     feature = "test-gpu-noop",
     all(target_vendor = "apple", not(feature = "metal-backend")),
+    all(target_os = "windows", not(feature = "dx12-backend")),
     not(any(
         target_vendor = "apple",
         target_os = "windows",
@@ -82,6 +104,7 @@ pub mod noop;
     test,
     feature = "test-gpu-noop",
     all(target_vendor = "apple", not(feature = "metal-backend")),
+    all(target_os = "windows", not(feature = "dx12-backend")),
     not(any(
         target_vendor = "apple",
         target_os = "windows",
@@ -97,6 +120,10 @@ pub mod vulkan;
 #[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
 #[path = "vulkan/buffer_hazard.rs"]
 mod vulkan_buffer_hazard;
+#[cfg(test)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[path = "vulkan/surface_cache.rs"]
+mod vulkan_surface_cache;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;
@@ -119,8 +146,8 @@ pub use builtin_spv::{
     register_builtin_spv_library, register_effects_spv_library, register_uber_spv_library,
 };
 pub use compact_wide_color::{
-    CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
-    texture_compact_wide_color,
+    CompactWideColorFormat, set_surface_compact_wide_color, set_surface_pass_through_color_space,
+    surface_compact_wide_color, texture_compact_wide_color,
 };
 pub use bundle::{
     RenderBundle, RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,
@@ -137,21 +164,26 @@ pub type RequestAdapterOptions<'a, 'b> = types::RequestAdapterOptions<&'a Surfac
 pub use metal::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 pub use metal::exports::*;
-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 pub use dx12::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 pub use dx12::exports::*;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::*;
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "test-gpu-noop"))]
+pub use vulkan::exports::{
+    ExternalBarrierOp, ExternalQueueFamily, VkAdoptDeviceDesc, VkAdoptInstanceDesc, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
+    VkFragmentDensityMap, VkFragmentDensityMapDesc, VkSubmitError, VkYcbcrConversionDesc, VkYcbcrSampler,
+};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use webgpu::exports::*;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::*;
 
 /// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
@@ -194,7 +226,7 @@ pub fn register_builtin_metal_library(
 /// (where macOS already keeps `uber*_native.metallib` separate from `builtin_native.metallib`).
 #[inline]
 pub fn register_uber_shader_library() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     builtin_dxbc::register_uber_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_uber_spv_library();
@@ -212,7 +244,7 @@ pub fn register_uber_shader_library() {
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_effects_metallib();
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     builtin_dxbc::register_effects_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_effects_spv_library();
@@ -251,9 +283,24 @@ pub fn register_wgsl_compiler() {
         let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
     }
     register_metal_wgsl_compiler();
-    #[cfg(all(target_os = "windows", feature = "wgsl-compiler"))]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend", feature = "wgsl-compiler"))]
     if wgsl_hooks::get().is_some() {
         let _installed = dx12::shader::install_hook_bridge();
+    }
+}
+
+/// Whether `device` must bypass Rune's offline precompiled `builtin_spv` archive and compile WGSL
+/// per stage at runtime (for example ARM Mali-G51 `r18p0` on Android, `#12032`).
+#[doc(hidden)]
+pub fn needs_runtime_wgsl_compiler(device: &crate::Device) -> bool {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+    {
+        device.needs_builtin_spv_bypass()
+    }
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
+    {
+        let _ = device;
+        false
     }
 }
 
@@ -540,7 +587,7 @@ pub fn skip_test_without_gpu(error: &str) -> bool {
 #[doc(hidden)]
 pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
     if allow && is_missing_adapter_error(error) {
-        eprintln!("skipped: {error} ({ALLOW_NO_GPU_ENV}=1)");
+        rune_core::eprintln_lossy!("skipped: {error} ({ALLOW_NO_GPU_ENV}=1)");
         return true;
     }
     panic!("{error}");
@@ -552,11 +599,8 @@ use rune_objc::AnyObject;
 /// Creates a `wgpu::Surface<'static>` targeting a live `CALayer` / `CAMetalLayer` pointer on
 /// `instance`.
 ///
-/// Uses Rune's native Metal backend directly when `instance` is a native Metal instance (so lean
-/// Apple builds without `wgpu-metal-fallback` never need `wgpu/metal`'s
-/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant), and falls back to
-/// `SurfaceTargetUnsafe::CoreAnimationLayer` for wgpu Metal instances when
-/// `wgpu-metal-fallback` is enabled.
+/// Uses Rune's native Metal backend directly when `metal-backend` is enabled (and `test-gpu-noop`
+/// is off); otherwise returns an error because Rune no longer ships a `wgpu` Metal fallback.
 ///
 /// # Safety
 ///
@@ -697,8 +741,8 @@ pub fn set_metal_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flig
     }
 }
 
-/// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface so an
-/// off-main-thread `MetalSurfaceLease` can check occlusion without touching AppKit off-thread.
+/// Sets an explicit atomic occlusion override on a native Metal surface, honored both with and
+/// without an off-main-thread `MetalSurfaceLease` (without touching AppKit off-thread).
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 pub fn set_metal_surface_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {

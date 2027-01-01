@@ -358,3 +358,308 @@ fn streaming_cache_reparses_same_blocks_on_append_and_fresh_parses_on_toggle() {
         assert!(c.peek("Live para one\nline two.\n\nLive tail line 1\nLive tail line 2\n", Dialect { hard_breaks: true, ..Dialect::default() }).is_some());
     });
 }
+
+#[test]
+fn github_alerts_are_opt_in_and_render_titles_roles_and_quote_frame_kind() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const SRC: &str = "> [!NOTE]\n> One\n\n> [!TIP]\n> Two\n\n> [!IMPORTANT]\n> Three\n\n> [!WARNING]\n> Four\n\n> [!CAUTION]\n> Five\n\n> [!FOO]\n> Plain";
+
+    // Off by default: marker remains literal and no alert title is emitted.
+    fn off_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(Markdown::new(SRC).build(&k).key("md"))
+    }
+    let mut off = Runtime::new((), off_view, (400.0, 400.0), Env::new(true, 1.0));
+    off.frame(0.0);
+    assert!(off.elements().iter().all(|e| e.key.as_deref() != Some("alert-title")));
+
+    // On: all five alert kinds render titles and expose role="note" + label, while [!FOO] stays plain.
+    struct St { seen: Rc<RefCell<Vec<Option<AlertKind>>>> }
+    fn on_view(s: &St, _: &mut Cx<St>) -> El {
+        let k = crate::Kit::neutral(false);
+        let seen_q = Rc::clone(&s.seen);
+        col().w(400.0).child(
+            Markdown::new(SRC)
+                .alerts(true)
+                .quote_frame(move |el, qf| {
+                    seen_q.borrow_mut().push(qf.alert);
+                    el
+                })
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut on = Runtime::new(St { seen: Rc::default() }, on_view, (400.0, 600.0), Env::new(false, 1.0));
+    on.frame(0.0);
+    assert_eq!(
+        *on.state.seen.borrow(),
+        vec![
+            Some(AlertKind::Note),
+            Some(AlertKind::Tip),
+            Some(AlertKind::Important),
+            Some(AlertKind::Warning),
+            Some(AlertKind::Caution),
+            None,
+        ],
+    );
+    let titles: Vec<String> = on
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("alert-title"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert_eq!(titles, ["Note", "Tip", "Important", "Warning", "Caution"]);
+}
+
+#[test]
+fn details_blocks_are_opt_in_fold_with_app_state_and_stay_open_when_streaming_unclosed() {
+    const SRC: &str = "<details>\n<summary>Build log</summary>\n\nHidden **body**\n\n</details>\n\n<details open>\n<summary>Open log</summary>\n\nShown body\n\n</details>";
+
+    // Off by default: no details-summary emitted.
+    fn off_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(Markdown::new(SRC).build(&k).key("md"))
+    }
+    let mut off = Runtime::new((), off_view, (400.0, 400.0), Env::new(true, 1.0));
+    off.frame(0.0);
+    assert!(off.elements().iter().all(|e| e.key.as_deref() != Some("details-summary")));
+
+    // Dialect::details(true) without handler: both bodies show and summaries are not focusable buttons.
+    fn passive_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(Markdown::new(SRC).dialect(Dialect::new().details(true)).build(&k).key("md"))
+    }
+    let mut passive = Runtime::new((), passive_view, (400.0, 400.0), Env::new(true, 1.0));
+    passive.frame(0.0);
+    let p_els = passive.elements();
+    assert_eq!(p_els.iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 2);
+    assert!(p_els.iter().filter(|e| e.key.as_deref() == Some("details-summary")).all(|e| !e.focusable));
+
+    // With Markdown::details: respects open_attr initially, toggles on press, updates expanded state.
+    struct St {
+        overrides: [Option<bool>; 2],
+    }
+    fn on_view(s: &St, _: &mut Cx<St>) -> El {
+        let k = crate::Kit::neutral(true);
+        let ov = s.overrides;
+        col().w(400.0).child(
+            Markdown::new(SRC)
+                .details(
+                    move |idx, open_attr| ov.get(idx).copied().flatten().unwrap_or(open_attr),
+                    |st: &mut St, idx, open, _| {
+                        if let Some(slot) = st.overrides.get_mut(idx) {
+                            *slot = Some(open);
+                        }
+                    },
+                )
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut rt = Runtime::new(St { overrides: [None, None] }, on_view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let summaries: Vec<_> = els.iter().filter(|e| e.key.as_deref() == Some("details-summary")).collect();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].expanded, Some(false));
+    assert_eq!(summaries[1].expanded, Some(true));
+    assert!(summaries[0].focusable && summaries[1].focusable);
+    assert_eq!(els.iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 1);
+
+    // Toggle first open via state update -> both bodies render (not frozen by memo).
+    rt.update(|s, _| s.overrides[0] = Some(true));
+    rt.frame(0.016);
+    assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 2);
+
+    // Unclosed <details> while streaming stays visible even when open() returns false.
+    fn stream_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(
+            Markdown::new("<details>\n<summary>Live</summary>\n\nArriving text")
+                .streaming(true)
+                .details(|_, _| false, |_: &mut (), _, _, _| {})
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut sr = Runtime::new((), stream_view, (400.0, 400.0), Env::new(true, 1.0));
+    sr.frame(0.0);
+    assert_eq!(sr.elements().iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 1);
+}
+
+#[test]
+fn html_breaks_are_opt_in_and_preserve_source_offsets_and_table_row_height() {
+    // Off by default: <br> is dropped like other inline HTML.
+    assert_eq!(
+        parse_with("one<br>two", Dialect::new()),
+        vec![Block::Para(Inline { text: "onetwo".into(), ..Inline::default() })],
+    );
+
+    let on = Dialect::new().html_breaks(true);
+    // All <br> spellings and ASCII letter cases break the line.
+    for tag in ["<br>", "<br/>", "<br />", "<BR>", "<Br/>", "<bR  />"] {
+        let src = format!("one{tag}two");
+        let parsed = parse_with(&src, on);
+        assert_eq!(
+            parsed,
+            vec![Block::Para(Inline { text: "one\ntwo".into(), ..Inline::default() })],
+            "tag={tag:?}",
+        );
+        let two_at = src.find("two").unwrap();
+        assert_eq!(find_with(&src, "two", Case::Sensitive, on), vec![vec![two_at..two_at + 3]]);
+    }
+
+    // Works in headings, list items, and table cells; code spans and code blocks stay literal.
+    let src = "# Top<br>Sub\n\n- a<br/>b\n\n| K | V |\n|---|---|\n| x | one<br />two |\n\n`a<br>b`\n\n```\nc<br>d\n```\n";
+    let blocks = parse_with(src, on);
+    assert!(matches!(&blocks[0], Block::Heading(1, i) if i.text == "Top\nSub"));
+    assert!(matches!(&blocks[1], Block::List { items, .. } if matches!(&items[0][0], Block::Para(i) if i.text == "a\nb")));
+    assert!(matches!(&blocks[2], Block::Table(t) if t.rows[0][1].text == "one\ntwo"));
+    assert!(matches!(&blocks[3], Block::Para(i) if unpadded(&i.text) == "a<br>b"));
+    assert!(matches!(&blocks[4], Block::Code(c) if c == "c<br>d"));
+
+    // With html_as_text also on, <br> breaks the line and other tags (including </br>, <brx>) draw as text.
+    let both = Dialect::new().html_breaks(true).html_as_text(true);
+    let mixed = parse_with("a<br><span>b</span></br><brx>c", both);
+    assert_eq!(
+        mixed,
+        vec![Block::Para(Inline { text: "a\n<span>b</span></br><brx>c".into(), ..Inline::default() })],
+    );
+
+    // Source offsets in a table cell stay exact for find_with and Markdown::rendered.
+    let cell_src = "| K | V |\n|---|---|\n| x | alpha<br>beta |\n";
+    let beta_at = cell_src.find("beta").unwrap();
+    assert_eq!(find_with(cell_src, "beta", Case::Sensitive, on), vec![vec![beta_at..beta_at + 4]]);
+    let rendered = Markdown::new(cell_src).html_breaks(true).rendered();
+    assert_eq!(rendered.find(cell_src, "beta", Case::Sensitive), vec![vec![beta_at..beta_at + 4]]);
+
+    // In a table cell, the row grows to fit the broken lines.
+    fn table_view(_: &(), _: &mut Cx<()>) -> El {
+        const TBL: &str = "| K | V |\n|---|---|\n| x | one<br>two<br>three |\n";
+        let k = crate::Kit::neutral(true);
+        col()
+            .w(400.0)
+            .child(Markdown::new(TBL).html_breaks(false).build(&k).key("tbl-br-off"))
+            .child(Markdown::new(TBL).html_breaks(true).build(&k).key("tbl-br-on"))
+    }
+    let mut rt = Runtime::new((), table_view, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let off_h = find_by_suffix(&rt, "tbl-br-off").rect[3];
+    let on_h = find_by_suffix(&rt, "tbl-br-on").rect[3];
+    assert!(on_h > off_h + 20.0, "table row must grow for <br> lines: off={off_h} on={on_h}");
+
+    // Prefix-by-prefix streaming matches full streaming parse and ends equal to whole parse.
+    for end in (1..=src.len()).filter(|&i| src.is_char_boundary(i)) {
+        let prefix = &src[..end];
+        let ((got, gs, gt, gst, gm), _) = stream_cached_with_meta(prefix, on);
+        let (want, ws, wt, _, wst, wm) = parse_streaming_with(prefix, on);
+        assert_eq!(*got, want, "streaming html_breaks blocks for {prefix:?}");
+        assert_eq!((&gs[..], &gt[..], &gst[..], &gm[..]), (&ws[..], &wt[..], &wst[..], &wm[..]));
+    }
+    assert_eq!(*stream_cached_with_meta(src, on).0.0, blocks);
+}
+
+#[test]
+fn footnotes_are_opt_in_ordered_by_first_use_and_preserve_maps_tasks_frames_and_streaming() {
+    let on = Dialect::new().footnotes(true);
+    let src = "[^unused]: Orphan note.\n\n[^second]: Second body.\n\nAlpha[^first] and[^second] and again[^FIRST] plus[^missing].\n\n[^first]: First body.\n";
+
+    // Off by default: references and definitions remain literal text.
+    let off_blocks = parse_with(src, Dialect::new());
+    assert!(off_blocks.iter().all(|b| !matches!(b, Block::Rule)));
+    assert!(matches!(&off_blocks[2], Block::Para(i) if i.text.contains("[^first]")));
+
+    // On: numbered from 1 in order of first use (case-insensitive), repeated ref keeps its number,
+    // undefined ref stays as written, definitions follow a trailing rule with unreferenced last.
+    let (blocks, _, tasks, _, starts, _) = parse_doc_with(src, on);
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(&blocks[0], Block::Para(i) if i.text == "Alpha¹ and² and again¹ plus[^missing]."));
+    assert_eq!(blocks[1], Block::Rule);
+    let Block::List { start: Some(1), items } = &blocks[2] else {
+        panic!("expected trailing ordered list, got {:?}", blocks[2]);
+    };
+    assert_eq!(items.len(), 3);
+    assert!(matches!(&items[0][0], Block::Para(i) if i.text == "First body."));
+    assert!(matches!(&items[1][0], Block::Para(i) if i.text == "Second body."));
+    assert!(matches!(&items[2][0], Block::Para(i) if i.text == "Orphan note."));
+    assert_eq!(tasks, vec![None, None, None]);
+    assert!(starts.windows(2).all(|w| w[0] <= w[1]), "block_starts must be non-decreasing: {starts:?}");
+
+    // Find and Markdown::rendered map text inside reordered footnotes back to original source bytes.
+    for needle in ["Orphan", "Second", "First", "plus"] {
+        let at = src.find(needle).unwrap();
+        let want = vec![vec![at..at + needle.len()]];
+        assert_eq!(find_with(src, needle, Case::Sensitive, on), want, "find_with {needle}");
+        let rendered = Markdown::new(src).footnotes(true).rendered();
+        assert_eq!(rendered.find(src, needle, Case::Sensitive), want, "rendered.find {needle}");
+    }
+
+    // Multi-block footnote (defined before body) with code and task item keeps on_task offsets and
+    // code_frame indices/languages aligned with rendered order.
+    const RICH: &str = "[^n]: Note intro.\n\n    ```rust\n    let note = 1;\n    ```\n\n    - [ ] note task\n\nBody[^n].\n\n```python\nbody = 2\n```\n\n- [ ] body task\n";
+    struct St {
+        frames: Rc<RefCell<Vec<(usize, Option<String>, String)>>>,
+        toggled: Vec<(usize, bool)>,
+    }
+    fn rich_view(s: &St, _: &mut Cx<St>) -> El {
+        let k = crate::Kit::neutral(true);
+        let frames = Rc::clone(&s.frames);
+        col().w(480.0).child(
+            Markdown::new(RICH)
+                .footnotes(true)
+                .code_frame(move |card, cf| {
+                    frames.borrow_mut().push((cf.index, cf.language.map(str::to_owned), cf.source.to_owned()));
+                    card
+                })
+                .on_task(|st: &mut St, _, at, checked| st.toggled.push((at, checked)))
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut rt = Runtime::new(St { frames: Rc::default(), toggled: Vec::new() }, rich_view, (480.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(
+        *rt.state.frames.borrow(),
+        vec![
+            (0, Some("python".into()), "body = 2".into()),
+            (1, Some("rust".into()), "let note = 1;".into()),
+        ],
+    );
+    let mut controls: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "checkbox")
+        .collect();
+    controls.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+    assert_eq!(controls.len(), 2, "expected body and footnote task checkboxes");
+    for c in controls {
+        let pt = (c.rect[0] + c.rect[2] * 0.5, c.rect[1] + c.rect[3] * 0.5);
+        rt.pointer_move(pt.0, pt.1);
+        rt.pointer_down(pt.0, pt.1);
+        rt.pointer_up(pt.0, pt.1);
+        rt.frame(1.0 / 60.0);
+    }
+    let body_task_at = RICH.find("[ ] body task").unwrap();
+    let note_task_at = RICH.find("[ ] note task").unwrap();
+    assert_eq!(rt.state.toggled, vec![(body_task_at, true), (note_task_at, true)]);
+
+    // References inside a footnote definition defined before the body are numbered after body refs.
+    let nested = "[^a]: See[^b].\n\n[^b]: Leaf.\n\nMain[^a].\n";
+    let nb = parse_with(nested, on);
+    assert!(matches!(&nb[0], Block::Para(i) if i.text == "Main¹."));
+    let Block::List { items: nitems, .. } = &nb[2] else { panic!("expected footnote list") };
+    assert!(matches!(&nitems[0][0], Block::Para(i) if i.text == "See²."));
+    assert!(matches!(&nitems[1][0], Block::Para(i) if i.text == "Leaf."));
+
+    // Streaming in 1-byte/char pieces matches full streaming parse and ends equal to whole parse.
+    for end in (1..=src.len()).filter(|&i| src.is_char_boundary(i)) {
+        let prefix = &src[..end];
+        let ((got, gs, gt, gst, gm), _) = stream_cached_with_meta(prefix, on);
+        let (want, ws, wt, _, wst, wm) = parse_streaming_with(prefix, on);
+        assert_eq!(*got, want, "streaming footnotes blocks for {prefix:?}");
+        assert_eq!((&gs[..], &gt[..], &gst[..], &gm[..]), (&ws[..], &wt[..], &wst[..], &wm[..]));
+    }
+    assert_eq!(*stream_cached_with_meta(src, on).0.0, blocks);
+}

@@ -15,6 +15,14 @@ use crate::types::{
 use super::auto_height::subtree_height_monotonic;
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
+/// Sub-pixel tolerance (in layout points) for flex line-breaking in [`collect_flex_lines`].
+///
+/// Matches the `1/256` slack (`FIT_SLACK`) used for text line wrapping: a wrapping flex container
+/// sized to its own max-content width computes its outer size via `items.sum() + sum_axis_gaps +
+/// inset` and is later laid out with `avail_main = outer - inset`, where `f32` rounding can leave
+/// the line length a few ULPs above `avail_main`.
+const FLEX_WRAP_SLACK: f32 = 1.0 / 256.0;
+
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn stretched_cross_size(
     c: &AlgoConstants,
@@ -291,14 +299,15 @@ pub(super) fn collect_flex_lines(
         AvailableSpace::Definite(avail_main) => {
             let gap = c.gap.main_axis(dir);
             let items = &scratch.flex_items;
+            let limit = avail_main + FLEX_WRAP_SLACK;
             let mut cursor = item_base;
             while cursor < item_end {
-                let mut len = 0.0;
+                let mut items_main = 0.0;
                 let mut end = item_end;
                 for idx in cursor..item_end {
-                    let g = if idx == cursor { 0.0 } else { gap };
-                    len += items[idx].hypothetical_outer_size.main_axis(dir) + g;
-                    if len > avail_main && idx != cursor {
+                    items_main += items[idx].hypothetical_outer_size.main_axis(dir);
+                    let len = items_main + sum_axis_gaps(gap, idx - cursor + 1);
+                    if len > limit && idx != cursor {
                         end = idx;
                         break;
                     }
@@ -325,7 +334,14 @@ pub(super) fn try_resolve_container_main_sync(
     let le = s.line_end as usize;
     let raw_outer = match s.available_space.main_axis(dir) {
         AvailableSpace::Definite(avail_main) => {
-            let longest = longest_line_basis(&solver.store.scratch, lb, le, dir, s.constants.gap.main_axis(dir));
+            let longest = longest_line_definite(
+                &solver.store.scratch,
+                lb,
+                le,
+                dir,
+                s.constants.gap.main_axis(dir),
+                avail_main,
+            );
             let sz = longest + main_inset;
             if le - lb > 1 { sz.max(avail_main) } else { sz }
         }
@@ -339,27 +355,82 @@ pub(super) fn try_resolve_container_main_sync(
 }
 
 #[inline]
+fn item_basis_len(c: &crate::scratch::FlexItem, dir: crate::types::FlexDirection) -> f32 {
+    let pb = (c.padding + c.border).main_axis_sum(dir);
+    let mm = c.margin.main_axis_sum(dir);
+    if c.flex_basis_is_definite() {
+        (c.flex_basis.maybe_max(c.min_size.main_axis(dir).to_option()) + mm).max(pb)
+    } else {
+        c.flex_basis
+            .maybe_clamp(c.min_size.main_axis(dir).to_option(), c.max_size.main_axis(dir).to_option())
+            .max(pb)
+            + mm
+    }
+}
+
+#[inline]
 fn longest_line_basis(sc: &SolverScratch, lb: usize, le: usize, dir: crate::types::FlexDirection, gap: f32) -> f32 {
     sc.flex_lines[lb..le]
         .iter()
         .map(|line| {
             let slice = &sc.flex_items[line.start as usize..line.end as usize];
-            let total: f32 = slice
-                .iter()
-                .map(|c| {
+            let total: f32 = slice.iter().map(|c| item_basis_len(c, dir)).sum();
+            total + sum_axis_gaps(gap, slice.len())
+        })
+        .max_by(|a, b| a.total_cmp(b))
+        .unwrap_or(0.0)
+}
+
+/// Computes the longest line length for an auto-main container under definite available space.
+///
+/// For rows, a growable non-scroll item with a definite `flex-basis` (such as `flex: 1 1 0`) and
+/// an explicit preferred `width` contributes that width (clamped by `min`/`max` and capped at
+/// `avail_main`), matching CSS Flexbox §9.9.3 and [`step_container_main_size`]. Columns keep using
+/// `flex_basis` alone so an item's `height` does not inflate an auto-height column.
+#[inline]
+fn longest_line_definite(
+    sc: &SolverScratch,
+    lb: usize,
+    le: usize,
+    dir: crate::types::FlexDirection,
+    gap: f32,
+    avail_main: f32,
+) -> f32 {
+    if !dir.is_row() {
+        return longest_line_basis(sc, lb, le, dir, gap);
+    }
+    sc.flex_lines[lb..le]
+        .iter()
+        .map(|line| {
+            let slice = &sc.flex_items[line.start as usize..line.end as usize];
+            let mut basis_sum = 0.0f32;
+            let mut pref_sum = 0.0f32;
+            for c in slice {
+                let basis_len = item_basis_len(c, dir);
+                basis_sum += basis_len;
+                if c.flex_basis_is_definite()
+                    && c.flex_grow > 0.0
+                    && !c.is_scroll_container()
+                    && let Some(pref) = c.size.main_axis(dir).to_option()
+                {
                     let pb = (c.padding + c.border).main_axis_sum(dir);
                     let mm = c.margin.main_axis_sum(dir);
-                    if c.flex_basis_is_definite() {
-                        (c.flex_basis.maybe_max(c.min_size.main_axis(dir).to_option()) + mm).max(pb)
-                    } else {
-                        c.flex_basis
-                            .maybe_clamp(c.min_size.main_axis(dir).to_option(), c.max_size.main_axis(dir).to_option())
-                            .max(pb)
-                            + mm
-                    }
-                })
-                .sum();
-            total + sum_axis_gaps(gap, slice.len())
+                    let min_m = c.min_size.main_axis(dir).to_option();
+                    let max_m = c.max_size.main_axis(dir).to_option();
+                    let base = c.flex_basis.max(pref.maybe_min(max_m));
+                    pref_sum += (base.maybe_max(min_m) + mm).max(pb);
+                } else {
+                    pref_sum += basis_len;
+                }
+            }
+            let gap_sum = sum_axis_gaps(gap, slice.len());
+            let basis_len = basis_sum + gap_sum;
+            let pref_len = pref_sum + gap_sum;
+            if pref_len > basis_len {
+                pref_len.min(avail_main).max(basis_len)
+            } else {
+                basis_len
+            }
         })
         .max_by(|a, b| a.total_cmp(b))
         .unwrap_or(0.0)
@@ -420,7 +491,9 @@ pub(super) fn recompute_container_main_after_remeasure(
         .unwrap_or(0.0);
     let raw_outer = match s.available_space.main_axis(dir) {
         AvailableSpace::Definite(avail_main) => {
-            let sz = longest_line_basis(&solver.store.scratch, lb, le, dir, base_gap) + main_inset;
+            let longest =
+                longest_line_definite(&solver.store.scratch, lb, le, dir, base_gap, avail_main);
+            let sz = longest + main_inset;
             if le - lb > 1 { sz.max(avail_main) } else { sz }
         }
         AvailableSpace::MinContent if s.constants.is_wrap => {

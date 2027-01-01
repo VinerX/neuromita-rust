@@ -128,6 +128,7 @@ impl LayoutStore {
 
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
+        if self.scratch.baseline_probe_depth != 0 { return; }
         if !self.boxes[idx].bit_eq(&BoxLayout::ZERO) {
             self.mark_box_written(idx);
             self.boxes[idx] = BoxLayout::ZERO;
@@ -144,6 +145,7 @@ impl LayoutStore {
 
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub(crate) fn set_box_x(&mut self, idx: usize, next_x: f32) {
+        if self.scratch.baseline_probe_depth != 0 { return; }
         if self.boxes[idx].x.to_bits() != next_x.to_bits() {
             self.mark_box_written(idx);
             self.boxes[idx].x = next_x;
@@ -357,13 +359,13 @@ impl LayoutStore {
                 self.evict_uniform_grid_unjournaled(id.0 as u64);
             }
         }
-        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        self.clear_cache_journaled(idx);
         let mut had_ancestors = false;
         for anc in ancestors {
             had_ancestors = true;
             let ai = anc.0 as usize;
             let was_empty = matches!(
-                self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
+                self.clear_cache_journaled(ai),
                 ClearState::AlreadyEmpty
             );
             if self.has_uniform_grid_tracking() {
@@ -417,7 +419,7 @@ impl LayoutStore {
         ancestors: impl IntoIterator<Item = SlotId>,
     ) {
         let idx = id.0 as usize;
-        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        self.clear_cache_journaled(idx);
         if self.has_uniform_grid_tracking() {
             if self.phase == CommitPhase::BetweenCommits {
                 self.invalidate_uniform_grid_ancestor_slot(id.0, false);
@@ -428,7 +430,7 @@ impl LayoutStore {
         for anc in ancestors {
             let ai = anc.0 as usize;
             let was_empty = matches!(
-                self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
+                self.clear_cache_journaled(ai),
                 ClearState::AlreadyEmpty
             );
             if self.has_uniform_grid_tracking() {

@@ -60,26 +60,27 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
 }
 
 /// Whether the OS reports an active screen reader (VoiceOver on macOS, `SPI_GETSCREENREADER` on
-/// Windows, or AT-SPI `ScreenReaderEnabled` on Linux); Switch Control and
-/// `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools return `false`.
+/// Windows, AT-SPI `ScreenReaderEnabled` on Linux, or `AccessibilityManager.isTouchExplorationEnabled`
+/// on Android); Switch Control and `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools
+/// return `false`.
 #[cfg_attr(
     not(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     )),
     allow(dead_code)
 )]
 #[doc(hidden)] pub fn system_screen_reader_active() -> bool {
     #[cfg(not(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     )))]
     {
         false
     }
     #[cfg(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     ))]
     {
         if crate::a11y::env_a11y_disabled() {
@@ -97,5 +98,29 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
         {
             unix::screen_reader_active()
         }
+        #[cfg(target_os = "android")]
+        {
+            crate::platform::preferences::read_android_screen_reader()
+        }
     }
+}
+
+/// Re-samples [`system_screen_reader_active`] when `woken` has latched since the previous check,
+/// updating `rt` (and Windows static text-run expansion when `accessibility` is enabled). Returns
+/// `true` when the value flipped for a view that reads it.
+#[inline]
+#[doc(hidden)] pub fn refresh_screen_reader_if_woken(
+    woken: &std::sync::atomic::AtomicBool,
+    rt: &mut crate::runtime::RuntimeCore,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if !(woken.load(Ordering::Acquire) && woken.swap(false, Ordering::AcqRel)) {
+        return false;
+    }
+    let was_sr = rt.host.system_screen_reader;
+    let sr = system_screen_reader_active();
+    rt.set_system_screen_reader(sr);
+    #[cfg(all(feature = "accessibility", target_os = "windows"))]
+    rt.set_a11y_expand_static_text_runs(sr);
+    was_sr != sr && rt.system_screen_reader_read()
 }

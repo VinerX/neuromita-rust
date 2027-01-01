@@ -304,11 +304,14 @@ impl PopupListCore {
         let has_chrome = header.is_some() || footer.is_some();
         let list = self.build_list_inner(k, bind);
 
-        let mut content = col().key(key).preserve_focus_on_press(true).w(width);
+        let mut content = col()
+            .key(key)
+            .preserve_focus_on_press(true)
+            .w(width)
+            .child(crate::headless::dialog_focus_shield());
         if !has_chrome {
             content = content.padding(padding);
         }
-        content = bind.bind_content(content);
         if let Some(observer) = outside_observer {
             content = content.child(observer);
         }
@@ -515,7 +518,8 @@ impl<S: 'static> PopupList<S> {
         /// [`El::on_any_press`](rune::El::on_any_press), leaving the returned surface element's own
         /// `on_any_press` slot untouched if a caller attaches one. When a press lands outside the
         /// popup's bounds, [`Self::on_outside_press`] (if set) runs first, then [`Self::on_close`]
-        /// (if set), letting underlying clicks (such as toolbar or dock buttons), hover, and wheel
+        /// (if set, for primary, secondary, and middle presses; `Back`, `Forward`, and `Other` are
+        /// ignored), letting underlying clicks (such as toolbar or dock buttons), hover, and wheel
         /// events pass straight through.
         ///
         /// ```

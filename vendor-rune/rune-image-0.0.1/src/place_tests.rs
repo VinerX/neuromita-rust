@@ -114,7 +114,7 @@ fn fill_crops_and_clamps_to_visible_source_window() {
 fn unscaled_handles_smaller_larger_and_mixed_axes_and_ignores_fit_variant() {
     let smaller_place = SurfacePlace::CENTRED.with_unscaled(true);
     // 51x31 in 100x100: (100 - 51)/2 = 24.5 -> snapped 25, (100 - 31)/2 = 34.5 -> snapped 35.
-    for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch] {
+    for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch, SurfaceFit::ScaleDown] {
         assert_eq!(
             mode.placement(smaller_place, [100.0, 100.0], (51, 31)),
             Some(([25.0, 35.0, 51.0, 31.0], [0.0, 0.0, 1.0, 1.0])),
@@ -336,7 +336,7 @@ fn hidpi_scales_snap_on_device_grid_and_match_manual_device_pixel_scaling() {
     // match manual device-pixel scaling, and round-trip exact top-left and bottom-right corners
     // (including 1.5x and 1.75x where `(rect[1] + rect[3]) * scale` rounds 1 ULP past the edge).
     for scale in [1.0f32, 1.1, 1.25, 1.333_333_4, 1.5, 1.75, 2.0] {
-        for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch] {
+        for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch, SurfaceFit::ScaleDown] {
             for place in [c, unscaled, SurfacePlace::anchored(Align::Start, Align::End)] {
                 let elem = [101.3, 77.7];
                 let img = (317, 113);
@@ -449,7 +449,7 @@ fn round_trip_matches_fit_in_across_all_nine_anchors_and_snap_weights() {
         for ay in aligns {
             for unscaled in [false, true] {
                 let place = SurfacePlace::anchored(ax, ay).with_unscaled(unscaled);
-                for fit_mode in [None, Some(SurfaceFit::Fit), Some(SurfaceFit::Fill), Some(SurfaceFit::Stretch)] {
+                for fit_mode in [None, Some(SurfaceFit::Fit), Some(SurfaceFit::Fill), Some(SurfaceFit::Stretch), Some(SurfaceFit::ScaleDown)] {
                     for elem in [[100.0f32, 77.0], [77.3, 100.0], [0.5, 40.0], [40.0, 0.5]] {
                         for img in [(300u32, 100), (100, 300), (41, 29), (200, 200)] {
                             for snap in [0.0f32, 0.5, 1.0, f32::NAN] {
@@ -480,7 +480,7 @@ fn round_trip_matches_fit_in_across_all_nine_anchors_and_snap_weights() {
 #[test]
 fn degenerate_zero_negative_and_non_finite_inputs_return_none_without_panicking() {
     let c = SurfacePlace::CENTRED;
-    let modes = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch];
+    let modes = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch, SurfaceFit::ScaleDown];
 
     for mode in modes {
         // Zero image dimensions.
@@ -691,4 +691,238 @@ fn fit_in_exact_eliminates_snap_slivers_and_jitter() {
             ([10.0, 35.0, 40.0, 10.0], whole),
         );
     }
+}
+
+#[test]
+fn image_rect_guards_zero_source_non_positive_non_finite_and_overflow() {
+    let places = [
+        SurfacePlace::CENTRED,
+        SurfacePlace::anchored(Align::Start, Align::Start),
+        SurfacePlace::anchored(Align::End, Align::End),
+        SurfacePlace::CENTRED.with_unscaled(true),
+        SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(true),
+    ];
+    let fits = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch, SurfaceFit::ScaleDown];
+
+    // Zero source dimensions never divide by zero or return NaN/±inf.
+    let node = [12.0, 34.0, 100.0, 80.0];
+    for source in [[0, 100], [100, 0], [0, 0]] {
+        for fit in fits {
+            for place in places {
+                let r = image_rect(node, source, fit, place);
+                assert_eq!(r, [12.0, 34.0, 0.0, 0.0], "source={source:?} fit={fit:?} place={place:?}");
+            }
+        }
+    }
+
+    // Non-positive or non-finite node extents return an empty rect at the node's origin.
+    for bad_node in [
+        [12.0, 34.0, 0.0, 80.0],
+        [12.0, 34.0, 100.0, 0.0],
+        [12.0, 34.0, -50.0, 80.0],
+        [12.0, 34.0, 100.0, -50.0],
+        [12.0, 34.0, f32::NAN, 80.0],
+        [12.0, 34.0, 100.0, f32::NAN],
+        [12.0, 34.0, f32::INFINITY, 80.0],
+        [12.0, 34.0, 100.0, f32::NEG_INFINITY],
+    ] {
+        for fit in fits {
+            for place in places {
+                let r = image_rect(bad_node, [100, 50], fit, place);
+                assert_eq!(r, [12.0, 34.0, 0.0, 0.0], "node={bad_node:?} fit={fit:?} place={place:?}");
+            }
+        }
+    }
+
+    // Non-finite node origin returns an all-zero finite rect.
+    for bad_origin in [
+        [f32::NAN, 34.0, 100.0, 80.0],
+        [12.0, f32::INFINITY, 100.0, 80.0],
+        [f32::NEG_INFINITY, f32::NAN, 100.0, 80.0],
+    ] {
+        for fit in fits {
+            for place in places {
+                let r = image_rect(bad_origin, [100, 50], fit, place);
+                assert_eq!(r, [0.0, 0.0, 0.0, 0.0], "origin={bad_origin:?} fit={fit:?} place={place:?}");
+            }
+        }
+    }
+
+    // Extreme aspect ratio where Fill scaling overflows f32 stays finite and empty.
+    for place in [SurfacePlace::CENTRED, SurfacePlace::anchored(Align::Start, Align::Start)] {
+        let r = image_rect([12.0, 34.0, 1e38, 1.0], [1, 100], SurfaceFit::Fill, place);
+        assert_eq!(r, [12.0, 34.0, 0.0, 0.0], "overflow Fill place={place:?}");
+    }
+
+    // Valid defaults are unchanged.
+    assert_eq!(
+        image_rect([0.0, 0.0, 120.0, 50.0], [100, 50], SurfaceFit::Fit, SurfacePlace::CENTRED),
+        [10.0, 0.0, 100.0, 50.0],
+    );
+    assert_eq!(
+        image_rect([7.0, 9.0, 120.0, 50.0], [300, 100], SurfaceFit::Stretch, SurfacePlace::CENTRED),
+        [7.0, 9.0, 120.0, 50.0],
+    );
+    assert_eq!(
+        image_rect([0.2, 0.4, 120.0, 50.0], [100, 50], SurfaceFit::Fit, SurfacePlace::CENTRED.with_unscaled(true)),
+        [10.0, 0.0, 100.0, 50.0],
+    );
+}
+
+#[test]
+fn unit_scale_odd_overflow_snaps_crop_to_whole_texels() {
+    let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+    let unscaled = SurfacePlace::CENTRED.with_unscaled(true);
+
+    // Centred 160x96 at 1:1 in 41x41 overflows by 119 and 55 texels (odd on both axes).
+    let (rect, crop_rest) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, 41.0, 41.0], (160, 96), 1.0);
+    assert_eq!(rect, [0.0, 0.0, 41.0, 41.0]);
+    near2(Some([crop_rest[0] * 160.0, crop_rest[1] * 96.0]), [60.0, 28.0], 1e-3, "unscaled rest start");
+    near2(Some([crop_rest[2] * 160.0, crop_rest[3] * 96.0]), [101.0, 69.0], 1e-3, "unscaled rest end");
+
+    // Moving / unsnapped (`snap_weight == 0`) keeps the exact half-texel start; intermediate weight blends.
+    let (_, crop_move) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, 41.0, 41.0], (160, 96), 0.0);
+    near2(Some([crop_move[0] * 160.0, crop_move[1] * 96.0]), [59.5, 27.5], 1e-3, "unscaled moving start");
+    let (_, crop_mid) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, 41.0, 41.0], (160, 96), 0.5);
+    near2(Some([crop_mid[0] * 160.0, crop_mid[1] * 96.0]), [59.75, 27.75], 1e-3, "unscaled mid-blend start");
+    near2(Some([(crop_mid[2] - crop_mid[0]) * 160.0, (crop_mid[3] - crop_mid[1]) * 96.0]), [41.0, 41.0], 1e-3, "unscaled mid-blend span");
+
+    // `SurfaceFit::Fill` at unit scale snaps the overflowing axis on both orientations and stays exact at u=0.
+    let (_, fill_x) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 96.0], (160, 96), 1.0);
+    near2(Some([fill_x[0] * 160.0, fill_x[1] * 96.0]), [60.0, 0.0], 1e-3, "fill 1:1 x-overflow");
+    near2(Some([fill_x[2] * 160.0, fill_x[3] * 96.0]), [101.0, 96.0], 1e-3, "fill 1:1 x-overflow end");
+    let (_, fill_y) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 160.0, 41.0], (160, 96), 1.0);
+    near2(Some([fill_y[0] * 160.0, fill_y[1] * 96.0]), [0.0, 28.0], 1e-3, "fill 1:1 y-overflow");
+    near2(Some([fill_y[2] * 160.0, fill_y[3] * 96.0]), [160.0, 69.0], 1e-3, "fill 1:1 y-overflow end");
+    let (_, fill_x_move) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 96.0], (160, 96), 0.0);
+    near2(Some([fill_x_move[0] * 160.0, fill_x_move[1] * 96.0]), [59.5, 0.0], 1e-3, "fill 1:1 moving");
+
+    // Odd/even overflows on each axis and anchor stay whole-texel aligned, span-preserving, and in [0, 1].
+    for (w, h) in [(41.0, 41.0), (41.0, 40.0), (40.0, 41.0), (40.0, 40.0), (159.0, 95.0), (160.0, 95.0)] {
+        for ax in [Align::Start, Align::Center, Align::End] {
+            for ay in [Align::Start, Align::Center, Align::End] {
+                let place = SurfacePlace::anchored(ax, ay).with_unscaled(true);
+                let (r, [x0, y0, x1, y1]) = fit_in(Some(SurfaceFit::Fit), place, [3.0, 5.0, w, h], (160, 96), 1.0);
+                assert_eq!(r, [3.0, 5.0, w, h]);
+                assert!(whole(x0 * 160.0) && whole(y0 * 96.0), "{w}x{h} ({ax:?},{ay:?}): [{x0}, {y0}]");
+                assert!(((x1 - x0) * 160.0 - w).abs() < 1e-3 && ((y1 - y0) * 96.0 - h).abs() < 1e-3);
+                assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= 1.0 && y1 <= 1.0, "{w}x{h} ({ax:?},{ay:?}): [{x1}, {y1}]");
+            }
+        }
+    }
+
+    // Near-integer box widths within `fit_in_exact`'s `1/512` snap window must stay clamped within [0, 1].
+    for w in [159.001_f32, 159.999, 158.999] {
+        for align in [Align::Start, Align::Center, Align::End] {
+            let place = SurfacePlace::anchored(align, Align::Center).with_unscaled(true);
+            let (_, [x0, y0, x1, y1]) = fit_in(Some(SurfaceFit::Fit), place, [0.0, 0.0, w, 96.0], (160, 96), 1.0);
+            assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= 1.0 && y1 <= 1.0, "w={w} {align:?}: [{x0}, {x1}]");
+            assert!(whole(x0 * 160.0), "w={w} {align:?}: x0={x0}");
+        }
+    }
+
+    // Consistent side for the odd texel across sizes (including odd sizes where f32 `(1 - span) * 0.5 * n` drifts below .5).
+    for texels in [96_u32, 97, 160, 1000, 1921, 3999, 4000] {
+        for shown in 1..=texels.min(1200) {
+            let ([.., w, _], [x0, _, x1, _]) = fit_in(Some(SurfaceFit::Fit), unscaled, [0.0, 0.0, shown as f32, 10.0], (texels, 10), 1.0);
+            let want = (texels - shown).div_ceil(2) as f32;
+            let (start, end) = (x0 * texels as f32, x1 * texels as f32);
+            assert!(w == shown as f32 && (start - want).abs() < 1e-2, "{shown}/{texels}: got {start}, want {want}");
+            assert!((end - want - shown as f32).abs() < 1e-2 && x1 <= 1.0, "{shown}/{texels}: end {end}, x1={x1}");
+        }
+    }
+
+    // Scaled `SurfaceFit::Fill` crops must remain exact and fractional (defaults that must not move).
+    let (r2x, c2x) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 192.0], (160, 96), 1.0);
+    assert_eq!((r2x, c2x[1], c2x[3]), ([0.0, 0.0, 41.0, 192.0], 0.0, 1.0));
+    near2(Some([c2x[0] * 160.0, c2x[2] * 160.0]), [69.75, 90.25], 1e-3, "2x fill stays exact");
+
+    let (_, c_near_1x) = fit_in(Some(SurfaceFit::Fill), SurfacePlace::CENTRED, [0.0, 0.0, 41.0, 97.0], (160, 96), 1.0);
+    let want_near = (160.0 - 41.0 * 96.0 / 97.0) * 0.5;
+    assert!((c_near_1x[0] * 160.0 - want_near).abs() < 1e-3, "97/96 fill stays exact: {} vs {want_near}", c_near_1x[0] * 160.0);
+
+    // Public `placement` and `source_point` stay aligned with the snapped 1:1 crop.
+    near2(SurfaceFit::Fill.source_point(SurfacePlace::CENTRED, [41.0, 96.0], (160, 96), [0.0, 0.0]), [60.0, 0.0], 1e-3, "source_point fill 1:1");
+    near2(SurfaceFit::Fit.source_point(unscaled, [41.0, 41.0], (160, 96), [0.0, 0.0]), [60.0, 28.0], 1e-3, "source_point unscaled");
+}
+
+#[test]
+fn scale_down_keeps_small_images_unit_scale_and_shrinks_large_ones() {
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    let c = SurfacePlace::CENTRED;
+    let size = (96, 64);
+
+    // Smaller than the box (and exact match) stays 1:1 in device pixels with anchor snapping.
+    assert_eq!(
+        SurfaceFit::ScaleDown.placement(c, [200.0, 120.0], size),
+        Some(([52.0, 28.0, 96.0, 64.0], whole)),
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.placement(c, [96.0, 64.0], size),
+        Some(([0.0, 0.0, 96.0, 64.0], whole)),
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.placement(c, [100.0, 100.0], (51, 31)),
+        Some(([25.0, 35.0, 51.0, 31.0], whole)),
+    );
+    let start_end = SurfacePlace::anchored(Align::Start, Align::End);
+    assert_eq!(
+        SurfaceFit::ScaleDown.placement(start_end, [200.0, 120.0], size),
+        Some(([0.0, 56.0, 96.0, 64.0], whole)),
+    );
+
+    // Larger than the box on either or both axes scales down identically to `Fit`.
+    for [bw, bh] in [[72.0, 40.0], [40.0, 72.0], [95.0, 300.0], [300.0, 63.0]] {
+        let rect = [0.0, 0.0, bw, bh];
+        for snap in [0.0, 1.0] {
+            assert_eq!(
+                fit_in(Some(SurfaceFit::ScaleDown), c, rect, size, snap),
+                fit_in(Some(SurfaceFit::Fit), c, rect, size, snap),
+                "box=[{bw}, {bh}] snap={snap}",
+            );
+        }
+    }
+
+    // 1x source_point mapping (inside, outside in margin, and clamped).
+    assert_eq!(SurfaceFit::ScaleDown.source_point(c, [200.0, 120.0], size, [52.0, 28.0]), Some([0.0, 0.0]));
+    assert_eq!(SurfaceFit::ScaleDown.source_point(c, [200.0, 120.0], size, [52.5, 28.5]), Some([0.5, 0.5]));
+    assert_eq!(SurfaceFit::ScaleDown.source_point(c, [200.0, 120.0], size, [148.0, 92.0]), Some([96.0, 64.0]));
+    assert_eq!(SurfaceFit::ScaleDown.source_point(c, [200.0, 120.0], size, [51.5, 28.5]), None);
+    assert_eq!(SurfaceFit::ScaleDown.source_point_clamped(c, [200.0, 120.0], size, [0.0, 120.0]), Some([0.0, 64.0]));
+
+    // 1x vs 2x HiDPI: 96x64 in 80x60 pt shrinks at 1x, but fits at 1:1 device px (48x32 pt) at 2x
+    // because 80x60 pt is 160x120 device px.
+    assert_eq!(
+        SurfaceFit::ScaleDown.placement_scaled(c, [80.0, 60.0], size, 1.0),
+        SurfaceFit::Fit.placement_scaled(c, [80.0, 60.0], size, 1.0),
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.placement_scaled(c, [80.0, 60.0], size, 2.0),
+        Some(([16.0, 14.0, 48.0, 32.0], whole)),
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.source_point_scaled(c, [80.0, 60.0], size, [16.0, 14.0], 2.0),
+        Some([0.0, 0.0]),
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.source_point_scaled(c, [80.0, 60.0], size, [40.0, 30.0], 2.0),
+        Some([48.0, 32.0]),
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.source_point_scaled(c, [80.0, 60.0], size, [15.5, 30.0], 2.0),
+        None,
+    );
+    assert_eq!(
+        SurfaceFit::ScaleDown.source_point_clamped_scaled(c, [80.0, 60.0], size, [80.0, 0.0], 2.0),
+        Some([96.0, 0.0]),
+    );
+
+    // Native surface `image_rect` also caps at 1:1 (rounding the origin at unit scale) and shrinks
+    // like `Fit` when oversized.
+    assert_eq!(image_rect([0.0, 0.0, 200.0, 120.0], [96, 64], SurfaceFit::ScaleDown, c), [52.0, 28.0, 96.0, 64.0]);
+    assert_eq!(image_rect([0.2, 0.4, 200.0, 120.0], [96, 64], SurfaceFit::ScaleDown, c), [52.0, 28.0, 96.0, 64.0]);
+    assert_eq!(
+        image_rect([0.0, 0.0, 48.0, 120.0], [96, 64], SurfaceFit::ScaleDown, c),
+        image_rect([0.0, 0.0, 48.0, 120.0], [96, 64], SurfaceFit::Fit, c),
+    );
 }

@@ -14,7 +14,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
 #[inline(never)]
 #[doc(hidden)] pub fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
     use crate::frame::stage::PaintKeepMissReason;
-    if !n.live.is_empty() {
+    if !super::invalidation::live_bindings_static_ok(n) {
         return PaintKeepMissReason::LiveBinding;
     }
     if n.vis.has_surface()
@@ -32,6 +32,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
                 || vc.shader.is_some()
                 || vc.mask.is_some()
                 || vc.motion_blur.is_some()
+                || vc.render_effect.is_some()
                 || vc.alpha_cast != 0
         })
         || n.cold.get().is_some_and(|c| {
@@ -332,7 +333,23 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let mut differ = Vec::new();
         let len = k.subtree_len[r] as usize;
-        if !self.keep_check_instances_match(o, len, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
+        let now_insts = &self.instances[range(now.inst(&k.rec_extras))];
+        let (prev_sid, cur_sid) = (self.paint.spatial.prev_sid_of(o), self.paint.spatial.cur_sid_of(r));
+        let inst_ok = if prev_sid != 0 && cur_sid != 0 && prev_sid != cur_sid && self.paint.spatial.came_from_of(cur_sid) == Some(prev_sid) {
+            let bytes = bytemuck::cast_slice::<Instance, u8>;
+            now_insts.len() == prev.instances.len()
+                && now_insts.iter().zip(prev.instances).all(|(p, q)| {
+                    let exp = if q.spatial_id() == prev_sid { q.with_spatial_id(cur_sid) } else { *q };
+                    bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
+                })
+                && (0..len).all(|d| {
+                    let (ps, cs) = (self.paint.spatial.prev_sid_of(o + d), self.paint.spatial.cur_sid_of(r + d));
+                    if ps == prev_sid { cs == cur_sid } else { ps == 0 && (cs == 0 || cs == cur_sid) }
+                })
+        } else {
+            self.keep_check_instances_match(o, len, was.inst_start, now_insts, prev.instances)
+        };
+        if !inst_ok { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
         if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_mods, &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
@@ -401,9 +418,11 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
                 if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
                     super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
                 }
-                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
-                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
-                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
+                if !shift::layers::is_hidden_shape_slot(&exp, kind) {
+                    if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
+                    else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
+                    else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
+                }
                 if kind == Some(Kind::Layer) { depth += 1; }
             }
             bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))

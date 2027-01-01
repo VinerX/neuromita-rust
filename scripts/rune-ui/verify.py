@@ -26,7 +26,11 @@ for name in ('home', 'home-compact', 'about', 'english', 'roundtrip', 'menu', 's
         assert inside(rect('page-host'), rect('about-footer'))
     elif name == 'settings':
         assert 'page-settings' in elements
-        assert rect('settings-scroll')[1]+rect('settings-scroll')[3] <= rect('settings-footer')[1]+.1
+        tabs = rect('settings-tabs')
+        header = rect('settings-section-header')
+        scroll = rect('settings-scroll-general')
+        assert tabs[1]+tabs[3] <= header[1] and header[1]+header[3] <= scroll[1]
+        assert inside(rect('page-host'), scroll) and scroll[3] > 300
     else:
         assert 'page-home' in elements and 'page-about' not in elements
         for key in ('play-controls', 'releases-card', 'status-rust', 'status-unity'):
@@ -39,7 +43,10 @@ for name in ('home', 'home-compact', 'about', 'english', 'roundtrip', 'menu', 's
         assert rect('play-controls')[0]+rect('play-controls')[2] <= rect('releases-card')[0]
         if name == 'menu':
             assert 'play-menu' in elements
-        expected = {'roundtrip':'Остановить','english':'Play'}.get(name,'Играть')
+        if name == 'roundtrip':
+            # Preview accepts the tap but never starts a Unity process.
+            assert elements['play']['focused'] and not elements['play']['inert']
+        expected = 'Play' if name == 'english' else 'Играть'
         assert elements['play']['label'] == expected, elements['play']['label']
         if name == 'english':
             assert elements['nav-home']['label'] == 'Home'

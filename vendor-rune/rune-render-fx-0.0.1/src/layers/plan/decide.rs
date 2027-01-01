@@ -257,6 +257,7 @@ impl Planner {
                             | Disposition::Cached { .. }
                             | Disposition::Tiled { .. }
                             | Disposition::InlineCutout(_)
+                            | Disposition::InlineErase
                     )
                 )
             {
@@ -272,14 +273,21 @@ impl Planner {
                     self.dispositions[index] = Disposition::Skip;
                     continue;
                 }
-                super::super::cutout::InlineCutout::None => {}
+                super::super::cutout::InlineCutout::Erase
+                    if isolate && matches!(parent, Some(Disposition::Render { .. })) =>
+                {
+                    self.dispositions[index] = Disposition::InlineErase;
+                    continue;
+                }
+                super::super::cutout::InlineCutout::Erase
+                | super::super::cutout::InlineCutout::None => {}
             }
             if !isolate {
                 // Without isolation (`breaker`), every group draws straight into its parent.
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            if layer.scroll_fade_blur.is_some() {
+            if layer.scroll_fade_blur.is_some() && !layer.blend_mode.reads_backdrop() {
                 let mut ancestor_sfb = false;
                 let mut p = layer.parent;
                 while let Some(pi) = p {
@@ -375,7 +383,7 @@ impl Planner {
             if cache.is_none()
                 && layer.shader.is_none()
                 && layer.mask.is_none()
-                && layer.motion_blur.is_none() && layer.drop_shadow.is_none()
+                && layer.motion_blur.is_none() && layer.drop_shadow.is_none() && layer.render_effect.is_none()
                 && layer.opacity == 1.0
                 && layer.blend == Blend::SourceOver
                 && layer.blend_mode.is_normal()
@@ -462,7 +470,7 @@ impl Planner {
         for (index, layer) in plan.iter().enumerate() {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
-                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {
                     if self.park_slot_untrimmed(index, spare_cap, pools) {
                         parked_needs_trim = true;
                     }

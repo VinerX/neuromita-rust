@@ -117,6 +117,7 @@ fn text_differs_from_frozen(new_t: &TextSpec, snap: &TextSpec) -> bool {
         || new_t.cold.positioned.as_ref().map(|p| p.id())
             != snap.cold.positioned.as_ref().map(|p| p.id())
         || new_t.cold.links != snap.cold.links
+        || new_t.cold.span_hovers != snap.cold.span_hovers
         || new_t.cold.uncopied != snap.cold.uncopied
         || new_t.cold.copy_prefix != snap.cold.copy_prefix
         || new_t.cold.copy_breaks != snap.cold.copy_breaks
@@ -162,6 +163,7 @@ fn text_freezable(t: &TextSpec) -> bool {
     if entry.spec.cold.inline_boxes.len() != new_t.cold.inline_boxes.len()
         || entry.spec.cold.line_widgets.len() != new_t.cold.line_widgets.len()
         || entry.spec.cold.trailing_last_line != new_t.cold.trailing_last_line
+        || entry.spec.cold.ellipsis_el != new_t.cold.ellipsis_el
     {
         return None;
     }

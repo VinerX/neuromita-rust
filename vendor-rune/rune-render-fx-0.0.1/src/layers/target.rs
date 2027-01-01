@@ -15,6 +15,9 @@ pub enum CompositeGlobalsState {
 }
 
 pub struct Target {
+    /// Logical bucket size this 1×1 stand-in target represents while an in-place standalone
+    /// `El::shader` leaves its offscreen texture undrawn.
+    pub stands_for: Option<[u32; 2]>,
     pub identity: u64,
     pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
@@ -55,6 +58,9 @@ pub struct Target {
     pub cache: Option<(u64, u64)>,
     pub last_used: u64,
     pub content_size: [f32; 2],
+    /// Target-local integer `[x0, y0, x1, y1]` where every texel is provably opaque (`alpha == 1`)
+    /// and every texel outside it inside `content_size` is strictly transparent (`alpha == 0`).
+    pub opaque_rect: Option<[f32; 4]>,
     /// The `Layers::bindings` generation the base bind group was made against.
     pub binding: u64,
     /// Content fingerprint of this target's last uncached render, whether `encode_layers_timed`
@@ -81,7 +87,7 @@ impl Describe for Target {
     /// What the plan reads about it: its size, what it keeps and what it costs, with no handle.
     fn held(&self) -> Held {
         Held {
-            size: [self.texture.width(), self.texture.height()],
+            size: self.stands_for.unwrap_or([self.texture.width(), self.texture.height()]),
             bytes: <Renderer as LayersFxExt>::target_bytes(self),
             cache: self.cache.filter(|_| filter::target_cache_ready(self)),
             last_used: self.last_used,
@@ -108,7 +114,7 @@ impl LayersFxExt for crate::Renderer {
     fn isolates(&self, index: usize) -> bool {
         let Some(fx) = self.layers.fx.layers_ref() else { return false };
         let l = &fx.plan[index];
-        if l.inline_cutout != cutout::InlineCutout::None {
+        if matches!(l.inline_cutout, cutout::InlineCutout::Root(_) | cutout::InlineCutout::Child) {
             return false;
         }
         let additive_parent = l.parent.is_some_and(|p| fx.plan[p].blend == Blend::PlusLighter);
@@ -116,7 +122,7 @@ impl LayersFxExt for crate::Renderer {
             .iter()
             .take_while(|c| c.begin < l.end)
             .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
-        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.render_effect.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
 
     #[inline]
@@ -257,13 +263,13 @@ impl LayersPrivFxExt for crate::Renderer {
         fx.allocations += 1;
         let identity = fx.allocations;
         crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
-        Target { texture, view, slab_slot, slab_gen,
+        Target { stands_for: None, texture, view, slab_slot, slab_gen,
             identity, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0, cached_image_rects: Vec::new(), image_invalidated: false,
             blur: None, shader: None,
-            cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
+            cache: None, last_used: 0, content_size: [0.0; 2], opaque_rect: None, binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, rendered_spatial_mask: [0; 4], encoded_lost_gen: 0, encoded_error_gen: 0,
             encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), child_mip_degraded: std::sync::atomic::AtomicBool::new(false), composite_mip0, mip_chain: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]

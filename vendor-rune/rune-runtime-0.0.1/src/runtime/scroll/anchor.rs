@@ -50,8 +50,19 @@ impl requests::ScrollTables {
 
     fn anchor_holds_node(&self, n: &Node) -> bool {
         if self.requests.owns(&n.path) { return false; }
+        let maintain = n.maintain_visible;
         self.scrolls.get(&n.id).is_some_and(|st| {
-            st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && !st.coast_elastic[1] && st.glide().is_none()
+            let in_follow_band = maintain
+                .and_then(|m| m.threshold())
+                .is_some_and(|t| !st.let_down && st.max - st.offset <= f64::from(t));
+            (maintain.is_some() || st.offset > 0.5)
+                && !in_follow_band
+                && !st.pinned()
+                && !st.scrolling()
+                && !st.direct()
+                && st.coast() == 0.0
+                && !st.coast_elastic[1]
+                && st.glide().is_none()
         })
     }
 
@@ -70,12 +81,13 @@ impl requests::ScrollTables {
         id: Option<NodeId>,
     ) {
         self.requests.step(requests::Event::CancelViewport { viewport });
-        if self.scoped_anchors_skipped
-            && let Some(id) = id
-        {
-            self.scoped_anchor_skips.retain(|&(_, skip_id)| skip_id != id);
-            if self.scoped_anchor_skips.is_empty() {
-                self.scoped_anchors_skipped = false;
+        if let Some(id) = id {
+            let _ = self.requests.cancel_reveal_for_viewport(id, None);
+            if self.scoped_anchors_skipped {
+                self.scoped_anchor_skips.retain(|&(_, skip_id)| skip_id != id);
+                if self.scoped_anchor_skips.is_empty() {
+                    self.scoped_anchors_skipped = false;
+                }
             }
         }
     }
@@ -472,5 +484,38 @@ impl RuntimeCore {
         if if list.horizontal { !axes.x() } else { !axes.y() } { return None; }
         let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
         Some((v, list.horizontal, (list.top + list.pad_start_f64() + list.prefix(list.row_of_item(index)) + mid - at).max(0.0)))
+    }
+
+    /// Drops pending keeps, holds, reveals and deferred scoped anchor skips only on the vertical
+    /// scroll viewports targeted by queued `scroll_to_bottom` and `scroll_to*` offset requests,
+    /// leaving sibling viewports untouched.
+    pub(super) fn cancel_destination_viewports(
+        &mut self,
+        bottom: &[(String, bool)],
+        offsets: &[offset::ScrollRequest],
+    ) {
+        if self.scroll.requests.is_empty() && !self.scroll.scoped_anchors_skipped {
+            return;
+        }
+        for (key, _) in bottom {
+            if let Some(i) = self.scroll_viewport(key) {
+                let n = self.tree.node(i);
+                self.scroll.cancel_viewport(n.path.as_str(), Some(n.id));
+            }
+        }
+        for r in offsets {
+            let target = if r.anchor != offset::ScrollKeyAnchor::None {
+                self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor)
+                    .and_then(|(i, horiz, _)| (!horiz).then_some(i))
+            } else {
+                let (rx, ry) = (r.x.filter(|v| !v.is_nan()), r.y.filter(|v| !v.is_nan()));
+                ry.and_then(|_| self.scroll_viewport_on(&r.key, rx.is_some(), true))
+                    .filter(|&i| self.tree.node(i).scroll_axes.y())
+            };
+            if let Some(i) = target {
+                let n = self.tree.node(i);
+                self.scroll.cancel_viewport(n.path.as_str(), Some(n.id));
+            }
+        }
     }
 }

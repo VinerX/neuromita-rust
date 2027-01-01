@@ -8,7 +8,7 @@
 //! [`PooledByteFrame`] and `Frame`'s [`PlaneRecycler`] hook once the last consumer drops.
 
 use crate::lock::lock;
-#[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(target_os = "android", target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
 use crate::native_surface::Orient;
 use crate::native_surface::{ByteFrame, Format, NativeSurface, PlaneRecycler};
 #[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
@@ -369,7 +369,7 @@ impl PooledByteFrame {
     /// stride so plane buffers still recycle on drop. Rotated biplanar frames fall back to
     /// [`NativeSurface::push_bytes_oriented`] because `NativeSurface` has no oriented biplanar
     /// recycler entrypoint.
-    #[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
+    #[cfg(any(target_os = "android", target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
     pub(crate) fn push_oriented_to(
         mut self,
         surface: &NativeSurface,
@@ -382,9 +382,15 @@ impl PooledByteFrame {
         let frame = self.frame.take().expect("PooledByteFrame consumed twice");
         let recycler = self.recycler.take().expect("PooledByteFrame consumed twice");
         let packed_stride = match frame.format {
-            Format::Bgra | Format::Bgrx | Format::Rgbx => (frame.width as usize).checked_mul(4),
+            Format::Bgra
+            | Format::Bgrx
+            | Format::Rgbx
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => (frame.width as usize).checked_mul(4),
             Format::Rgba16Float => (frame.width as usize).checked_mul(8),
-            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => None,
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full | _ => None,
         };
         if let Some(stride) = packed_stride {
             return surface.push_strided_bytes_oriented_with_recycler(

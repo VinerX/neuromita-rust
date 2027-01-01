@@ -3,16 +3,19 @@
 use crate::cf::NSString;
 #[cfg(feature = "foundation")]
 use crate::foundation::{NSArray, NSDate, NSDictionary};
-use crate::macros::{opt_ns_str, opt_ptr};
+use crate::macros::{opt_ns_str, opt_ptr, responds_to};
 use crate::retained::Retained;
 use crate::runtime::{AnyObject, BOOL, NSInteger, from_objc_bool, objc_bool};
-use crate::{class, msg_send};
+use crate::{class, msg_send, sel};
 
 use super::enums::{NSApplicationActivationPolicy, NSRequestUserAttentionType};
 use super::flags::NSApplicationPresentationOptions;
 #[cfg(feature = "foundation")]
 use super::flags::NSEventMask;
-use super::sys::{NSAppearance, NSApplication, NSDockTile, NSEvent, NSImage, NSMenu, NSWindow};
+use super::sys::{
+    NSAppearance, NSApplication, NSDockTile, NSEvent, NSImage, NSMenu, NSRunningApplication,
+    NSWindow,
+};
 
 impl NSApplication {
     /// Returns (and initializes if needed) the shared `NSApplication` singleton.
@@ -77,6 +80,22 @@ impl NSApplication {
         from_objc_bool(ok)
     }
 
+    /// Activates the application using `-[NSApplication activate]` (macOS 14+),
+    /// falling back to `-[NSApplication activateIgnoringOtherApps:]` on older releases.
+    #[inline]
+    pub fn activate(&self) {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSApplication`.
+        if unsafe { responds_to(obj, sel!(activate)) } {
+            // SAFETY: Verified above that `obj` responds to `activate`.
+            unsafe {
+                let (): () = msg_send![obj, activate];
+            }
+        } else {
+            self.activate_ignoring_other_apps(true);
+        }
+    }
+
     /// Activates the application (`activateIgnoringOtherApps:`).
     #[inline]
     pub fn activate_ignoring_other_apps(&self, ignore_other_apps: bool) {
@@ -86,6 +105,49 @@ impl NSApplication {
                 self.as_objc_ptr(),
                 activateIgnoringOtherApps: objc_bool(ignore_other_apps)
             ];
+        }
+    }
+
+    /// Yields cooperative activation to an application with `bundle_identifier`
+    /// (`-[NSApplication yieldActivationToApplicationWithBundleIdentifier:]`, macOS 14+), even if
+    /// that application is not yet running.
+    ///
+    /// Returns `true` when the selector is available and invoked, or `false` on older releases.
+    #[inline]
+    pub fn yield_activation_to_bundle_identifier(&self, bundle_identifier: &NSString) -> bool {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSApplication`.
+        if unsafe { responds_to(obj, sel!(yieldActivationToApplicationWithBundleIdentifier:)) } {
+            // SAFETY: Verified above that `obj` responds to
+            // `yieldActivationToApplicationWithBundleIdentifier:`, and `bundle_identifier` is a
+            // valid non-null `NSString`.
+            unsafe {
+                let (): () = msg_send![
+                    obj,
+                    yieldActivationToApplicationWithBundleIdentifier: bundle_identifier.as_objc_ptr()
+                ];
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cooperatively yields activation to `application` using
+    /// `-[NSApplication yieldActivationToApplication:]` (macOS 14+).
+    /// Returns `true` when the selector is available and was invoked.
+    #[inline]
+    pub fn yield_activation_to_application(&self, application: &NSRunningApplication) -> bool {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSApplication` and `application` is a valid `NSRunningApplication`.
+        if unsafe { responds_to(obj, sel!(yieldActivationToApplication:)) } {
+            // SAFETY: Verified above that `obj` responds to `yieldActivationToApplication:`.
+            unsafe {
+                let (): () = msg_send![obj, yieldActivationToApplication: application.as_objc_ptr()];
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -132,6 +194,14 @@ impl NSApplication {
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), run];
         }
+    }
+
+    /// Returns `true` if the main event loop is currently running (`isRunning`).
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        // SAFETY: `self` is a valid `NSApplication`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), isRunning] };
+        from_objc_bool(ok)
     }
 
     /// Stops the main event loop after the current event (`stop:`).

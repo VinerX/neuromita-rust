@@ -54,11 +54,11 @@ pub(super) fn start(
             };
             b.code = Some((String::new(), fence, SpanMap::default(), true));
         }
-        Tag::BlockQuote(_) => {
+        Tag::BlockQuote(kind) => {
             b.flush_inline();
             if b.depth() + 2 <= MAX_ELEMENT_DEPTH && b.layout_fits(2) {
                 b.quote_slots.push(QuoteSlot::Nested);
-                b.stack.push((Container::Quote, Vec::new(), Vec::new()));
+                b.stack.push((Container::Quote(super::map::QuoteMeta::from_alert(kind.map(AlertKind::from_md))), Vec::new(), Vec::new()));
             } else {
                 b.quote_slots.push(QuoteSlot::Merged { stack_len: b.stack.len(), list_slots_len: b.list_slots.len() });
             }
@@ -171,10 +171,24 @@ pub(super) fn start(
     }
 }
 
-pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
+pub(super) fn end(
+    b: &mut Builder,
+    tag: TagEnd,
+    src: &str,
+    dialect: Dialect,
+    footnotes: Option<&super::footnote::FootnoteNumbers>,
+) {
     match tag {
-        TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => b.flush_inline(),
-        TagEnd::HtmlBlock if dialect.html_as_text => b.flush_inline(),
+        TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => {
+            if dialect.details && matches!(b.in_summary, Some(super::details::SummaryBuf::Inline)) {
+                super::details::finish_summary(b, src, dialect, footnotes);
+            }
+            b.flush_inline();
+        }
+        TagEnd::HtmlBlock if dialect.details || dialect.html_as_text => {
+            if dialect.details { super::details::finish_summary(b, src, dialect, footnotes); }
+            b.flush_inline();
+        }
         TagEnd::CodeBlock => {
             if let Some((text, fence, map, verbatim)) = b.code.take() {
                 b.push_code(text, fence, map, false, verbatim);
@@ -184,6 +198,7 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         TagEnd::TableRow => b.finish_table_row(),
         TagEnd::BlockQuote(_) => {
             if matches!(b.quote_slots.pop(), Some(QuoteSlot::Nested)) {
+                if dialect.details { super::details::close_open_details(b, src, dialect, footnotes); }
                 b.pop_container();
             } else {
                 b.flush_inline();
@@ -194,6 +209,7 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         }
         TagEnd::Item => {
             b.drop_active();
+            if dialect.details { super::details::close_open_details(b, src, dialect, footnotes); }
             b.flush_inline();
             if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                 b.pop_container();
@@ -201,6 +217,7 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         }
         TagEnd::List(_) => match b.list_slots.pop().unwrap_or(ListSlot::Nested) {
             ListSlot::Nested => {
+                if dialect.details { super::details::close_open_details(b, src, dialect, footnotes); }
                 if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                     b.pop_container();
                 }

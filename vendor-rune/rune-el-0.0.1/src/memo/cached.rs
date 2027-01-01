@@ -2,7 +2,7 @@
 //! pure-data subtree caching by 128-bit digest ([`PairHasher`], [`digest`], [`cached`]).
 
 use std::fmt::Write;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::rc::Rc;
 
 use crate::El;
@@ -656,6 +656,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::EdrHeadroom(..) => "edr_headroom".into(),
             Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),
             Read::NetworkStatus(..) => "network_status".into(),
+            Read::InputSource(..) => "input_source".into(),
             Read::ClockGeneration(..) => "clock_generation".into(),
             Read::ExternalGeneration(..) => "external_generation".into(),
             Read::WallWake(..) => "wall_wake".into(),
@@ -679,153 +680,38 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
     }
 }
 
-static DIGEST_SEEDS: std::sync::LazyLock<(
-    std::collections::hash_map::RandomState,
-    std::collections::hash_map::RandomState,
-)> = std::sync::LazyLock::new(|| {
-    (
-        std::collections::hash_map::RandomState::new(),
-        std::collections::hash_map::RandomState::new(),
-    )
-});
+pub use super::pair_hasher::PairHasher;
 
-/// Two independent 128-bit-keyed SipHash-1-3 lanes fed in a single traversal of the input.
-///
-/// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
-/// both crates.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct PairHasher {
-    a: std::collections::hash_map::DefaultHasher,
-    b: std::collections::hash_map::DefaultHasher,
-}
-
-impl PairHasher {
-    #[inline]
-    pub fn new() -> Self {
-        use std::hash::BuildHasher;
-        let (sa, sb) = &*DIGEST_SEEDS;
-        Self {
-            a: sa.build_hasher(),
-            b: sb.build_hasher(),
-        }
-    }
-
-    #[inline]
-    pub fn finish128(&self) -> (u64, u64) {
-        (self.a.finish(), self.b.finish())
-    }
-}
-
-impl Default for PairHasher {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Hasher for PairHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.a.finish()
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        self.a.write(bytes);
-        self.b.write(bytes);
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.a.write_u8(i);
-        self.b.write_u8(i);
-    }
-
-    #[inline]
-    fn write_u16(&mut self, i: u16) {
-        self.a.write_u16(i);
-        self.b.write_u16(i);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.a.write_u32(i);
-        self.b.write_u32(i);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.a.write_u64(i);
-        self.b.write_u64(i);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        self.a.write_u128(i);
-        self.b.write_u128(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.a.write_usize(i);
-        self.b.write_usize(i);
-    }
-
-    #[inline]
-    fn write_i8(&mut self, i: i8) {
-        self.a.write_i8(i);
-        self.b.write_i8(i);
-    }
-
-    #[inline]
-    fn write_i16(&mut self, i: i16) {
-        self.a.write_i16(i);
-        self.b.write_i16(i);
-    }
-
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.a.write_i32(i);
-        self.b.write_i32(i);
-    }
-
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.a.write_i64(i);
-        self.b.write_i64(i);
-    }
-
-    #[inline]
-    fn write_i128(&mut self, i: i128) {
-        self.a.write_i128(i);
-        self.b.write_i128(i);
-    }
-
-    #[inline]
-    fn write_isize(&mut self, i: isize) {
-        self.a.write_isize(i);
-        self.b.write_isize(i);
-    }
-}
-
-/// Returns `(scope_hash, virtual_row)` for the active non-verifying memo build scope,
-/// matching the exact scope identity used by [`cached`]. Returns `None` outside a view build
-/// or during a debug stale-memo verification probe.
+/// Returns `(scope_hash, virtual_row)` for the active memo build scope, matching the exact scope
+/// identity used by [`cached`]. During a debug stale-memo or `region` verification probe, returns
+/// the probe's mirrored scope identity so rebuilt subtrees match the cached build; callers that
+/// mutate persistent state must check [`is_verifying`](super::is_verifying). Returns `None`
+/// outside a view build or inside a verification pass without an active probe.
 #[inline]
 #[doc(hidden)]
 pub fn build_scope() -> Option<(u64, u64)> {
     build_scope_pass().map(|(_, scope, row)| (scope, row))
 }
 
-/// Returns `(pass, scope_hash, virtual_row)` for the active non-verifying memo build scope,
-/// matching the exact pass and scope identity used by [`cached`]. Returns `None` outside a
-/// view build or during a debug stale-memo verification probe.
+/// Returns `(pass, scope_hash, virtual_row)` for the active memo build scope, matching the exact
+/// pass and scope identity used by [`cached`]. During a debug stale-memo or `region` verification
+/// probe, returns the probe's mirrored scope identity so rebuilt subtrees match the cached build;
+/// callers that mutate persistent state must check [`is_verifying`](super::is_verifying). Returns
+/// `None` outside a view build or inside a verification pass without an active probe.
 #[inline]
 #[doc(hidden)]
 pub fn build_scope_pass() -> Option<(u64, u64, u64)> {
     SCOPES.with_borrow(|scopes| {
-        let s = scopes.last().filter(|s| !s.verifying)?;
+        let s = scopes.last()?;
+        if s.verifying {
+            #[cfg(debug_assertions)]
+            {
+                let (scope, row) = super::verify::probe_scope(s.retained_region)?;
+                return Some((s.cache.pass, scope, row));
+            }
+            #[cfg(not(debug_assertions))]
+            return None;
+        }
         Some((
             s.cache.pass,
             current_scope_hash(&s.path, s.retained_region),

@@ -118,7 +118,7 @@ fn a_relaunch_takes_the_real_pointer_again() {
     for flag in crate::app::RELAUNCH_DROPS {
         assert_eq!(strip(&["--size", "1280x800", *flag, "v"]), os(&["--size", "1280x800"]), "{flag} VALUE");
         assert_eq!(strip(&[format!("{flag}=v").as_str(), "--size", "1280x800"]), os(&["--size", "1280x800"]), "{flag}=VALUE");
-        assert_eq!(strip(&["--", *flag, "v"]), os(&["--"]), "{flag} after a bare --");
+        assert_eq!(strip(&["--", *flag, "v"]), os(&["--", *flag, "v"]), "{flag} after a bare -- stays for the app");
     }
 }
 
@@ -182,14 +182,19 @@ fn a_turn_prints_marks_done_and_errors_with_both_times() {
     s.start(t0);
     let mut fed = Vec::new();
     let mut step = |e: &Ev, _: (f32, f32), _: &mut Option<(f32, f32)>| -> Result<((f32, f32), bool), String> { fed.push(e.t); Ok(((1.0, 1.0), true)) };
-    assert_eq!(s.replay(t0, &mut step), Turn { lines: vec!["rune-mark moved 0 0.000".into()], ran: true });
-    assert_eq!(s.replay(t0 + secs(0.25), &mut step), Turn { lines: vec!["rune-script-done 0.2 0.250".into()], ran: true });
+    assert_eq!(s.replay(t0, &mut step), Turn { lines: vec!["rune-mark moved 0 0.000".into()], ran: true, input: true });
+    assert_eq!(s.replay(t0 + secs(0.25), &mut step), Turn { lines: vec!["rune-script-done 0.2 0.250".into()], ran: true, input: true });
     assert_eq!(fed, vec![0.0, 0.2], "the mark feeds nothing");
 
     let mut s = script(rune_json::json!([{"t": 0.0, "type": "move", "key": "gone"}, {"t": 0.1, "type": "move", "x": 1, "y": 1}]));
     s.start(t0);
     let turn = s.replay(t0 + secs(1.0), |_, _, _| Err("no element with key \"gone\"".into()));
-    assert_eq!(turn, Turn { lines: vec!["rune-script-error 0 1.000 no element with key \"gone\"".into()], ran: false });
+    assert_eq!(turn, Turn { lines: vec!["rune-script-error 0 1.000 no element with key \"gone\"".into()], ran: false, input: false });
+
+    let mut s = WindowScript::new(vec![Ev { t: 0.0, kind: Kind::Focus(true), pos: Pos::Xy(0.0, 0.0) }], t0);
+    s.start(t0);
+    let turn = s.replay(t0, |_, _, _| Ok(((0.0, 0.0), true)));
+    assert!(turn.ran && !turn.input, "non-input script events do not stamp input_to_frame");
     assert_eq!(s.next_at(), None, "an error ends the replay");
 
     let mut s = script(rune_json::json!([{"t": 0.0, "menu": "Edit/Copy"}]));
@@ -268,9 +273,9 @@ fn the_system_pointer_is_dropped_and_everything_else_passes() {
     for pointer in [
         WindowEvent::CursorLeft { device_id: device },
         WindowEvent::CursorEntered { device_id: device },
-        WindowEvent::CursorMoved { device_id: device, position: (1.0, 2.0).into() },
-        WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: TouchPhase::Moved, source: MouseScrollSource::Unknown },
-        WindowEvent::MouseInput { device_id: device, state: winit::event::ElementState::Pressed, button: winit::event::MouseButton::Left },
+        WindowEvent::CursorMoved { device_id: device, position: (1.0, 2.0).into(), time: None },
+        WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: None, momentum: None, may_begin: None, momentum_follows: None, time: None },
+        WindowEvent::MouseInput { device_id: device, state: winit::event::ElementState::Pressed, button: winit::event::MouseButton::Left, time: None },
     ] {
         assert!(is_system_pointer(&pointer), "{pointer:?}");
     }

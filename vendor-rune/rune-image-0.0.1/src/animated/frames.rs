@@ -35,11 +35,13 @@ pub(crate) struct RawAnimFrame {
 
 #[cold]
 #[inline(never)]
+#[allow(dead_code)]
 pub(super) fn over_budget() -> ImageError {
     ImageError("animation is too large".into())
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(super) fn copy_into_vec(dst: &mut Vec<u8>, src: &[u8]) -> Result<(), ImageError> {
     if dst.len() == src.len() {
         dst.copy_from_slice(src);
@@ -82,6 +84,15 @@ pub(crate) enum CodecFrames {
     WebP(WebPFrames),
     #[cfg(feature = "png")]
     Apng(ApngFrames),
+    #[cfg(all(
+        feature = "avif",
+        not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+    ))]
+    Avif(Box<crate::avif::AvifFrames>),
+    #[cfg(all(feature = "heif", any(unix, windows)))]
+    Heif(crate::heif::HeifFrames),
+    #[cfg(all(feature = "webm", any(unix, windows)))]
+    Webm(Box<crate::webm::WebmFrames>),
 }
 
 impl Iterator for CodecFrames {
@@ -95,6 +106,31 @@ impl Iterator for CodecFrames {
             Self::WebP(w) => w.next(),
             #[cfg(feature = "png")]
             Self::Apng(p) => p.next_frame(),
+            #[cfg(all(
+                feature = "avif",
+                not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+            ))]
+            Self::Avif(a) => a.next_frame(),
+            #[cfg(all(feature = "heif", any(unix, windows)))]
+            Self::Heif(h) => h.next_frame().map(|res| {
+                res.map(|f| RawAnimFrame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba,
+                    delay_ms: f.delay_ms,
+                })
+                .map_err(ImageError::from)
+            }),
+            #[cfg(all(feature = "webm", any(unix, windows)))]
+            Self::Webm(w) => w.next_frame().map(|res| {
+                res.map(|f| RawAnimFrame {
+                    width: f.width,
+                    height: f.height,
+                    rgba: f.rgba,
+                    delay_ms: f.delay_ms,
+                })
+                .map_err(ImageError::from)
+            }),
         }
     }
 }

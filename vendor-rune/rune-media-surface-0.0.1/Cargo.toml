@@ -25,12 +25,14 @@ license = "MIT"
 
 [features]
 default = [
+    "dx12-backend",
     "metal-backend",
     "metal-wgsl-compiler",
     "web-video",
     "wgsl-compiler",
     "rune-gpu/default",
 ]
+dx12-backend = ["rune-gpu/dx12-backend"]
 metal-backend = ["rune-gpu/metal-backend"]
 metal-wgsl-compiler = [
     "wgsl-compiler",
@@ -61,6 +63,10 @@ path = "tests/native_surface_external_texture.rs"
 [[test]]
 name = "native_surface_gpu_frame"
 path = "tests/native_surface_gpu_frame.rs"
+
+[[test]]
+name = "native_surface_mapped"
+path = "tests/native_surface_mapped.rs"
 
 [[test]]
 name = "native_surface_orient"
@@ -126,6 +132,8 @@ optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.rune-objc]
 path = '..\rune-objc'
@@ -183,4 +191,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

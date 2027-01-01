@@ -4,9 +4,9 @@ replace-with = "vendored-sources"
 [source.vendored-sources]
 directory = "vendor"
 
-[source."git+https://github.com/anomalyco/rune?rev=fe9b5cfd5409a32d66958d3ecad4645197ae2c75"]
+[source."git+https://github.com/anomalyco/rune?rev=116e4d1c109406a2beb227da46a1870f24ec4896"]
 git = "https://github.com/anomalyco/rune"
-rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
+rev = "116e4d1c109406a2beb227da46a1870f24ec4896"
 replace-with = "vendored-rune"
 
 [source.vendored-rune]

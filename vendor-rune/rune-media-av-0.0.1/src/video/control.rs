@@ -22,6 +22,36 @@ pub fn fold_unpulled(signature: u64, surface: &NativeSurface) -> u64 {
     surface.fold_unpulled_video(signature)
 }
 
+/// How a [`Player`](super::Player)'s most recently presented video frame reached its surface.
+///
+/// Reflects last-frame semantics and may change if playback falls back (for example from native
+/// D3D12 decode to the D3D11 shared-ring copy path on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodePath {
+    /// Decoded directly into a GPU texture sampled in place with no CPU or GPU copy.
+    Direct,
+    /// Decoded on the GPU and copied on the GPU into a shared texture before sampling.
+    GpuCopy,
+    /// Decoded in system memory and uploaded to a GPU texture by the decoder thread.
+    CpuUpload,
+    /// Decoded in system memory and pushed as CPU byte planes.
+    Software,
+}
+
+impl DecodePath {
+    /// Short diagnostic label used by `rune_core::marks` and `RUNE_VIDEO_LOG`.
+    #[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::GpuCopy => "gpu-copy",
+            Self::CpuUpload => "cpu-upload",
+            Self::Software => "software",
+        }
+    }
+}
+
 /// Clip facts read once when it opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Meta {
@@ -40,6 +70,8 @@ pub struct Shared {
     pub(super) source: MediaSource,
     /// HTTP request headers for a URL source. Never logged.
     pub(super) headers: Vec<(String, String)>,
+    /// Optional separate audio leg for [`Player::tracks`](super::Player::tracks).
+    pub(super) audio: Option<super::source::TrackSource>,
     pub(super) kind: Kind,
     pub(super) video_only: bool,
     pub(super) ctl: Mutex<Control>,
@@ -50,6 +82,7 @@ pub struct Shared {
     pub(super) native: Mutex<backend::Native>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(super) text_tracks: super::text_track::TextTrackSlot,
+    pub(super) grade: super::grade::GradeSlot,
     pub(super) backend: &'static Backend,
 }
 
@@ -153,8 +186,58 @@ impl Shared {
     pub(super) fn open_now(&self) {
         let mut native = lock(&self.native);
         if !lock(&self.ctl).opened() {
-            let meta = (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind);
-            lock(&self.ctl).open(meta);
+            let meta = if self.source.is_live()
+                || self.audio.as_ref().is_some_and(|a| a.source.is_live())
+            {
+                Err("live media streams cannot be opened in headless virtual-clock mode".into())
+            } else {
+                let mut res = (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind);
+                if let (Ok(v_meta), Some(audio)) = (&mut res, &self.audio) {
+                    // Probe the audio leg into a temporary `Native` so the video leg's cached
+                    // still/virtual reader stays intact.
+                    let mut audio_native = backend::Native::default();
+                    match (self.backend.probe)(&mut audio_native, &audio.source, &audio.headers, Kind::Audio) {
+                        Ok(a_meta) if a_meta.sound => {
+                            if let Some(d) = a_meta.known_duration() {
+                                v_meta.duration = d;
+                            }
+                            v_meta.sound = true;
+                        }
+                        Ok(_) => res = Err("audio source has no playable audio track".into()),
+                        Err(e) => res = Err(e),
+                    }
+                }
+                res
+            };
+            // On `wasm32-unknown-unknown`, `backend::probe` always returns `Err`, so skip linking
+            // the MP4/MKV/Ogg chapter and stream-info container parsers behind the fn-ptr call.
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let (chapters, video_streams) = if meta.is_ok() {
+                let ch = super::chapters::read_source_chapters(&self.source);
+                let vs = if self.kind == Kind::Video {
+                    super::stream_info::read_source_streams(&self.source).video
+                } else {
+                    Vec::new()
+                };
+                (ch, vs)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            {
+                let mut c = lock(&self.ctl);
+                c.open(meta);
+                c.chapters_loaded = true;
+                c.video_streams_loaded = true;
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    if !chapters.is_empty() {
+                        c.set_chapters(chapters);
+                    }
+                    if !video_streams.is_empty() {
+                        c.merge_video_streams(video_streams);
+                    }
+                }
+            }
             drop(native);
             self.settle(false);
         }
@@ -218,6 +301,7 @@ impl Shared {
             self.sync_text_tracks();
             self.clamp_due_for_text_tracks(due, active)
         };
+        let due = self.sync_grade_cadence(surface, clock, due, active);
         let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
             let clear_surface = matches!(c.run, Run::Failed { drawn: false, .. });
@@ -365,6 +449,8 @@ pub(crate) struct Control {
     // Intent, from the handle.
     pub rate: f32,
     pub looping: bool,
+    /// Allows an audio player to keep playing when the hosting Android `Activity` enters `onStop`.
+    pub(crate) background_playback: bool,
     pub muted: bool,
     pub volume: f32,
     pub output_device: Option<String>,
@@ -376,6 +462,31 @@ pub(crate) struct Control {
     /// and paused across `Loading -> Ready` if rejected before metadata arrives); cleared on
     /// `play`, `pause`, `seek`/`seek_fast`, or terminal failure. Always `false` off web.
     pub(crate) autoplay_blocked: bool,
+    /// Set on Android while playback is paused due to `AUDIOFOCUS_LOSS_TRANSIENT` so an explicit
+    /// `pause()` cancels auto-resume on `AUDIOFOCUS_GAIN`. Cleared on `play`, `pause`, `step`,
+    /// failure, release, or parking. Always `false` off Android.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) focus_interrupted: bool,
+    /// Set by an explicit `Event::Play` until the next Android audio-focus sync consumes it, so an
+    /// earlier unconsumed native focus loss cannot overwrite a newer `play()` call before the next
+    /// frame pull. Cleared on `pause`, `step`, failure, release, parking, or end.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) play_pending_focus_sync: bool,
+    /// Set while active playback is stalled waiting for source bytes (or for the player item to
+    /// finish loading). Cleared on pause, step, end, failure, release, or parking.
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) buffering: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -385,9 +496,21 @@ pub(crate) struct Control {
     /// player frames, parked frames, headless frames). `None` before any picture lands, for audio,
     /// or after failure.
     pub(super) presented: Option<f64>,
+    /// Delivery path of the most recently presented video frame, when reported by the backend.
+    pub(super) decode_path: Option<DecodePath>,
     pub duration: Option<f64>,
     pub size: Option<(u32, u32)>,
     pub meta: Option<Meta>,
+    /// Chapter markers parsed from the container once opened, sorted by `start`.
+    pub(super) chapters: Vec<super::Chapter>,
+    /// Whether a chapter scan has already run or been scheduled for this clip.
+    pub(super) chapters_loaded: bool,
+    /// Discovered audio tracks and pending selection intent.
+    pub(super) audio_tracks: super::audio_track::AudioTrackState,
+    /// Discovered video stream metadata once opened.
+    pub(super) video_streams: Vec<super::VideoStreamInfo>,
+    /// Whether a container-header video-stream scan has already run or been scheduled.
+    pub(super) video_streams_loaded: bool,
     pub(super) run: Run,
     pub(super) stage: Stage,
     /// Fences poster requests: a request for a new time or a native player taking over moves
@@ -400,9 +523,157 @@ pub(crate) struct Control {
     /// The poster attempt started for a paused seek, until its frame lands or is overtaken.
     pub(super) poster_seeking: Option<rune_core::machine::Attempt>,
     pub(super) generation: u64,
+    /// Monotonic counter bumped on playback discontinuities (seek, step, loop, rate change, or
+    /// restart from end) so temporal post-processing flushes stale frame history.
+    pub(super) discontinuity: u64,
     pub(super) frame_id: u64,
     /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
     pub(super) shown: Option<(i64, u32)>,
+}
+
+impl Control {
+    #[inline]
+    pub(super) fn bump_discontinuity(&mut self) {
+        self.discontinuity = self.discontinuity.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn set_rate_value(&mut self, rate: f32) {
+        if self.rate.to_bits() != rate.to_bits() {
+            self.bump_discontinuity();
+        }
+        self.rate = rate;
+    }
+
+    #[inline]
+    pub(super) fn wrap_loop(&mut self, wrapped_time: f64) {
+        if wrapped_time < self.time {
+            self.bump_discontinuity();
+        }
+        self.time = wrapped_time;
+    }
+
+    /// Replaces the discovered audio-track list and active track ID, bumping `generation` on change.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn set_audio_tracks(
+        &mut self,
+        tracks: Vec<super::AudioTrackInfo>,
+        active: Option<u64>,
+    ) -> bool {
+        if self.video_only {
+            return false;
+        }
+        if self.audio_tracks.set_tracks(tracks, active) {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates the active audio track ID, bumping `generation` on change.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn set_active_audio_track(&mut self, active: Option<u64>) -> bool {
+        if self.video_only {
+            return false;
+        }
+        if self.audio_tracks.set_active(active) {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replaces cached video stream metadata, bumping `generation` on change.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn set_video_streams(&mut self, streams: Vec<super::VideoStreamInfo>) -> bool {
+        if self.kind == Kind::Audio || self.video_streams == streams {
+            return false;
+        }
+        self.video_streams = streams;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Merges missing video stream fields from `streams` into cached metadata, bumping
+    /// `generation` on change.
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+    pub(super) fn merge_video_streams(&mut self, streams: Vec<super::VideoStreamInfo>) -> bool {
+        if self.kind == Kind::Audio || streams.is_empty() {
+            return false;
+        }
+        let mut next = self.video_streams.clone();
+        super::stream_info::merge_video_streams(&mut next, &streams);
+        if next == self.video_streams {
+            return false;
+        }
+        self.video_streams = next;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Replaces cached chapter markers with the normalized list, bumping `generation` on change.
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+    pub(super) fn set_chapters(&mut self, chapters: Vec<super::Chapter>) -> bool {
+        let chapters = super::chapters::normalize(chapters);
+        if self.chapters != chapters {
+            self.chapters = chapters;
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+    /// Mirrors a backend's buffering signal into [`Self::buffering`] for active playback, bumping
+    /// `generation` on a change so `set_waker` and views drawing the clip wake while `state()`
+    /// stays `Playing`.
+    #[cfg_attr(
+        not(any(
+            target_os = "linux",
+            all(target_os = "windows", feature = "windows-media"),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn sync_buffering(&mut self, waiting: bool) -> bool {
+        let next = self.playing() && !self.failed() && !self.ended() && waiting;
+        if self.buffering != next {
+            self.buffering = next;
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for Control {
@@ -413,18 +684,28 @@ impl Default for Control {
             live_stream: false,
             rate: 1.0,
             looping: false,
+            background_playback: false,
             muted: true,
             volume: 1.0,
             output_device: None,
             output_generation: 0,
             preloaded: false,
             autoplay_blocked: false,
+            focus_interrupted: false,
+            play_pending_focus_sync: false,
+            buffering: false,
             pending: None,
             time: 0.0,
             presented: None,
+            decode_path: None,
             duration: None,
             size: None,
             meta: None,
+            chapters: Vec::new(),
+            chapters_loaded: false,
+            audio_tracks: super::audio_track::AudioTrackState::default(),
+            video_streams: Vec::new(),
+            video_streams_loaded: false,
             run: Run::default(),
             stage: Stage::default(),
             posters: Seq::default(),
@@ -432,6 +713,7 @@ impl Default for Control {
             poster_at: None,
             poster_seeking: None,
             generation: 0,
+            discontinuity: 0,
             frame_id: 0,
             shown: None,
         }

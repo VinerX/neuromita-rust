@@ -117,6 +117,24 @@ impl RuntimeCore {
             || self.scroll_tell_pending() || self.commit.retained.has_pending_live()
     }
 
+    /// Whether uncommitted app-state mutations or pending retained-region invalidations may have
+    /// made the committed view's `on_edit` accessors out of date.
+    ///
+    /// Unlike [`Self::committed_view_stale`], this stays `false` after a pure out-of-frame
+    /// responder edit (`perform_edit_action` without app callbacks) so callers such as UIKit
+    /// `selectAll:` can immediately query `can_perform_edit_action` before the next frame.
+    #[inline]
+    #[doc(hidden)] pub fn focused_edit_state_stale(&self) -> bool {
+        self.commit.state_dirty || self.commit.retained.has_pending_live()
+    }
+
+    /// Whether the committed view is out of date due to a pending rebuild, uncommitted app-state
+    /// mutation, or pending retained-region invalidation.
+    #[inline]
+    #[doc(hidden)] pub fn committed_view_stale(&self) -> bool {
+        self.commit.dirty || self.focused_edit_state_stale()
+    }
+
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     #[doc(hidden)] pub fn stale(&self) -> bool {
         self.needs_commit()
@@ -139,9 +157,9 @@ impl RuntimeCore {
                 matches!(
                     a,
                     Action::Layout(..)
-                        | Action::ScreenLayout(..)
+                        | Action::ScreenLayout(..) | Action::LayoutBounds(..)
                         | Action::DrawnLayout(..)
-                        | Action::Visible(..)
+                        | Action::Visible(..) | Action::VisibleGone(..)
                         | Action::Intersection(..)
                         | Action::VisibleRows(..)
                         | Action::FullyVisibleRows(..)
@@ -150,6 +168,7 @@ impl RuntimeCore {
                         | Action::ScrollSnap(..)
                         | Action::GrowthSettled(..)
                         | Action::AnimComplete { .. }
+                        | Action::SequenceEnd(..)
                         | Action::FarFromBottom(..)
                         | Action::NearTop(..)
                 )
@@ -199,6 +218,9 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
         self.paint.layer_drop_shadows()
     }
+    #[doc(hidden)] pub fn layer_render_effects(&self) -> &[crate::render::LayerRenderEffectDraw] {
+        self.paint.layer_render_effects()
+    }
     #[doc(hidden)] pub fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
     }
@@ -213,6 +235,15 @@ impl RuntimeCore {
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
         self.commit.dirty = true; self.commit.note_state_mutated();
+    }
+
+    /// Drops cached memo subtrees and marks the view and layout dirty after an in-place hot swap
+    /// (such as a reloaded `wasm32` split chunk) so the next frame rebuilds with the new code.
+    #[doc(hidden)] pub fn invalidate_after_hot_swap(&mut self) {
+        self.commit.clear_memo(&mut self.tree, &mut self.scene);
+        self.commit.layout.mark_all_dirty();
+        self.commit.relayout = true;
+        self.invalidate();
     }
 
     /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
@@ -333,7 +364,9 @@ impl RuntimeCore {
         }
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
+        let _ = self.take_auth_session_answers();
         let _ = self.take_open_with_results();
+        let _ = self.take_open_url_results();
         let _ = self.take_trash_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
@@ -347,9 +380,8 @@ impl RuntimeCore {
             // belong to prior layout, paint, scroll, or pointer state rather than input timed
             // at `target`. Deliver them first so a timer sub-step cannot queue a newer report
             // ahead of an older held one.
-            let mut input = Vec::new();
-            for q in std::mem::take(&mut self.frame.queue) {
-                if matches!(
+            let is_immediate = |q: &crate::runtime::Queued| {
+                matches!(
                     q.action,
                     Action::HoverChange(..)
                         | Action::PressingChange(..)
@@ -357,9 +389,9 @@ impl RuntimeCore {
                         | Action::TextHoverOffset(..)
                         | Action::HoverFocus(..)
                         | Action::Layout(..)
-                        | Action::ScreenLayout(..)
+                        | Action::ScreenLayout(..) | Action::LayoutBounds(..)
                         | Action::DrawnLayout(..)
-                        | Action::Visible(..)
+                        | Action::Visible(..) | Action::VisibleGone(..)
                         | Action::Intersection(..)
                         | Action::VisibleRows(..)
                         | Action::FullyVisibleRows(..)
@@ -370,13 +402,24 @@ impl RuntimeCore {
                         | Action::NearTop(..)
                         | Action::SelectionChange(..)
                         | Action::AnimComplete { .. }
+                        | Action::SequenceEnd(..)
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
-                {
-                    self.frame.queue.push_queued(q);
-                } else {
-                    input.push(q);
+            };
+            let mut taken = self.take_action_queue().into_vec();
+            let mut input = if taken.iter().any(is_immediate) {
+                let mut held = Vec::new();
+                for q in taken.drain(..) {
+                    if is_immediate(&q) {
+                        self.frame.queue.push_queued(q);
+                    } else {
+                        held.push(q);
+                    }
                 }
-            }
+                self.recycle_action_vec(taken);
+                held
+            } else {
+                taken
+            };
             let mut catch_up = catch_up;
             while let Some(at) = self.timer_step(target) {
                 let step = at - self.clock;
@@ -384,7 +427,18 @@ impl RuntimeCore {
                 catch_up -= old;
                 self.frame_step(app, step, old, step - old);
             }
-            self.frame.queue.extend(input);
+            if !input.is_empty() {
+                if self.frame.queue.is_empty() && self.frame.queue.capacity() < input.capacity() {
+                    let prev = std::mem::replace(
+                        &mut self.frame.queue,
+                        crate::runtime::ActionQueue::from_vec(input),
+                    );
+                    self.recycle_action_queue(prev);
+                } else {
+                    self.frame.queue.extend(input.drain(..));
+                    self.recycle_action_vec(input);
+                }
+            }
             let step = target - self.clock;
             let old = step.min(catch_up);
             let animating = self.frame_step(app, step, old, step - old);
@@ -563,7 +617,7 @@ impl RuntimeCore {
         handler_ran: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) -> bool {
-        if tx.cold().is_none_or(|c| !c.cancel_pointer && c.handoff_drag_out.is_none()) {
+        if tx.cold().is_none_or(|c| !c.cancel_pointer && c.handoff_drag_out.is_none() && c.start_drag_out.is_none()) {
             return false;
         }
         self.flush_cancel_pointer_cold(
@@ -596,9 +650,19 @@ impl RuntimeCore {
                 #[cfg(debug_assertions)]
                 ran_other,
             );
-            return false;
+            return self.flush_start_drag_out(
+                app,
+                tx,
+                ran,
+                ran_shared,
+                why,
+                handler_ran,
+                #[cfg(debug_assertions)]
+                ran_other,
+            );
         }
         drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
+        drop(tx.take_cold(|cold| &mut cold.start_drag_out));
         let had_drag = self
             .pointer
             .press_held()

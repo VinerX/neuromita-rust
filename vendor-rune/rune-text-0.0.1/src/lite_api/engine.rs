@@ -13,6 +13,20 @@ pub use super::views::{
 
 pub use rune_text_types::engine_types::*;
 
+static UNICODE_LINE_BREAKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables pure Unicode (UAX #14) line breaking for the whole process.
+pub fn set_unicode_line_breaks(enabled: bool) {
+    UNICODE_LINE_BREAKS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether pure Unicode (UAX #14) line breaking is enabled.
+#[inline]
+pub fn unicode_line_breaks() -> bool {
+    UNICODE_LINE_BREAKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Whitespace {
@@ -106,6 +120,7 @@ impl ShapedRun {
     #[inline] pub const fn cluster_range(&self) -> Range<usize> { self.cluster_start as usize..self.cluster_end as usize }
     #[inline] pub const fn is_rtl(&self) -> bool { self.bidi_level.is_rtl() }
     #[inline] pub const fn has_multi_span(&self) -> bool { false }
+    #[inline] pub const fn has_mark_pos(&self) -> bool { false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

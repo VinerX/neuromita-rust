@@ -159,7 +159,7 @@ pub enum LottieWarningKind {
     UnsupportedBlendMode,
     /// Mask mode other than additive non-inverted degraded.
     UnsupportedMaskMode,
-    /// Track matte mode other than alpha matte degraded on the shape backend.
+    /// Luma track matte mode (`tt = 3` / `4`) degraded on the shape backend.
     UnsupportedMatteMode,
     /// Layer effects (`ef`) ignored.
     UnsupportedEffect,
@@ -173,6 +173,8 @@ pub enum LottieWarningKind {
     ParentCycleBroken,
     /// Missing precomp asset `refId` skipped.
     MissingPrecompAsset,
+    /// Merged multi-channel easing subdivision was capped by [`LottieLimits::max_keyframes`].
+    EasingSubdivisionCapped,
 }
 
 /// Deduplicated diagnostic recorded once per unsupported feature kind during Lottie lowering.
@@ -218,6 +220,7 @@ pub struct LottieAnimation {
     pub(super) markers: Vec<LottieMarker>,
     pub(super) warnings: Vec<LottieWarning>,
     pub(super) image_assets: Vec<LottieImageAsset>,
+    pub(super) drawable_image_ids: Vec<String>,
     pub(super) estimated_bytes: usize,
 }
 
@@ -331,11 +334,9 @@ impl LottieAnimation {
 
     /// Asset identifiers referenced by drawable image layers in the lowered scene.
     ///
-    /// Lowering currently skips Bodymovin image layers (`ty = 2`), so no image asset is
-    /// drawable until image-layer lowering is added.
     #[inline]
     pub fn drawable_image_asset_ids(&self) -> &[String] {
-        &[]
+        &self.drawable_image_ids
     }
 
     /// Samples the animation at `time_secs` into a freshly allocated [`Shape`] carrying `view_box`.

@@ -127,21 +127,20 @@ fn clear_pending_display_ticks() {
 }
 
 /// Explicit state machine syncing `ActiveEventLoop::listen_device_events` with raw motion demand
-/// on macOS and Windows (X11 is left untouched because winit only applies `RAW_MOTION` on focus
-/// transitions, so toggling `Never -> WhenFocused` while focused would break pointer lock).
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+/// on desktop hosts (macOS, Windows, and Unix X11/Wayland).
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum DeviceEventListenState { #[default] Unknown, Never, WhenFocused }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum DeviceEventListenEvent { Sync { wants_raw_motion: bool }, Reset }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum DeviceEventListenEffect { Set(winit::event_loop::DeviceEvents) }
 
-#[cfg(any(target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")), all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[doc(hidden)] pub fn step_device_event_listen(
     state: &mut DeviceEventListenState,
     event: DeviceEventListenEvent,
@@ -164,7 +163,7 @@ type WindowPendingHover = PendingHover<WindowId, winit::dpi::PhysicalPosition<f6
 thread_local! {
     static PENDING_HOVER: std::cell::Cell<HoverCoalesceState<WindowId, winit::dpi::PhysicalPosition<f64>, Instant>> =
         const { std::cell::Cell::new(HoverCoalesceState::Idle) };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     static DEVICE_EVENT_LISTEN: std::cell::Cell<DeviceEventListenState> =
         const { std::cell::Cell::new(DeviceEventListenState::Unknown) };
 }
@@ -178,9 +177,12 @@ fn step_pending_hover(
     for HoverCoalesceEffect::Dispatch(pending) in effects {
         if let Some(Some(host)) = hosts.get_mut(pending.slot)
             && host.owns(pending.window)
-            && let Some(win_host) = host.as_inspect_host()
         {
-            win_host.dispatch_coalesced_hover(pending.window, pending.position, pending.arrived_at);
+            #[cfg(target_os = "macos")]
+            begin_turn_work_interval(&**host);
+            if let Some(win_host) = host.as_inspect_host() {
+                win_host.dispatch_coalesced_hover(pending.window, pending.position, pending.arrived_at);
+            }
         }
     }
 }
@@ -190,10 +192,12 @@ fn step_pending_hover(
     PENDING_HOVER.with(|c| { let mut s = c.get(); let _ = step_hover_coalesce(&mut s, HoverCoalesceEvent::Discard); c.set(s); });
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 fn sync_device_events(hosts: &[Option<Box<dyn AnyHost>>], event_loop: &ActiveEventLoop) {
     let wants_raw_motion = hosts.iter().flatten().any(|h| {
-        h.as_inspect_host_ref().is_some_and(|host| !host.life.finished() && host.app.rt().wants_raw_pointer_motion())
+        h.as_inspect_host_ref().is_some_and(|host| {
+            !host.life.finished() && !host.retired_app_owner && host.app.rt().wants_raw_pointer_motion()
+        })
     });
     let effects = DEVICE_EVENT_LISTEN.with(|c| {
         let mut s = c.get();
@@ -204,9 +208,25 @@ fn sync_device_events(hosts: &[Option<Box<dyn AnyHost>>], event_loop: &ActiveEve
     for DeviceEventListenEffect::Set(mode) in effects { event_loop.listen_device_events(mode); }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 fn reset_device_events() {
     DEVICE_EVENT_LISTEN.with(|c| { let mut s = c.get(); let _ = step_device_event_listen(&mut s, DeviceEventListenEvent::Reset); c.set(s); });
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn begin_turn_work_interval(host: &dyn AnyHost) {
+    if let Some(budget) = host.work_interval_budget() {
+        crate::frame::work_interval::begin_turn(budget);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn begin_turn_work_interval_any(hosts: &[Option<Box<dyn AnyHost>>]) {
+    if let Some(budget) = hosts.iter().flatten().filter_map(|h| h.work_interval_budget()).min() {
+        crate::frame::work_interval::begin_turn(budget);
+    }
 }
 
 /// Startup spans for the launch's first `WakeEvent::GpuReady` wakes, in order
@@ -225,6 +245,8 @@ const GPU_READY_WAKES: &[(&str, &str)] = &[
 impl ApplicationHandler<WakeEvent> for Windows {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         self.guard(event_loop, |this| {
+            #[cfg(target_os = "macos")]
+            crate::frame::work_interval::finish_turn();
             let _handling = crate::quit::handling();
             this.poll_quit_cleanup(event_loop);
             for host in this.hosts.iter_mut().flatten() { host.new_events(event_loop, cause); }
@@ -276,10 +298,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             let slot = match &event {
                 WakeEvent::DisplayTick(_) => return,
-                WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
-                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ClickThrough(i, _) | WakeEvent::CollectionBehavior(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::InhibitShortcuts(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
+                WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::ReleaseFirstPresent(i) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
+                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ClickThrough(i, _) | WakeEvent::CollectionBehavior(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::InhibitShortcuts(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::FullScreen(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
                     | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i, _) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::Paste(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
+                    #[cfg(target_os = "macos")]
+                    begin_turn_work_interval_any(&this.hosts);
                     this.reopen(event_loop);
                     this.cleanup(event_loop);
                     return;
@@ -290,13 +314,28 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
-                WakeEvent::QuitRequest => { this.quit_request(event_loop); this.cleanup(event_loop); return; }
+                WakeEvent::QuitRequest => {
+                    #[cfg(target_os = "macos")]
+                    begin_turn_work_interval_any(&this.hosts);
+                    this.quit_request(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 WakeEvent::QuitCleanup => { this.poll_quit_cleanup(event_loop); return; }
                 WakeEvent::Turn => { #[cfg(not(target_arch = "wasm32"))] this.turn(event_loop); return; }
                 WakeEvent::FileDrop => return,
                 WakeEvent::AppColorScheme => {
+                    #[cfg(target_os = "macos")]
+                    begin_turn_work_interval_any(&this.hosts);
                     for host in this.hosts.iter_mut().flatten() {
                         host.apply_app_color_scheme();
+                    }
+                    return;
+                }
+                #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                WakeEvent::AppIconChanged => {
+                    for host in this.hosts.iter_mut().flatten() {
+                        host.apply_app_icon();
                     }
                     return;
                 }
@@ -352,6 +391,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 WakeEvent::NetworkStatus(status, watch_gen) => {
                     this.network_status(event_loop, *status, *watch_gen);
+                    this.cleanup(event_loop);
+                    return;
+                }
+                WakeEvent::InputSourceChanged => {
+                    this.input_source_watch.refresh();
+                    this.deliver_input_source(event_loop);
                     this.cleanup(event_loop);
                     return;
                 }
@@ -460,6 +505,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 } else {
                     None
                 };
+                #[cfg(target_os = "macos")]
+                if crate::frame::work_interval::wake_event_leads_to_frame(&event) {
+                    begin_turn_work_interval(&**host);
+                }
                 host.user_event(event_loop, event);
                 if gpu_wake.is_some()
                     && let Some(names) = crate::marks::next_span(GPU_READY_WAKES)
@@ -472,6 +521,24 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         self.guard(event_loop, |this| {
+            if rune_core::handover::is_input_frozen()
+                && !matches!(
+                    event,
+                    WindowEvent::ActivationTokenDone { .. }
+                        | WindowEvent::Resized(_)
+                        | WindowEvent::Moved(_)
+                        | WindowEvent::Destroyed
+                        | WindowEvent::Focused(_)
+                        | WindowEvent::CaptureLost
+                        | WindowEvent::ScaleFactorChanged { .. }
+                        | WindowEvent::ScreenChanged
+                        | WindowEvent::ThemeChanged(_)
+                        | WindowEvent::Occluded(_)
+                        | WindowEvent::RedrawRequested
+                )
+            {
+                return;
+            }
             let _handling = crate::quit::handling();
             // Coalesce consecutive pure-hover `CursorMoved` events per turn; drags/hooks stay raw.
             if let WindowEvent::CursorMoved { position, .. } = &event
@@ -498,6 +565,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 host.closing_ends_app();
             }
             let owner_slot = this.hosts.iter().position(|h| h.as_ref().is_some_and(|h| h.owns(id)));
+            #[cfg(target_os = "macos")]
+            if crate::frame::work_interval::window_event_leads_to_frame(&event)
+                && let Some(host) = owner_slot.and_then(|s| this.hosts.get(s)).and_then(Option::as_ref)
+            {
+                begin_turn_work_interval(&**host);
+            }
             if matches!(event, WindowEvent::Focused(true))
                 && let Some(slot) = owner_slot
             {
@@ -594,6 +667,22 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.finish_event_loop_turn(event_loop);
     }
 
+    fn io_source_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: winit::io_source::IoSourceEvent,
+    ) {
+        self.guard(event_loop, |this| {
+            let _handling = crate::quit::handling();
+            if crate::app::io_source::dispatch_event(event) {
+                for host in this.hosts.iter_mut().flatten() {
+                    host.apply_pending(event_loop);
+                }
+                this.cleanup(event_loop);
+            }
+        });
+    }
+
     fn macos_quit_key(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -614,6 +703,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .flatten()
                 .find(|h| h.owns(id) && !h.finished() && h.has_quit_key());
             let response = if let Some(host) = target {
+                #[cfg(target_os = "macos")]
+                begin_turn_work_interval(&**host);
                 host.quit_key_hook(event_loop, event)
             } else if let Some(host) = this
                 .hosts
@@ -621,6 +712,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .flatten()
                 .find(|h| !h.finished() && h.has_quit_key())
             {
+                #[cfg(target_os = "macos")]
+                begin_turn_work_interval(&**host);
                 host.quit_key_hook(event_loop, event)
             } else {
                 None

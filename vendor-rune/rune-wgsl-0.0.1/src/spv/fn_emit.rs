@@ -43,7 +43,7 @@ pub(super) enum LocalSlot {
     /// Mutable `OpVariable ... Function` pointer.
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
-    HandlePtr { ptr_id: u32, ty: Type, arrayed: bool, ms: bool },
+    HandlePtr { ptr_id: u32, ty: Type, flags: HandleFlags },
     /// `OpTypePointer` helper parameter or local pointer alias.
     Ptr { ptr_id: u32, sc: u32, ty: Type, is_mem_obj: bool },
 }
@@ -70,6 +70,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) ret_ty: Type,
     pub(super) output_sink: OutputSink,
     pub(super) terminated: bool,
+    pub(super) composite_budget: usize,
     loop_stack: Vec<(u32, u32)>, // (merge_label, continue_label)
 }
 
@@ -83,9 +84,9 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let mut param_flags = Vec::with_capacity(f.params.len());
     for p in &f.params {
         let pt = b.resolve_type(&p.ty)?;
-        let (arrayed, ms) = (is_ast_depth_array_2d(b.module, &p.ty), is_ast_ms_2d(b.module, &p.ty));
+        let flags = ast_handle_flags(b.module, &p.ty);
         let spt = if is_handle_type(&pt) {
-            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, arrayed, ms)?))
+            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, flags)?))
         } else if let Type::Ptr { space, inner, .. } = &pt {
             ptr_wg::ptr_param_spv_type(b, *space, inner)?
         } else {
@@ -93,10 +94,13 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         };
         spv_param_tys.push(spt);
         param_tys.push(pt);
-        param_flags.push((arrayed, ms));
+        param_flags.push(flags);
     }
     let spv_ret = b.spv_type_for(&ret_ty, false)?;
     let ret_ty_id = b.intern_type(spv_ret.clone())?;
+    if spv_param_tys.len() > layout::MAX_COMPOSITE_CONSTITUENTS as usize {
+        return Err(WgslError::msg(format!("SPIR-V: function '{}' exceeds maximum parameter count", f.name)));
+    }
     let fn_ty_id = b.intern_type(SpvType::Fn(Box::new(spv_ret), spv_param_tys.clone()))?;
     let fn_id = b.alloc_id();
     b.helper_fns.insert(f.name.clone(), (fn_id, ret_ty.clone(), param_tys.clone()));
@@ -105,12 +109,12 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     push_inst(&mut b.functions, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
     let mut param_ptr_roots = HashSet::new();
-    for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
+    for ((p, flags), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
         push_inst(&mut b.functions, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
         let slot = if is_handle_type(&pt) {
-            LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms }
+            LocalSlot::HandlePtr { ptr_id: pid, ty: pt, flags }
         } else if let Type::Ptr { space, inner, .. } = pt {
             param_ptr_roots.insert(pid);
             LocalSlot::Ptr { ptr_id: pid, sc: ptr_wg::ptr_param_storage_class(space)?, ty: *inner, is_mem_obj: true }
@@ -138,6 +142,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         ret_ty,
         output_sink: OutputSink::None,
         terminated: false,
+        composite_budget: layout::MAX_COMPOSITE_EXPAND_NODES,
         loop_stack: Vec::new(),
     };
     ctx.emit_block(&f.body)?;
@@ -200,7 +205,7 @@ pub(crate) fn emit_entry_point(
             }
             let st_id = b.intern_type(SpvType::Struct { name: sn.clone(), mode: StructLayoutMode::Plain })?;
             let composed = b.alloc_id();
-            push_inst_parts(&mut preload, OP_COMPOSITE_CONSTRUCT, &[st_id, composed], &field_vals);
+            layout::try_push_inst_parts(&mut preload, OP_COMPOSITE_CONSTRUCT, &[st_id, composed], &field_vals)?;
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: composed, ty: pt }));
         } else {
             let io = ep_info.as_ref().and_then(|e| e.inputs.get(idx));
@@ -318,6 +323,7 @@ pub(crate) fn emit_entry_point(
         ret_ty,
         output_sink,
         terminated: false,
+        composite_budget: layout::MAX_COMPOSITE_EXPAND_NODES,
         loop_stack: Vec::new(),
     };
     if let Some((li_val, wg_globals)) = wg_init {
@@ -356,7 +362,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         let g = self.b.globals.get(name)?;
         (g.storage_class == SC_UNIFORM_CONSTANT && is_handle_type(&g.ty)).then(|| {
-            LocalSlot::HandlePtr { ptr_id: g.var_id, ty: g.ty.clone(), arrayed: g.arrayed, ms: g.ms }
+            LocalSlot::HandlePtr { ptr_id: g.var_id, ty: g.ty.clone(), flags: g.flags }
         })
     }
 
@@ -581,8 +587,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return match slot {
                         LocalSlot::Value(v) | LocalSlot::Const { val: v, .. } => Ok(v),
                         LocalSlot::Var { ptr_id, ty } => self.load_from_ptr(ptr_id, &ty, SC_FUNCTION),
-                        LocalSlot::HandlePtr { ptr_id, ty, arrayed, ms } => {
-                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, arrayed, ms)?)?;
+                        LocalSlot::HandlePtr { ptr_id, ty, flags } => {
+                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, flags)?)?;
                             let id = self.b.alloc_id();
                             push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
                             Ok(Val { id, ty })
@@ -593,8 +599,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
-                    if g.ms || g.arrayed {
-                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, g.arrayed, g.ms)?)?;
+                    if g.flags.any() {
+                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, g.flags)?)?;
                         let id = self.b.alloc_id();
                         push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, g.var_id]);
                         return Ok(Val { id, ty: g.ty });
@@ -756,6 +762,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Err(WgslError::msg(format!("SPIR-V: cannot access '.{field}' on {:?}", bv.ty)))
             }
             Expr::Index { base, index } => {
+                if let Some(val) = self.try_emit_binding_array_index(base, index)? { return Ok(val); }
                 if let Some(val) = self.try_load_place(expr)? {
                     return Ok(val);
                 }

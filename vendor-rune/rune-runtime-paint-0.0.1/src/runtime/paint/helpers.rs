@@ -41,7 +41,7 @@ use super::*;
     let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
     let h = line_h * scale;
     let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
-    let caret_rect = caret_pixel_rect(x, y, bb.x0, bb.y0, line_h, scale, s, glide_x, style);
+    let caret_rect = super::content::text::caret_shape::shaped_caret_rect(layout, if redacted { "" } else { content }, caret_index(e, content), spec.style.size, x, y, bb.x0, bb.y0, line_h, scale, s, glide_x, style);
     // The candidate window opens under the clause being converted, its left edge at the
     // clause's start, as it does in a native field; else at the caret.
     let area = if let Some((ta, tb)) = e.preedit_target() {
@@ -169,7 +169,7 @@ fn can_direct_rotate_leaf_inner(
         && v.grid.is_none() && v.effect.is_none() && v.backdrop_blur == 0.0
         && v.clip.is_none() && v.clip_radius.is_none() && v.cutouts.is_empty()
         && v.cold.get().is_none_or(|c| {
-            c.dot_cycle.is_none() && c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
+            c.dot_cycle.is_none() && c.glyph_run.is_none() && c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.render_effect.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
         })
         && n.text().is_none() && n.input.is_none() && n.material.is_none() && n.native_view.is_none() && n.sticky.is_none()
         && n.focus.get().is_none_or(|f| {
@@ -301,7 +301,7 @@ impl PaintHelpersCoreExt for RuntimeCore {
             has_outline,
             v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
             v.has_shape(),
-            v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
+            v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some() || c.glyph_run.is_some()),
             v.pixels.is_some() || v.cold.get().is_some_and(|c| c.web_image.is_some()),
             v.icon.is_some(),
             !v.shadows.is_empty(),

@@ -16,7 +16,7 @@ use crate::quartz_core::CALayer;
 #[cfg(feature = "foundation")]
 use crate::retained::Retained;
 use crate::runtime::AnyObject;
-#[cfg(all(feature = "foundation", target_os = "ios"))]
+#[cfg(all(feature = "foundation", any(target_os = "ios", all(feature = "core-media", not(target_os = "watchos")))))]
 use crate::runtime::{BOOL, from_objc_bool};
 
 /// Converts a `+1` retained pointer plus autoreleased `NSError *` out-parameter
@@ -73,7 +73,7 @@ pub(super) unsafe fn finish_cf_create_err<T>(
 /// # Safety
 ///
 /// When `ok` is `NO`, `err` must be null or a valid autoreleased `NSError *`.
-#[cfg(all(feature = "foundation", target_os = "ios"))]
+#[cfg(all(feature = "foundation", any(target_os = "ios", all(feature = "core-media", not(target_os = "watchos")))))]
 #[inline]
 pub(super) unsafe fn finish_bool_err(ok: BOOL, err: *mut NSError) -> FoundationResult<()> {
     if from_objc_bool(ok) {
@@ -92,9 +92,23 @@ define_objc_type! {
     /// Opaque `AVURLAsset` instance (subclass of [`AVAsset`]).
     pub struct AVURLAsset;
 }
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVMutableComposition` instance (subclass of [`AVAsset`]; unavailable on `watchos`).
+    pub struct AVMutableComposition;
+}
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVMutableCompositionTrack` instance (subclass of [`AVAssetTrack`]; unavailable on `watchos`).
+    pub struct AVMutableCompositionTrack;
+}
 define_objc_type! {
     /// Opaque `AVAssetTrack` instance.
     pub struct AVAssetTrack;
+}
+define_objc_type! {
+    /// Opaque `AVAssetTrackSegment` instance.
+    pub struct AVAssetTrackSegment;
 }
 define_objc_type! {
     /// Opaque `AVAssetImageGenerator` instance.
@@ -131,6 +145,15 @@ define_objc_type! {
 define_objc_type! {
     /// Opaque `AVPlayer` instance (access on the main thread).
     pub struct AVPlayer;
+}
+define_objc_type! {
+    /// Opaque `AVQueuePlayer` instance (subclass of [`AVPlayer`]; access on the main thread).
+    pub struct AVQueuePlayer;
+}
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVPlayerLooper` instance (access on the main thread; unavailable on `watchos`).
+    pub struct AVPlayerLooper;
 }
 define_objc_type! {
     /// Opaque `AVPlayerItem` instance (access on the main thread).
@@ -171,7 +194,12 @@ define_objc_type! {
 }
 
 impl_objc_deref!(AVURLAsset => AVAsset);
+#[cfg(not(target_os = "watchos"))]
+impl_objc_deref!(AVMutableComposition => AVAsset);
+#[cfg(not(target_os = "watchos"))]
+impl_objc_deref!(AVMutableCompositionTrack => AVAssetTrack);
 impl_objc_deref!(AVAssetReaderTrackOutput => AVAssetReaderOutput);
+impl_objc_deref!(AVQueuePlayer => AVPlayer);
 impl_objc_deref!(AVPlayerItemVideoOutput => AVPlayerItemOutput);
 #[cfg(all(feature = "quartz-core", not(target_os = "watchos")))]
 impl_objc_deref!(AVPlayerLayer => CALayer);
@@ -180,6 +208,8 @@ impl_objc_deref!(AVPlayerLayer => CALayer);
 impl_objc_deref!(AVAsset => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVAssetTrack => NSObject);
+#[cfg(feature = "foundation")]
+impl_objc_deref!(AVAssetTrackSegment => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVAssetImageGenerator => NSObject);
 #[cfg(feature = "foundation")]
@@ -196,6 +226,8 @@ impl_objc_deref!(AVAssetResourceLoadingContentInformationRequest => NSObject);
 impl_objc_deref!(AVAssetResourceLoadingDataRequest => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVPlayer => NSObject);
+#[cfg(all(feature = "foundation", not(target_os = "watchos")))]
+impl_objc_deref!(AVPlayerLooper => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVPlayerItem => NSObject);
 #[cfg(feature = "foundation")]
@@ -219,6 +251,7 @@ unsafe extern "C" {
     pub static AVMediaTypeTimecode: *const AnyObject;
     pub static AVMediaTypeMetadata: *const AnyObject;
     pub static AVMediaTypeMuxed: *const AnyObject;
+    pub static AVMediaCharacteristicContainsAlphaChannel: *const AnyObject;
 
     pub static AVURLAssetPreferPreciseDurationAndTimingKey: *const AnyObject;
     pub static AVURLAssetReferenceRestrictionsKey: *const AnyObject;

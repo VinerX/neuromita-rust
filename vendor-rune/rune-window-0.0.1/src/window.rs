@@ -449,6 +449,8 @@ impl Window {
     #[inline]
     pub fn set_ime_purpose(&self, purpose: ImePurpose) { self.inner.set_ime_purpose(purpose); }
     #[inline]
+    pub fn set_ime_private(&self, private: bool) { self.inner.set_ime_private(private); }
+    #[inline]
     pub fn focus_window(&self) { self.inner.focus_window(); }
     #[inline]
     pub fn has_focus(&self) -> bool { self.inner.has_focus() }
@@ -478,6 +480,11 @@ impl Window {
     pub fn show_window_menu(&self, position: impl Into<Position>) { self.inner.show_window_menu(position.into()); }
     #[inline]
     pub fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> { self.inner.set_cursor_hittest(hittest) }
+    /// Sets the window's pointer input region as surface-local logical `[x, y, width, height]`
+    /// rectangles. `None` restores input across the full window; `Some(&[])` passes all input
+    /// through. Currently supported on Wayland.
+    #[inline]
+    pub fn set_input_region(&self, rects: Option<&[[i32; 4]]>) -> Result<(), ExternalError> { self.inner.set_input_region(rects) }
     #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> { self.inner.current_monitor() }
     #[inline]

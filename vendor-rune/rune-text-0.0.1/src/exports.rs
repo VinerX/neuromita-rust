@@ -37,6 +37,8 @@ pub use crate::block::code_digits_for_count;
 #[doc(hidden)]
 pub use crate::block::code_run_digits;
 pub use crate::direction::Direction;
+pub use crate::engine::break_table::set_unicode_line_breaks;
+pub use crate::engine::break_table::unicode_line_breaks;
 #[doc(hidden)]
 pub use crate::engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
@@ -58,6 +60,7 @@ pub use crate::fonts::face_weights::FaceWeights;
 pub use crate::fonts::face_weights::set_face_weights;
 #[doc(hidden)]
 pub use crate::fonts::fallback::is_keyboard_symbol;
+pub use crate::fonts::fallback::TextEmojiFallback;
 pub use crate::fonts::fallback::is_pictographic;
 #[doc(hidden)]
 pub use crate::fonts::families::choose_emoji_family;
@@ -83,9 +86,22 @@ pub use crate::fonts::family_features::normalize_feature_list;
 pub use crate::fonts::family_features::set_all_family_features;
 pub use crate::fonts::family_features::set_family_features;
 #[doc(hidden)]
+pub use crate::fonts::family_size_adjust::FamilySizeAdjustMap;
+#[doc(hidden)]
+pub use crate::fonts::family_size_adjust::choose_all_family_size_adjust;
+#[doc(hidden)]
+pub use crate::fonts::family_size_adjust::choose_family_size_adjust;
+pub use crate::fonts::family_size_adjust::clear_family_size_adjust;
+#[doc(hidden)]
+pub use crate::fonts::family_size_adjust::normalize_family_size_adjust;
+pub use crate::fonts::family_size_adjust::set_family_size_adjust;
+#[doc(hidden)]
 pub use crate::fonts::full_faces;
 pub use crate::fonts::full_faces::add_font;
+pub use crate::fonts::full_faces::add_font_with;
 pub use crate::fonts::full_faces::add_static_font;
+pub use crate::fonts::full_faces::add_static_font_with;
+pub use rune_text_types::font_types::FontFace;
 #[doc(hidden)]
 pub use crate::fonts::language::ThreadLanguageGuard;
 pub use crate::fonts::language::set_language;
@@ -216,6 +232,14 @@ pub use crate::layout::hash::mix_language;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_line_height_mode;
 #[doc(hidden)]
+pub use crate::layout::hash::mix_font_extras;
+#[doc(hidden)]
+pub use crate::layout::hash::mix_text_box_trim;
+#[doc(hidden)]
+pub use crate::layout::hash::mix_word_break;
+#[doc(hidden)]
+pub use crate::layout::hash::mix_wrap_trailing_spaces;
+#[doc(hidden)]
 pub use crate::layout::hash::mix_line_layouts;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_line_widgets;
@@ -247,6 +271,8 @@ pub use crate::layout::line_metrics::layout_height_with_mode;
 pub use crate::layout::line_metrics::spec_height;
 #[doc(hidden)]
 pub use crate::layout::line_metrics::spec_height_with_mode;
+#[doc(hidden)]
+pub use crate::layout::line_metrics::trimmed_height_to_line;
 pub use crate::layout::line_metrics::stream_height_lag;
 #[doc(hidden)]
 pub use crate::layout::line_metrics::text_width;
@@ -261,6 +287,8 @@ pub use crate::layout::pretty::pretty_wrap;
 pub use crate::layout::pretty::set_pretty_wrap;
 pub use crate::layout::rich::DEFAULT_MONO_TAB_COLUMNS;
 pub use crate::layout::rich::RichLayoutOptions;
+pub use crate::layout::rich::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
+pub use rune_text_types::{FontSynthesis, FontWidth};
 #[doc(hidden)]
 pub use crate::layout::rich::TextInput;
 pub use crate::layout::run::Run;
@@ -319,15 +347,30 @@ pub use crate::layout::span::span_proof_stats;
 #[doc(hidden)]
 pub use crate::layout::tabular::TabularGlyphs;
 #[doc(hidden)]
+pub use crate::layout::underline::UnderlineBounds;
+#[doc(hidden)]
+pub use crate::layout::underline::auto_underline_offset;
+#[doc(hidden)]
+pub use crate::layout::underline::auto_underline_thickness;
+#[doc(hidden)]
+pub use crate::layout::underline::for_each_skip_ink_segment;
+#[doc(hidden)]
 pub use crate::layout::underline::line_end;
+#[doc(hidden)]
+pub use crate::layout::underline::underline_bounds;
 #[doc(hidden)]
 pub use crate::layout::underline::underline_edges;
 #[doc(hidden)]
 pub use crate::layout::underline::underline_edges_with_end;
 #[doc(hidden)]
+pub use crate::layout::underline::underline_metrics;
+#[doc(hidden)]
 pub use crate::measure::ContentWidthsBatch;
 pub use crate::measure::FamiliesGuard;
 pub use crate::measure::FontsGuard;
+pub use crate::measure::MeasuredGlyph;
+pub use crate::measure::MeasuredGlyphRun;
+pub use crate::measure::MeasuredLayout;
 pub use crate::measure::MeasuredLineMetrics;
 pub use crate::measure::MiddleFit;
 pub use crate::measure::MiddleTruncate;
@@ -345,6 +388,10 @@ pub use crate::measure::fit_middle;
 pub use crate::measure::fit_middle_with;
 pub use crate::measure::font_epoch;
 pub use crate::measure::ink;
+pub use crate::measure::layout;
+pub use crate::measure::layout_styled;
+pub use crate::measure::layout_styled_no_wrap;
+pub use crate::measure::layout_with;
 #[doc(hidden)]
 pub use crate::measure::lend;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -418,7 +465,6 @@ pub use crate::paragraphs::TextFlow;
 pub use crate::paragraphs::TextLayout;
 pub use crate::paragraphs::common_end;
 pub use crate::paragraphs::common_start;
-#[doc(hidden)]
 pub use crate::fonts::blob::FontBlob;
 #[doc(hidden)]
 pub use crate::fonts::collection::FontCollection;
@@ -432,12 +478,17 @@ pub use crate::positioned::PositionedText;
 #[doc(hidden)]
 pub use crate::raster::coretext_match;
 pub use crate::raster::coretext_match::FontSmoothing;
+pub use crate::raster::coretext_match::TextTuning;
 #[doc(hidden)]
 pub use crate::raster::effects::GlyphEffect;
+pub use crate::raster::macos::mask::MaskPlacement;
+pub use crate::raster::macos::mask::SmoothingInk;
+pub use crate::raster::macos::mask::smoothed_glyph;
 pub use crate::raster::macos::smoothing::ApplePipeline;
 #[doc(hidden)]
 pub use crate::raster::subpixel;
 pub use crate::raster::subpixel::SubpixelOrder;
+pub use crate::raster::subpixel::system_font_smoothing;
 pub use crate::raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use crate::raster::support::note_dual_source;

@@ -284,6 +284,8 @@ impl<'a> SemanticView<'a> {
     #[doc(hidden)] pub fn web_focus(self) -> bool {
         self.core.commit.defaults.web_focus
     }
+    #[inline(always)]
+    #[doc(hidden)] pub fn labelled_buttons_keep_text(self) -> bool { self.core.commit.defaults.labelled_buttons_keep_text }
 
     #[inline(always)]
     #[doc(hidden)] pub fn a11y_view_seen(self) -> Option<bool> {
@@ -540,6 +542,12 @@ impl<'a> SemanticView<'a> {
         self.core.tree.node_is_secure(i)
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn node_key_source(self, i: usize) -> Option<rune_core::A11ySourceLocation> {
+        let loc = self.core.tree.key_index.source_of(self.core.tree.node(i).id.0)?;
+        Some(rune_core::A11ySourceLocation::from_panic_location(loc))
+    }
+
     #[inline(always)]
     #[doc(hidden)] pub fn is_node_read_only(self, i: usize) -> bool {
         self.core.is_node_read_only(i)
@@ -608,6 +616,11 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn caret_browse_endpoints(self) -> Option<(usize, usize, usize, usize, usize)> {
         self.core.caret_browse_endpoints()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn selection_group_endpoints(self) -> Option<(usize, usize, usize, usize, usize)> {
+        self.core.selection_group_endpoints()
     }
 
     #[inline(always)]

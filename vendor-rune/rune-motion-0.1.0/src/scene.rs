@@ -18,7 +18,7 @@ mod frame;
 mod intern;
 mod layout;
 mod phase;
-mod presence;
+mod presence; mod presence_snapshot;
 mod props;
 mod resting;
 mod sparse;
@@ -31,6 +31,8 @@ pub use external::{ExternalSlot, SCENE_NONE};
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+#[doc(hidden)]
+pub use presence_snapshot::{PresenceMotionSnapshot, PresencePoseSample};
 #[doc(hidden)]
 pub use resting::{AncestorPose, RigidChildPose};
 use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
@@ -91,8 +93,13 @@ impl LayoutAnim {
     /// The X axis springs faster (duration × 0.78), so a widening surface fits its content first
     /// (Kit rule 9: "the width should animate much faster").
     pub fn width_leads(mut self) -> LayoutAnim {
-        if let Curve::Spring(s) = self.x.curve {
-            self.x.curve = Curve::Spring(s.with_duration(s.duration * WIDTH_LEAD));
+        if let Curve::Spring(s) = self.x.curve
+            && s.duration.is_finite()
+            && s.duration > 0.0
+            && let Some(faster) =
+                Spring::try_new((s.duration * WIDTH_LEAD).max(Spring::MIN_DURATION), s.bounce)
+        {
+            self.x.curve = Curve::Spring(faster);
         }
         self
     }
@@ -315,7 +322,9 @@ struct Rest {
     moving: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Rest>() == 48);
+const _: () = assert!(core::mem::size_of::<Rest>() <= 48);
 
 impl Rest {
     #[inline]

@@ -68,9 +68,10 @@ fn cursor_moved_and_left_sync_cursor_before_requesting_redraw() {
 
     let left_body = &src[left_start..cap_start];
     let leave_pos = left_body.find("pointer_leave()").expect("find pointer_leave");
+    let shown_guard = left_body.find("if !shown {").expect("find hidden-window guard");
     let apply_pos = left_body.find("apply_cursor_core(").expect("find apply_cursor_core");
     let redraw_pos = left_body.find("request_redraw()").expect("find request_redraw");
-    assert!(leave_pos < apply_pos && apply_pos < redraw_pos);
+    assert!(leave_pos < shown_guard && shown_guard < apply_pos && apply_pos < redraw_pos);
 
     let cap_body = &src[cap_start..touch_start];
     let cancel_pos = cap_body.find("cancel_pointer()").expect("find cancel_pointer");
@@ -689,7 +690,8 @@ fn wayland_button_target_recovers_stationary_press_after_blur_without_reviving_r
     app.rt.window_focus(false);
     app.rt.frame(0.0);
     assert_eq!(app.rt.pointer(), None);
-    assert!(app.rt.core().pointer_left());
+    // `pointer_left()` only tracks leaving while a press holds capture.
+    assert!(!app.rt.core().pointer_left());
 
     // 1. Orphaned Wayland release after blur returns ReleaseOffPlane without sampling or moving.
     let mut sampled = 0usize;
@@ -728,7 +730,8 @@ fn wayland_button_target_recovers_stationary_press_after_blur_without_reviving_r
     assert_eq!(app.rt.state.presses, 1);
 
     // 4. Wayland press with no entered pointer or non-finite coordinates stays OffPlane.
-    assert!(app.rt.core_mut().host.set_zoom(1.0).is_some());
+    let _ = app.rt.core_mut().host.set_zoom(1.0);
+    assert_eq!(app.rt.core().zoom(), 1.0);
     app.rt.pointer_leave();
     assert_eq!(resolve_button_target(&mut app, None, true, true, || None), ButtonTarget::OffPlane);
     assert_eq!(
@@ -740,7 +743,7 @@ fn wayland_button_target_recovers_stationary_press_after_blur_without_reviving_r
     // 5. Pointer-map surface: press after blur recovers mapped point; off-plane stays OffPlane;
     //    release stays ReleaseOffPlane without sampling.
     app.rt.set_pointer_map(|_, (x, y)| (x < 100.0).then_some((x * 0.5, y * 0.5)));
-    assert!(app.rt.core().pointer_left());
+    assert!(!app.rt.core().pointer_left());
     let mapped_rel = resolve_button_target(&mut app, None, true, false, || {
         panic!("release on pointer-map after pointer_left must not sample");
     });

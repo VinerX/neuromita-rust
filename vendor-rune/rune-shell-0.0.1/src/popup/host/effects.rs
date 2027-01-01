@@ -66,7 +66,13 @@ impl PopupHost {
                         self.fail_popup_surface(id, reason);
                         return;
                     }
-                    if let Some((rect, true)) = self
+                    if self.entries.get(&id).is_some_and(|e| {
+                        e.content.as_deref().is_some_and(PopupContent::is_shared)
+                    }) {
+                        if let Some(content) = self.entries.get_mut(&id).and_then(|e| e.content.as_deref_mut()) {
+                            content.mark_dirty();
+                        }
+                    } else if let Some((rect, true)) = self
                         .entries
                         .get(&id)
                         .and_then(|e| e.state.rect().map(|r| (r, e.state.is_mapped())))
@@ -191,6 +197,7 @@ impl PopupHost {
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
         let bleed = self.effective_shadow_insets(id);
+        let clipboard = &self.clipboard;
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
@@ -198,13 +205,15 @@ impl PopupHost {
         if entry.content.is_none()
             && let Some(sender) = sender
         {
-            entry.content = Some(Box::new(PopupContent::new_context(
+            let mut content = PopupContent::new_context(
                 sender,
                 (surface_rect.width(), surface_rect.height()),
                 scale_factor,
                 dark,
                 srgb,
-            )));
+            );
+            clipboard.configure(&mut content);
+            entry.content = Some(Box::new(content));
         }
         if let Some(content) = entry.content.as_deref_mut() {
             content.prepare(surface_rect, scale_factor, dark, srgb, now);
@@ -242,6 +251,17 @@ impl PopupHost {
         if !self.prepare_entry_runtime(id, rect, scale_factor, now) {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         }
+        self.present_prepared_surface(id, serial, rect, scale_factor)
+    }
+
+    /// Presents an already-prepared popup `RuntimeCore` to the backend and records the outcome.
+    pub(super) fn present_prepared_surface(
+        &mut self,
+        id: PopupId,
+        serial: Option<u32>,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
         let rt = self
             .entries
             .get_mut(&id)
@@ -285,6 +305,9 @@ impl PopupHost {
             .filter(|id| !skip.contains(id))
             .filter_map(|id| {
                 let entry = self.entries.get(&id)?;
+                if entry.content.as_deref().is_some_and(PopupContent::is_shared) {
+                    return None;
+                }
                 if let PopupState::PendingCommit {
                     rect,
                     scale_factor,
@@ -357,8 +380,9 @@ impl PopupHost {
         self.backend.as_ref().effective_shadow_insets(id)
     }
 
-    /// Latest committed rectangle translated into root parent-window content-local logical points
-    /// by accumulating ancestor popup `(x, y)` configure offsets.
+    /// Latest committed rectangle translated into root parent-window logical points (including any
+    /// Rune-drawn title bar, matching `Tx::read_layout` and `Tx::read_presented`) by accumulating
+    /// ancestor popup `(x, y)` configure offsets.
     pub fn root_relative_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         let leaf = self.entries.get(&id)?;
         let rect = leaf.state.rect()?;
@@ -397,7 +421,8 @@ impl PopupHost {
         }
     }
 
-    /// Handles a pointer button press at root parent-window content-local coordinates `(x, y)`.
+    /// Handles a pointer button press at root parent-window logical coordinates `(x, y)`
+    /// (including any Rune-drawn title bar, matching `Tx::read_layout` and pointer events).
     pub fn handle_parent_pointer_press(&mut self, x: f32, y: f32) {
         let hit = self.order.iter().copied().rfind(|&id| {
             self.root_relative_rect(id)
@@ -435,6 +460,16 @@ impl PopupHost {
         if self.owns_keyboard_focus() {
             return;
         }
+        // On Wayland, `xdg_popup.grab` causes compositors (such as GNOME/Mutter) to send
+        // `wl_keyboard.leave` to the parent toplevel before `wl_keyboard.enter` arrives on the
+        // popup (often before its initial configure/buffer commit). Keep the popup open while an
+        // explicit grab is live; the compositor sends `xdg_popup.popup_done` if the grab is
+        // rejected or dismissed by switching windows or clicking outside.
+        if self.backend.as_ref().compositor_manages_grab_dismiss()
+            && self.topmost_grabbed().is_some()
+        {
+            return;
+        }
         self.serials.invalidate_all();
         self.dismiss_open_where(PopupDismissReason::ParentDeactivated, |e| {
             e.dismiss_on_parent_deactivate
@@ -454,6 +489,10 @@ impl PopupHost {
 
     fn finish_native_destroy(&mut self, id: PopupId) {
         self.clear_pointer_focus_for_destroyed(id);
+        if let Some(shared) = self.shared.as_deref_mut() {
+            shared.drop_events_for(id);
+        }
+        self.detach_popup_a11y(id);
         self.backend.as_mut().destroy(id);
         let parent_and_focus = self.entries.get(&id).map(|e| {
             let wanted = e.subtree_focus == SubtreeFocus::RestoreParentOnDismiss
@@ -468,7 +507,10 @@ impl PopupHost {
         });
         let finish_effects = self.step_state_only(id, PopupEvent::NativeDestroyed);
         self.order.retain(|live| *live != id);
-        let entry_info = self.entries.remove(&id);
+        let mut entry_info = self.entries.remove(&id);
+        if let Some(content) = entry_info.as_mut().and_then(|e| e.content.as_deref_mut()) {
+            content.flush_clipboard();
+        }
         let mut restored = false;
         for done_effect in finish_effects {
             match done_effect {

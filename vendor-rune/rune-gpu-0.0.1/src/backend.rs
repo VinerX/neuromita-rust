@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// the first `embed::LayerHost`). Elsewhere Rune uses its direct platform backend.
 ///
 /// `default` enables `metal-backend`; `default-features = false` leaves it off so library crates
-/// stay backend-neutral, so Apple GPU apps must enable `metal-backend`. With `metal-backend` on
-/// and without the deprecated no-op `wgpu-metal-fallback` alias, both macOS and iOS default to
-/// `Metal` (there is no `wgpu` Metal fallback after retiring `wgpu`, `wgpu-hal`, and `naga`).
-/// `Default` stays `Wgpu` for compatibility; selecting `GpuBackend::Wgpu` without
-/// `wgpu-metal-fallback` is rejected because no fallback backend is compiled in.
+/// stay backend-neutral, so Apple GPU apps must enable `metal-backend`. With `metal-backend` on,
+/// both macOS and iOS default to `Metal` (there is no `wgpu` Metal fallback after retiring `wgpu`,
+/// `wgpu-hal`, and `naga`; `wgpu-metal-fallback` is a deprecated no-op compatibility alias).
+/// `Default` stays `Wgpu` for compatibility; selecting `GpuBackend::Wgpu` is rejected on Apple
+/// targets because Rune no longer ships that backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuBackend {
     /// Legacy `wgpu` Metal backend variant (retained for compatibility after retiring `wgpu`;
-    /// rejected on Apple targets unless the deprecated no-op `wgpu-metal-fallback` alias is set).
+    /// rejected on Apple targets because Rune no longer ships the `wgpu` backend).
     #[default]
     Wgpu,
     /// Rune's direct native Metal backend (requires `metal-backend`, enabled by `default`).
@@ -30,10 +30,8 @@ const METAL: u8 = 2;
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 static CHOSEN: AtomicU8 = AtomicU8::new(UNSET);
 
-/// The backend an app that chooses none draws with: the native one on macOS with the feature.
-const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-backend"))
-    || cfg!(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))
-{
+/// The backend an app that chooses none draws with: the native one on Apple targets with the feature.
+const DEFAULT: GpuBackend = if cfg!(all(target_vendor = "apple", feature = "metal-backend")) {
     GpuBackend::Metal
 } else {
     GpuBackend::Wgpu
@@ -51,8 +49,11 @@ pub(crate) const fn default_wgpu_backends_for(windows: bool) -> crate::Backends 
     if windows { crate::Backends::DX12 } else { crate::Backends::all() }
 }
 
-/// Parses an explicit wgpu backend override from `RUNE_GPU_BACKEND` (`"gl"` or `"gles"`,
-/// case-insensitive). Returns `None` for `"wgpu"`, `"metal"`, unset, or unrecognized values.
+/// Parses the legacy `RUNE_GPU_BACKEND` override (`"gl"` or `"gles"`, case-insensitive).
+/// Returns `None` for `"wgpu"`, `"metal"`, unset, or unrecognized values.
+///
+/// Note: the GL/GLES backend was retired in #8098; Linux and Android ship only the direct Vulkan
+/// backend (plus the software `CpuPainter` fallback), so `Backends::GL` yields no adapters.
 pub fn wgpu_backends_override_for(env: Option<&str>) -> Option<crate::Backends> {
     match env.map(str::trim) {
         Some(val) if val.eq_ignore_ascii_case("gl") || val.eq_ignore_ascii_case("gles") => {
@@ -84,10 +85,8 @@ pub fn active_wgpu_backends_for(
     default_wgpu_backends_for(windows)
 }
 
-/// The initial wgpu backend mask for instance creation: honors `RUNE_GPU_BACKEND=gl` / `gles`
-/// on Linux and Android (where `wgpu/gles` is compiled in), keeps Linux strictly
-/// `Backends::VULKAN` by default so healthy Vulkan machines never eagerly initialize EGL (GL
-/// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
+/// The initial backend mask for instance creation: returns `Backends::VULKAN` on Linux and Android
+/// (the GL/GLES backend was retired in #8098; non-Vulkan hosts fall back to `CpuPainter`), and uses
 /// [`default_wgpu_backends`] elsewhere.
 pub fn active_wgpu_backends() -> crate::Backends {
     if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
@@ -115,9 +114,10 @@ pub fn linux_lazy_gl_enabled() -> bool {
     linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())
 }
 
-/// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
-/// Vulkan first, then GLES. Using a separate cached `wgpu::Instance` per backend ensures Vulkan
-/// and EGL never attach HAL surfaces to the same `ANativeWindow` concurrently (`EGL_BAD_ALLOC`).
+/// Ordered single-backend masks probed sequentially for Android `ANativeWindow` surfaces.
+/// The trailing `Backends::GL` slot is retained for compatibility with existing multi-backend
+/// selection helpers/tests; since #8098 retired GLES, only the direct Vulkan backend produces
+/// adapters on Android and non-Vulkan devices fall back to `CpuPainter`.
 pub const ANDROID_SURFACE_BACKENDS: [crate::Backends; 2] = [
     crate::Backends::VULKAN,
     crate::Backends::GL,
@@ -275,7 +275,7 @@ pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables
     // whenever the driver has them; the feature only lets wgpu import with them.
     #[cfg(target_os = "linux")]
-    return crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    return adapter.features() & crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
     #[cfg(not(target_os = "linux"))]
     crate::Features::empty()
 }
@@ -423,7 +423,7 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
 #[cold]
 #[inline(never)]
 fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
-    eprintln!("rune: {message}");
+    rune_core::eprintln_lossy!("rune: {message}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,

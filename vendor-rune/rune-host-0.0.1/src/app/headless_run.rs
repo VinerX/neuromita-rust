@@ -281,8 +281,10 @@ pub enum ScriptEvent {
     DropFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drag_files": "leave"}`: the file drag left the window.
     DragFilesLeave,
-    /// `{"key": …, "wait_s": …}`: wait in headless `--script` up to `wait_s` seconds for an
-    /// element with `key` to exist before playing the keyed event that follows.
+    /// `{"type": "wait", "key": …, "wait_s": …}` (or `"wait_s"` on any keyed step, including
+    /// the default tap `{"key": …, "wait_s": …}`): wait in headless `--script` up to `wait_s`
+    /// seconds for an element with `key` to exist. `"type": "wait"` only waits; `"wait_s"` on
+    /// another keyed step waits and then plays that step.
     AwaitKey { key: String, wait_s: f64 },
     /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
     /// script window to the open window keyed `KEY`.
@@ -487,6 +489,10 @@ static ACTIVE_SCOPED_HEADLESS: AtomicUsize = AtomicUsize::new(0);
     prev_core: Option<bool>,
     #[cfg(feature = "media")]
     prev_audio: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    prev_popup_viewport: Option<(f32, f32, f32)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    prev_popup_snapshots: Vec<HeadlessPopupSnapshot>,
 }
 
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
@@ -497,18 +503,32 @@ impl HeadlessRuntimeGuard {
         rune_core::headless::enter_scoped_headless();
         #[cfg(feature = "media")]
         let prev_audio = crate::audio::swap_headless_audio_for_thread(Some(true));
+        #[cfg(not(target_arch = "wasm32"))]
+        let prev_popup_viewport = HEADLESS_POPUP_VIEWPORT.with(|slot| slot.replace(None));
+        #[cfg(not(target_arch = "wasm32"))]
+        let prev_popup_snapshots = HEADLESS_POPUP_SNAPSHOTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
         ACTIVE_SCOPED_HEADLESS.fetch_add(1, Ordering::Relaxed);
         Self {
             prev_runtime,
             prev_core,
             #[cfg(feature = "media")]
             prev_audio,
+            #[cfg(not(target_arch = "wasm32"))]
+            prev_popup_viewport,
+            #[cfg(not(target_arch = "wasm32"))]
+            prev_popup_snapshots,
         }
     }
 }
 
 impl Drop for HeadlessRuntimeGuard {
     fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            HEADLESS_POPUP_VIEWPORT.with(|slot| slot.set(self.prev_popup_viewport));
+            let prev = std::mem::take(&mut self.prev_popup_snapshots);
+            HEADLESS_POPUP_SNAPSHOTS.with(|slot| *slot.borrow_mut() = prev);
+        }
         #[cfg(feature = "media")]
         crate::audio::set_headless_audio_for_thread(self.prev_audio);
         rune_core::headless::set_headless_for_thread(self.prev_core);
@@ -557,3 +577,8 @@ impl Drop for HeadlessRuntimeGuard {
 #[doc(hidden)] pub fn any_scoped_headless_active() -> bool {
     ACTIVE_SCOPED_HEADLESS.load(Ordering::Relaxed) > 0
 }
+
+mod popup;
+#[cfg(not(target_arch = "wasm32"))]
+use popup::{HEADLESS_POPUP_SNAPSHOTS, HEADLESS_POPUP_VIEWPORT};
+#[doc(hidden)] pub use popup::*;

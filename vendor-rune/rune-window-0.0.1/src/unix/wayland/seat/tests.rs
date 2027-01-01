@@ -21,7 +21,10 @@ use super::keyboard::{
     enter_modifiers_update, evdev_to_xkb_keycode, keymap_modifiers_update,
     should_clear_keyboard_focus,
 };
-use super::pointer::{should_clear_pointer_surface, wayland_button_to_mouse};
+use super::pointer::{
+    record_pointer_button, should_clear_pointer_surface, take_held_pointer_buttons,
+    wayland_button_to_mouse,
+};
 
 #[test]
 fn checked_shm_layout_rejects_non_positive_overflow_and_short_buffers() {
@@ -156,10 +159,10 @@ fn axis_frame_saturates_drops_non_finite_and_sanitizes_scale_factor() {
         vertical: AxisFrame { absolute: 1.0, ..AxisFrame::default() },
         source: Some(AxisSource::Continuous),
     };
-    assert_eq!(
-        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap().2,
-        MouseScrollSource::Touchpad,
-    );
+    let (cont_delta, _, cont_src) =
+        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap();
+    assert_eq!(cont_delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -2.5)));
+    assert_eq!(cont_src, MouseScrollSource::Touchpad);
 
     let mut finger_v120_phase = TouchPhase::Ended;
     let finger_v120 = PendingAxisFrame {
@@ -238,4 +241,25 @@ fn keyboard_modifier_sync_across_leave_enter_and_keymap_reload() {
     assert!(pending);
     assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
     assert!(!pending);
+}
+
+#[test]
+fn held_pointer_buttons_track_and_drain_on_capture_loss() {
+    let mut held = Vec::new();
+    assert!(!take_held_pointer_buttons(&mut held));
+
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x111, true);
+    assert_eq!(held, vec![0x110, 0x111]);
+
+    record_pointer_button(&mut held, 0x110, false);
+    assert_eq!(held, vec![0x111]);
+    assert!(take_held_pointer_buttons(&mut held));
+    assert!(held.is_empty());
+    assert!(!take_held_pointer_buttons(&mut held));
+
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x110, false);
+    assert!(!take_held_pointer_buttons(&mut held));
 }

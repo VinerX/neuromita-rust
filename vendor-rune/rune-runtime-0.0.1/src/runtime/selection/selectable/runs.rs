@@ -62,8 +62,8 @@ fn clamp_vertical_overlap_excluding(
 }
 
 /// Pushes the selection boxes of bytes `a..b` of `layout`, whose top-left draws at `origin`
-/// (device px) `k` times its size. Text fields and selectable text both draw through here, so
-/// their highlights match.
+/// (device px) `k` times its size, with corner `radius` in logical points. Text fields and
+/// selectable text both draw through here, so their highlights match.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_selection(
     out: &mut Vec<Instance>,
@@ -75,27 +75,27 @@ fn clamp_vertical_overlap_excluding(
     k: f32,
     fill: [f32; 4],
     s: f32,
+    radius: f32,
     clip: [f32; 4],
     fade: [f32; 4],
     join_from: usize,
 ) {
     if flow.is_multi_column() {
         // Multi-column line boxes share y bands across gutters; never bridge them with `extend_run`.
-        push_field_selection(out, sel_rects, flow, a, b, origin, k, fill, s, clip, fade);
+        push_field_selection(out, sel_rects, flow, a, b, origin, k, fill, s, radius, clip, fade);
         return;
     }
+    let radius_px = radius * s * k;
     for (bb, _) in flow.range_boxes(a, b, true) {
         let mut rect = super::super::text_marks::pixel_rect(origin, bb, k);
         if !super::super::visibility::rect_in_clip(rect, clip) { continue; }
         clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
         if rect[3] <= 0.0 { continue; }
-        let radius = 2.0 * s * k;
-        extend_run(out, sel_rects, rect, fill, radius, clip, fade, 40.0 * s * k, join_from);
+        extend_run(out, sel_rects, rect, fill, radius_px, clip, fade, 40.0 * s * k, join_from);
     }
 }
 
-/// A text field's selection: one layout, so no runs to join, and a field's own fill behind it
-/// is the field, not a chip the highlight should stretch to.
+/// A text field's selection: one layout, so no runs to join (`radius` in logical points).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_field_selection(
     out: &mut Vec<Instance>,
@@ -107,16 +107,18 @@ fn clamp_vertical_overlap_excluding(
     k: f32,
     fill: [f32; 4],
     s: f32,
+    radius: f32,
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
+    let radius_px = radius * s * k;
     for (bb, _) in layout.range_boxes(a, b, true) {
         let mut rect = super::super::text_marks::pixel_rect(origin, bb, k);
         if !super::super::visibility::rect_in_clip(rect, clip) { continue; }
         clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
         if rect[3] <= 0.0 { continue; }
         let idx = out.len();
-        out.push(rect_inst(rect, fill, 2.0 * s * k, clip, fade));
+        out.push(rect_inst(rect, fill, radius_px, clip, fade));
         sel_rects.push(idx);
     }
 }
@@ -138,7 +140,6 @@ fn extend_run(
     reach: f32,
     join_from: usize,
 ) {
-    let from = out.len().saturating_sub(256).max(join_from);
     let found = sel_rects
         .iter()
         .rev()
@@ -157,30 +158,6 @@ fn extend_run(
                 && overlap > 0.6 * i.rect[3].min(rect[3])
         });
     let Some(at) = found else {
-        // First on its line, inside a chip's background: start the highlight at the chip's edge.
-        let chip = out[from..]
-            .iter()
-            .rfind(|i| {
-                let overlap = (i.rect[1] + i.rect[3]).min(rect[1] + rect[3]) - i.rect[1].max(rect[1]);
-                i.kind() == Some(crate::render::Kind::Rect)
-                    && i.spatial_id() == 0
-                    && i.fill != fill
-                    && i.fill[3] > 0.0
-                    && i.rect[0] >= rect[0] - reach
-                    && i.rect[0] < rect[0]
-                    && i.rect[0] + i.rect[2] > rect[0]
-                    && i.rect[3] <= 1.8 * rect[3]
-                    && overlap > 0.6 * rect[3]
-            })
-            .map(|i| i.rect);
-        if let Some(c) = chip {
-            let (top, bottom) = (c[1].min(rect[1]), (c[1] + c[3]).max(rect[1] + rect[3]));
-            rect = [c[0], top, rect[0] + rect[2] - c[0], bottom - top];
-            clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
-            if rect[3] <= 0.0 {
-                return;
-            }
-        }
         let idx = out.len();
         out.push(rect_inst(rect, fill, radius, clip, fade));
         sel_rects.push(idx);

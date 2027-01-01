@@ -30,7 +30,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         motion_blur: None,
         motion_blur_reach: [0.0; 2],
         drop_shadow: None,
-        drop_shadow_reach: [0.0; 4],
+        drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         scroll_fade_blur: None,
         fade_stops: None,
         support: 0.0,
@@ -41,7 +41,7 @@ fn dummy_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: cutout::InlineCutout::None,
+        inline_cutout: cutout::InlineCutout::None, dither: Default::default(),
     }
 }
 

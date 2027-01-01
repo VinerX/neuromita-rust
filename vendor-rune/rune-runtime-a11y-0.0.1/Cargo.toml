@@ -81,6 +81,7 @@ tooling = [
     "rune-el/tooling",
     "rune-runtime/tooling",
 ]
+web-a11y-split = []
 
 [lib]
 name = "rune_runtime_a11y"
@@ -126,6 +127,7 @@ default-features = false
 
 [dev-dependencies.rune-a11y]
 path = '..\rune-a11y'
+default-features = false
 
 [dev-dependencies.rune-json]
 path = '..\rune-json'
@@ -182,4 +184,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

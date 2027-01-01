@@ -30,6 +30,7 @@ fn empty_capture(size: (u32, u32)) -> SubtreeCapture<u8> {
         layer_motion_blurs: Vec::new(),
         layer_scroll_fade_blurs: Vec::new(),
         layer_drop_shadows: Vec::new(),
+        layer_render_effects: Vec::new(),
         backdrop_filters: Vec::new(),
         effect_backdrops: Vec::new(),
     }
@@ -256,7 +257,7 @@ fn layer_scope_culling_nesting_empty_elision_and_blend_modes() {
         rect_inst([500.0, 500.0, 10.0, 10.0], 4.0),
         rect_inst([20.0, 20.0, 10.0, 10.0], 5.0),
         Instance::end_layer(),
-        // Non-transparent-preserving blend mode (`Darken`) must never elide or drop sibling bounds.
+        // Non-normal blend mode (`Darken`) must never elide or drop sibling bounds.
         plain_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP).with_blend_mode(BlendMode::Darken),
         rect_inst([350.0, 10.0, 10.0, 10.0], 6.0),
         Instance::end_layer(),

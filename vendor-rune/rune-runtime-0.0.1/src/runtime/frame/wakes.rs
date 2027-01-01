@@ -1,6 +1,21 @@
 //! Clocks, timer wake deadlines, viewport updates and native window focus transitions.
 use super::*;
 
+/// Pointer-cleanup policy applied on native window blur (`!focused`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlurPointer {
+    /// Ordinary window blur: cancel pointer captures, clear hover, and pause hover delays.
+    Cancel,
+    /// Wayland layer-shell keyboard blur: cancel pointer captures while keeping hover intact.
+    KeepHover,
+    /// Wayland `wl_data_device.start_drag` keyboard blur: keep an active in-app payload drag owned
+    /// by this window (and its hover/preview) alive while the compositor DnD grab owns its end.
+    KeepAppDrag,
+    /// Same-app macOS key-window transfer: keep hover, hover-delay timers, and any started pointer
+    /// press or capture alive while the app stays active (releasing pointer lock only).
+    KeepPointer,
+}
+
 impl RuntimeCore {
     /// Clock seconds now: the wall clock in a window (input arrives between frames), the
     /// virtual clock headless.
@@ -123,17 +138,51 @@ impl RuntimeCore {
     /// Queue a native focus transition. Repeated notifications do not repeat the callback.
     /// Losing focus is also `keys_lost`. Returns whether the window's focus state changed.
     #[doc(hidden)] pub fn window_focus(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
-        self.window_focus_inner(app, focused, false)
+        self.window_focus_inner(app, focused, BlurPointer::Cancel)
     }
 
     /// Like [`Self::window_focus`], preserving pointer position, immediate hover, and hover-delay
     /// timers on blur (used by Wayland layer-shell overlays whose keyboard focus is independent of
     /// pointer focus).
     #[doc(hidden)] pub fn window_focus_keep_hover(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
-        self.window_focus_inner(app, focused, true)
+        self.window_focus_inner(app, focused, BlurPointer::KeepHover)
     }
 
-    fn window_focus_inner(&mut self, app: &mut dyn AppDriver, focused: bool, keep_hover: bool) -> bool {
+    /// Like [`Self::window_focus`], preserving an active in-app payload drag owned by this window
+    /// across blur (used on Wayland when `wl_data_device.start_drag` causes the compositor to
+    /// revoke keyboard focus via `wl_keyboard.leave` while owning drag drop/cancel delivery).
+    #[doc(hidden)] pub fn window_focus_keep_app_drag(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
+        self.window_focus_inner(app, focused, BlurPointer::KeepAppDrag)
+    }
+
+    /// Like [`Self::window_focus`], preserving hover, hover-delay timers, and any started pointer
+    /// press or capture across blur while still releasing pointer lock (used on macOS when another
+    /// window of the same active app becomes key).
+    #[doc(hidden)] pub fn window_focus_keep_pointer(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
+        self.window_focus_inner(app, focused, BlurPointer::KeepPointer)
+    }
+
+    /// Completes pointer and hover cancellation for an already-blurred window whose blur initially
+    /// kept pointer state via [`Self::window_focus_keep_pointer`] (for example when macOS later
+    /// deactivates the application or the window hides/minimizes).
+    #[doc(hidden)] pub fn finish_blur_pointer(&mut self) {
+        self.cancel_pointer();
+        self.end_hover_delays();
+        self.pointer.hover_paused = true;
+    }
+
+    fn blur_pointer(&mut self, policy: BlurPointer) {
+        match policy {
+            BlurPointer::Cancel => self.cancel_pointer(),
+            BlurPointer::KeepHover => self.cancel_pointer_keep_hover(),
+            BlurPointer::KeepAppDrag => self.cancel_pointer_keep_app_drag(),
+            BlurPointer::KeepPointer => {
+                let _ = self.release_pointer_lock();
+            }
+        }
+    }
+
+    fn window_focus_inner(&mut self, app: &mut dyn AppDriver, focused: bool, blur_policy: BlurPointer) -> bool {
         // Every focus gain, even one a hide without blur left unreported.
         if focused { self.kbd.keys_lost = false; self.kbd.focus_lost_sent = false; }
         self.host.press_activation.on_focus(focused);
@@ -168,6 +217,10 @@ impl RuntimeCore {
                 self.commit.dirty = true;
             }
             self.host.window_focused = Some(focused);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.shared_popup_owns_focus() {
+                self.schedule_wakes([std::time::Duration::ZERO]);
+            }
             if app.has_on_focus() {
                 let (mut one, stall) = self.begin_update(app);
                 if self.panic_recovery_enabled() {
@@ -189,11 +242,7 @@ impl RuntimeCore {
             // grip (or the focus callback clears the app's drag state).
             if !focused {
                 self.dismiss_popup_menu_fallback(app);
-                if keep_hover {
-                    self.cancel_pointer_keep_hover();
-                } else {
-                    self.cancel_pointer();
-                }
+                self.blur_pointer(blur_policy);
                 self.kbd.held = physical_dispatch::Activation::Up;
             }
             if self.commit.commits == 0 || self.commit.dirty || self.tree.get_node(self.app_root()).is_some_and(|n| n.handlers.on_window_focus.is_some()) {
@@ -202,6 +251,11 @@ impl RuntimeCore {
             if !focused {
                 self.finish_composition();
                 self.keys_lost(app);
+                let keep_hover = match blur_policy {
+                    BlurPointer::Cancel => false,
+                    BlurPointer::KeepHover | BlurPointer::KeepPointer => true,
+                    BlurPointer::KeepAppDrag => self.owns_active_app_drag(),
+                };
                 if !keep_hover {
                     // Losing the window ends hover, rather than waiting out an exit grace. A window
                     // that isn't key still hears the pointer, so its next move starts the wait again.
@@ -214,11 +268,7 @@ impl RuntimeCore {
             // have left stale held pointers, modifiers, keys, or composition: clear them without
             // re-firing `App::on_focus(false)` or `Action::WindowFocus(false)`.
             if self.has_active_pointer_interaction() || self.any_button_down() {
-                if keep_hover {
-                    self.cancel_pointer_keep_hover();
-                } else {
-                    self.cancel_pointer();
-                }
+                self.blur_pointer(blur_policy);
             }
             if self.has_unfocused_keys_to_clear() {
                 self.kbd.held = physical_dispatch::Activation::Up;
@@ -254,6 +304,54 @@ impl RuntimeCore {
             }
         } else {
             app.on_service_worker_update(&mut one);
+            self.finish_update(app, stall, one, true, false);
+        }
+        true
+    }
+
+    /// Invokes [`App::on_shake`](crate::App::on_shake) when registered and the runtime is not
+    /// latched in a caught panic. Returns `true` when the callback ran.
+    #[doc(hidden)] pub fn shake(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !app.has_on_shake() || self.is_panicked() {
+            return false;
+        }
+        self.invoke_app_signal(app, "on_shake", |a, tx| a.on_shake(tx))
+    }
+
+    /// Invokes [`App::on_screenshot`](crate::App::on_screenshot) when registered and the runtime is
+    /// not latched in a caught panic. Returns `true` when the callback ran.
+    #[doc(hidden)] pub fn screenshot(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !app.has_on_screenshot() || self.is_panicked() {
+            return false;
+        }
+        self.invoke_app_signal(app, "on_screenshot", |a, tx| a.on_screenshot(tx))
+    }
+
+    fn invoke_app_signal(
+        &mut self,
+        app: &mut dyn AppDriver,
+        name: &'static str,
+        call: fn(&mut dyn AppDriver, &mut Tx),
+    ) -> bool {
+        let (mut one, stall) = self.begin_update(app);
+        if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+                self.panic_location_capture_enabled(),
+            );
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                call(app, &mut one);
+            })) {
+                Ok(()) => {
+                    self.finish_update(app, stall, one, true, false);
+                }
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named(name);
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                }
+            }
+        } else {
+            call(app, &mut one);
             self.finish_update(app, stall, one, true, false);
         }
         true
@@ -367,13 +465,30 @@ impl RuntimeCore {
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
     /// until the window has focus again (or until unfocused input leaves held keys/modifiers
     /// stale again). Active or queued IME compositions (including live bound `TextEdit` state
-    /// not yet committed into the view) are finished before releasing keys. A hidden host steps
-    /// `hidden_timer_frame` while `keys_queued` to deliver them.
+    /// not yet committed into the view, deferred until the queued `FinishIme` rebuilds a stale
+    /// view) are finished before releasing keys. A hidden host steps `hidden_timer_frame` while
+    /// `keys_queued` to deliver them.
     #[doc(hidden)] pub fn keys_lost(&mut self, app: &mut dyn AppDriver) {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
         self.disarm_space_notifying(app);
-        if self.has_active_or_queued_ime_composition_for(app) {
+        let view_stale = self.committed_view_stale();
+        if view_stale && self.focused_input().is_some_and(|i| i.access.is_some()) {
+            // The committed view is out of date (for example a covered window whose state removed
+            // the focused field), so do not call its `on_edit` accessor yet. When no composition is
+            // already known from app IME, an empty-preedit start, or queued IME events, queue
+            // `FinishIme` without eagerly setting `ime_reset`: draining it rebuilds the view first
+            // and finishes (and resets) only if a live field is still composing.
+            let (known_visible, known_empty) = self.queued_ime_composition_state(
+                self.app_ime_composing(app),
+                self.edit.ime_empty_preedit,
+            );
+            if known_visible || known_empty {
+                self.finish_composition();
+            } else if self.queued_ime_composition_state(true, false).0 {
+                self.frame.queue.push(Action::FinishIme { reset_ime: true });
+            }
+        } else if self.has_active_or_queued_ime_composition_for(app) {
             self.finish_composition();
         }
         self.keys_lost_physical();
@@ -403,9 +518,11 @@ impl RuntimeCore {
     /// to the front can hide the window, and its result still has to reach the app.
     #[doc(hidden)] pub fn keys_queued(&self) -> bool {
         self.has_share_answers()
+            || self.has_auth_session_answers()
             || self.has_open_with_results()
+            || self.has_open_url_results()
             || self.has_trash_answers()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..) | Action::OpenWithDone(..) | Action::Trashed(..)))
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::AuthSession(..) | Action::UserPresence(..) | Action::Payment(..) | Action::UrlOpened(..) | Action::OpenWithDone(..) | Action::Trashed(..)))
     }
 
     /// Host time on the logical clock.
@@ -513,7 +630,6 @@ impl RuntimeCore {
     /// Earliest non-app internal timer deadline merged into [`Self::poll_wake_deadline`]
     /// (pointer holds, gesture arena, tooltip delay, press repeat, keymap/paste timeouts, and
     /// covered accessibility refresh). These run in `frame_step`, never in `poll_alone`.
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn internal_poll_wake_deadline(&self) -> Option<f64> {
         self.poll_wake_deadline_with(None)
     }
@@ -523,11 +639,13 @@ impl RuntimeCore {
             .chain(self.pointer.touch_hold_deadline())
             .chain(self.pointer.touch_press_delay_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
+            .chain(self.kbd.armed_space.long_press_deadline())
             .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
             .chain(self.edit.paste_queue.pending_deadline())
+            .chain(self.scroll.web_wheel_phase.deadline())
             .chain(self.covered_a11y_deadline())
             .min_by(f64::total_cmp)
     }

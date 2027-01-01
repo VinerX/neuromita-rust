@@ -19,6 +19,19 @@ pub enum RovingAxis {
     Both,
 }
 
+impl RovingAxis {
+    pub(crate) fn matches_unmodified_arrow(self, ev: &KeyEvent) -> bool {
+        if ev.mods != rune::Mods::default() {
+            return false;
+        }
+        match ev.key {
+            Key::Up | Key::Down => matches!(self, Self::Vertical | Self::Both),
+            Key::Left | Key::Right => matches!(self, Self::Horizontal | Self::Both),
+            _ => false,
+        }
+    }
+}
+
 /// The result of feeding a [`KeyEvent`] into [`RovingFocus::handle_key`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RovingOutcome {
@@ -45,6 +58,7 @@ pub struct RovingFocus {
     wrap: bool,
     page_size: usize,
     space_activates: bool,
+    require_active: bool,
     type_ahead_enabled: bool,
     type_ahead: TypeAhead,
 }
@@ -68,6 +82,7 @@ impl RovingFocus {
             wrap: true,
             page_size: 10,
             space_activates: false,
+            require_active: false,
             type_ahead_enabled: true,
             type_ahead: TypeAhead::default(),
         }
@@ -119,6 +134,13 @@ impl RovingFocus {
         self
     }
 
+    /// Whether `Enter` (and `Space` when [`Self::space_activates`] is enabled) requires an already
+    /// active, enabled item instead of falling back to the first enabled item (default `false`).
+    pub fn require_active(mut self, required: bool) -> Self {
+        self.require_active = required;
+        self
+    }
+
     /// Enables or disables printable-character type-ahead jumping (default `true`).
     pub fn type_ahead_enabled(mut self, enabled: bool) -> Self {
         self.type_ahead_enabled = enabled;
@@ -136,9 +158,23 @@ impl RovingFocus {
         self.type_ahead.reset();
     }
 
+    /// Returns whether type-ahead is enabled and a non-empty prefix is still live at `now`.
+    pub fn is_type_ahead_active(&self, now: f64) -> bool {
+        self.type_ahead_enabled && self.type_ahead.is_active(now)
+    }
+
     /// Clears the type-ahead prefix buffer.
     pub fn reset_type_ahead(&mut self) {
         self.type_ahead.reset();
+    }
+
+    pub(crate) fn with_type_ahead(mut self, type_ahead: TypeAhead) -> Self {
+        self.type_ahead = type_ahead;
+        self
+    }
+
+    pub(crate) fn into_type_ahead(self) -> TypeAhead {
+        self.type_ahead
     }
 
     /// First enabled index in `0..len`.
@@ -182,7 +218,8 @@ impl RovingFocus {
         label_at: &dyn Fn(usize) -> &'a str,
         is_disabled: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
-        if len == 0 || text.trim().is_empty() {
+        let live_space = text == " " && self.type_ahead.is_active(now);
+        if len == 0 || (text.trim().is_empty() && !live_space) {
             return None;
         }
         let prefix = self.type_ahead.step(text, now);
@@ -249,7 +286,7 @@ impl RovingFocus {
         if ev.mods.shift {
             if self.type_ahead_enabled
                 && let Key::Text(t) = &ev.key
-                && !t.trim().is_empty()
+                && (!t.trim().is_empty() || (t == " " && self.type_ahead.is_active(now)))
                 && let Some(idx) = self.type_ahead_inner(t, now, len, label_at, is_disabled)
             {
                 return RovingOutcome::Moved(idx);
@@ -279,14 +316,19 @@ impl RovingFocus {
             };
         }
 
-        let activate = ev.key == Key::Enter
-            || (self.space_activates && matches!(&ev.key, Key::Text(t) if t == " "));
+        let is_space = matches!(&ev.key, Key::Text(t) if t == " ");
+        let live_space = is_space && self.type_ahead_enabled && self.type_ahead.is_active(now);
+        let activate = ev.key == Key::Enter || (self.space_activates && is_space && !live_space);
         if activate {
             self.type_ahead.reset();
             let target = self
                 .active
                 .filter(|&i| i < len && !is_disabled(i))
-                .or_else(|| Self::first_enabled(len, is_disabled));
+                .or_else(|| {
+                    (!self.require_active)
+                        .then(|| Self::first_enabled(len, is_disabled))
+                        .flatten()
+                });
             return match target {
                 Some(idx) => {
                     self.active = Some(idx);
@@ -298,7 +340,7 @@ impl RovingFocus {
 
         if self.type_ahead_enabled
             && let Key::Text(t) = &ev.key
-            && !t.trim().is_empty()
+            && (!t.trim().is_empty() || live_space)
             && let Some(idx) = self.type_ahead_inner(t, now, len, label_at, is_disabled)
         {
             return RovingOutcome::Moved(idx);

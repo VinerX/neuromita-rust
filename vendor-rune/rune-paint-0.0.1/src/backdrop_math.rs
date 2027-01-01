@@ -242,6 +242,9 @@ pub fn level_scissor(
     pyramid: [u32; 2],
     m: usize,
 ) -> (u32, u32, u32, u32) {
+    if m >= 31 {
+        return (0, 0, 1, 1);
+    }
     let k = (2u32 << m) as f32;
     let (w, h) = ((pyramid[0] >> m).max(1), (pyramid[1] >> m).max(1));
     let x = (((region[0] - origin[0]) / k).floor() as u32)
@@ -250,8 +253,12 @@ pub fn level_scissor(
     let y = (((region[1] - origin[1]) / k).floor() as u32)
         .saturating_sub(2)
         .min(h - 1);
-    let r = (((region[2] - origin[0]) / k).ceil() as u32 + 2).min(w);
-    let b = (((region[3] - origin[1]) / k).ceil() as u32 + 2).min(h);
+    let r = (((region[2] - origin[0]) / k).ceil() as u32)
+        .saturating_add(2)
+        .min(w);
+    let b = (((region[3] - origin[1]) / k).ceil() as u32)
+        .saturating_add(2)
+        .min(h);
     (x, y, r.max(x + 1), b.max(y + 1))
 }
 
@@ -348,6 +355,9 @@ fn walk_gap_writes(mut idx: u32, end: u32, reject_blur: bool, instances: &[Insta
                 Some(LayerStep::Skip { end: le }) if le >= idx => idx = le.saturating_add(1),
                 Some(LayerStep::Inline) => idx += 1,
                 Some(LayerStep::Composite { end: le, bounds: lb }) if le >= idx => {
+                    if !lb.iter().all(|v| v.is_finite()) {
+                        return true;
+                    }
                     if lb[2] > lb[0] && lb[3] > lb[1] && on_write(idx, lb) {
                         return true;
                     }

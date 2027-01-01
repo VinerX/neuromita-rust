@@ -27,6 +27,7 @@ impl<S: Clone> ScaledSurface for S {}
 use rune_paint::backdrop_math::{BackdropFilterDraw, EffectBackdropDraw};
 use crate::{
     EffectBackdropHook, ElementShaderDraw, Globals, Instance, Kind, LayerDropShadowDraw,
+    LayerRenderEffectDraw,
     LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerSpec, NO_CLIP,
     OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer, pack_u64_f32,
 };
@@ -102,6 +103,7 @@ pub struct ScaledPaintParts<S = DefaultScaledSurface> {
     pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
+    pub layer_render_effects: Vec<LayerRenderEffectDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
     pub effect_backdrops: Vec<EffectBackdropDraw>,
     pub backdrop_pad: [u32; 4],
@@ -162,6 +164,8 @@ pub struct ScaledPaint<S = DefaultScaledSurface> {
     #[doc(hidden)]
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
     #[doc(hidden)]
+    pub layer_render_effects: Vec<LayerRenderEffectDraw>,
+    #[doc(hidden)]
     pub backdrop_filters: Vec<BackdropFilterDraw>,
     #[doc(hidden)]
     pub effect_backdrops: Vec<EffectBackdropDraw>,
@@ -193,6 +197,7 @@ impl<S> ScaledPaint<S> {
             layer_motion_blurs: parts.layer_motion_blurs,
             layer_scroll_fade_blurs: parts.layer_scroll_fade_blurs,
             layer_drop_shadows: parts.layer_drop_shadows,
+            layer_render_effects: parts.layer_render_effects,
             backdrop_filters: parts.backdrop_filters,
             effect_backdrops: parts.effect_backdrops,
             backdrop_pad: parts.backdrop_pad,
@@ -222,7 +227,7 @@ impl<S> ScaledPaint<S> {
                 instances: &mut out.instances, element_shaders: &mut out.element_shaders,
                 layer_masks: &mut out.layer_masks, layer_motion_blurs: &mut out.layer_motion_blurs,
                 layer_scroll_fade_blurs: &mut out.layer_scroll_fade_blurs,
-                layer_drop_shadows: &mut out.layer_drop_shadows, effect_backdrops: &mut out.effect_backdrops,
+                layer_drop_shadows: &mut out.layer_drop_shadows, layer_render_effects: &mut out.layer_render_effects, effect_backdrops: &mut out.effect_backdrops,
             },
             dx,
             dy,
@@ -249,15 +254,22 @@ impl<S> ScaledPaint<S> {
     }
 }
 
+mod subtree;
+
 #[doc(hidden)]
 pub use rune_paint::SubtreeCapture;
+#[doc(hidden)]
+pub use subtree::SubtreePaint;
+
+type PrepareSurfaces<'a> =
+    Option<&'a mut dyn FnMut(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue)>;
 
 #[derive(Clone, Copy)]
 struct PaintSlices<'a> {
     instances: &'a [Instance], size: (u32, u32), srgb_blend: bool, fade_stops: [f32; 2],
     grayscale_text: bool, element_shaders: &'a [ElementShaderDraw], layer_masks: &'a [LayerMaskDraw],
     layer_motion_blurs: &'a [LayerMotionBlurDraw], layer_scroll_fade_blurs: &'a [LayerScrollFadeBlurDraw],
-    layer_drop_shadows: &'a [LayerDropShadowDraw], backdrop_filters: &'a [BackdropFilterDraw],
+    layer_drop_shadows: &'a [LayerDropShadowDraw], layer_render_effects: &'a [LayerRenderEffectDraw], backdrop_filters: &'a [BackdropFilterDraw],
     effect_backdrops: &'a [EffectBackdropDraw], backdrop_pad: [u32; 4],
 }
 
@@ -269,17 +281,24 @@ macro_rules! paint_slices {
             element_shaders: &$src.element_shaders, layer_masks: &$src.layer_masks,
             layer_motion_blurs: &$src.layer_motion_blurs,
             layer_scroll_fade_blurs: &$src.layer_scroll_fade_blurs,
-            layer_drop_shadows: &$src.layer_drop_shadows, backdrop_filters: &$src.backdrop_filters,
+            layer_drop_shadows: &$src.layer_drop_shadows, layer_render_effects: &$src.layer_render_effects, backdrop_filters: &$src.backdrop_filters,
             effect_backdrops: &$src.effect_backdrops, backdrop_pad: $pad,
         }
     };
+}
+
+impl<'a> PaintSlices<'a> {
+    #[inline]
+    fn from_subtree<S>(capture: &'a SubtreeCapture<S>) -> Self {
+        paint_slices!(capture, true, [0; 4])
+    }
 }
 
 struct PaintDrawsMut<'a> {
     instances: &'a mut [Instance], element_shaders: &'a mut [ElementShaderDraw],
     layer_masks: &'a mut [LayerMaskDraw], layer_motion_blurs: &'a mut [LayerMotionBlurDraw],
     layer_scroll_fade_blurs: &'a mut [LayerScrollFadeBlurDraw],
-    layer_drop_shadows: &'a mut [LayerDropShadowDraw], effect_backdrops: &'a mut [EffectBackdropDraw],
+    layer_drop_shadows: &'a mut [LayerDropShadowDraw], layer_render_effects: &'a mut [LayerRenderEffectDraw], effect_backdrops: &'a mut [EffectBackdropDraw],
 }
 
 struct ScaledDrawTarget<'a> {
@@ -298,7 +317,7 @@ use pad::{ScaledPadBindKey, ScaledPadHealth, ScaledPadKey, scaled_pad_health, st
 struct SavedLayerState {
     srgb_blend: bool, fade_stops: [f32; 2], shaders: Vec<ElementShaderDraw>, masks: Vec<LayerMaskDraw>,
     motion_blurs: Vec<LayerMotionBlurDraw>, scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
-    drop_shadows: Vec<LayerDropShadowDraw>, backdrop_filters: Vec<BackdropFilterDraw>,
+    drop_shadows: Vec<LayerDropShadowDraw>, render_effects: Vec<LayerRenderEffectDraw>, backdrop_filters: Vec<BackdropFilterDraw>,
     effect_backdrops: Vec<EffectBackdropDraw>, lcd_frame: bool,
 }
 
@@ -320,6 +339,7 @@ fn shift_paint_draws(draws: &mut PaintDrawsMut<'_>, dx: f32, dy: f32) {
     shift_draws!(draws.layer_motion_blurs);
     shift_draws!(draws.layer_scroll_fade_blurs);
     shift_draws!(draws.layer_drop_shadows);
+    shift_draws!(draws.layer_render_effects);
     for d in draws.effect_backdrops.iter_mut() { d.translate(dx, dy); }
 }
 
@@ -422,7 +442,7 @@ impl Renderer {
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
             self.prepare_surfaces_for_format_generic(
-                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom,
+                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom, false,
             );
         }
         #[cfg(not(feature = "media"))]
@@ -436,6 +456,7 @@ impl Renderer {
         self.set_layer_motion_blurs(slices.layer_motion_blurs);
         self.set_layer_scroll_fade_blurs(slices.layer_scroll_fade_blurs);
         self.set_layer_drop_shadows(slices.layer_drop_shadows);
+        self.set_layer_render_effects(slices.layer_render_effects);
         self.set_backdrop_filters(slices.backdrop_filters);
         self.set_effect_backdrops(slices.effect_backdrops);
     }
@@ -448,6 +469,7 @@ impl Renderer {
             motion_blurs: std::mem::take(&mut self.layers.pending_motion_blurs),
             scroll_fade_blurs: std::mem::take(&mut self.layers.pending_scroll_fade_blurs),
             drop_shadows: std::mem::take(&mut self.layers.pending_drop_shadows),
+            render_effects: std::mem::take(&mut self.layers.pending_render_effects),
             backdrop_filters: std::mem::take(&mut self.layers.pending_backdrop_filters),
             effect_backdrops: std::mem::take(&mut self.layers.effect_backdrops.pending),
         }
@@ -460,6 +482,7 @@ impl Renderer {
         self.layers.pending_motion_blurs = prev.motion_blurs;
         self.layers.pending_scroll_fade_blurs = prev.scroll_fade_blurs;
         self.layers.pending_drop_shadows = prev.drop_shadows;
+        self.layers.pending_render_effects = prev.render_effects;
         self.layers.pending_backdrop_filters = prev.backdrop_filters;
         self.layers.effect_backdrops.pending = prev.effect_backdrops;
         self.lcd_frame = prev.lcd_frame;
@@ -586,6 +609,8 @@ impl Renderer {
     ) {
         self.add_format(target.device, target.format);
         let prev = self.save_layer_state();
+        let prev_dither = self.uploads.dither;
+        self.uploads.dither = prev_dither && crate::layers_core::policy::is_sdr_8bit(target.format);
         self.set_srgb_blend(slices.srgb_blend);
         self.apply_paint_slices(slices);
         self.forget_instances();
@@ -599,6 +624,7 @@ impl Renderer {
         if self.layer_stats().targets > 0 { self.add_format(target.device, target.format); }
         self.encode_layers_with_backdrop(target.encoder, hook);
         self.draw_target_range_with(target.encoder, target.view, target.format, target.load, range, hook);
+        self.uploads.dither = prev_dither;
         self.set_srgb_blend(prev.srgb_blend);
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
@@ -661,15 +687,17 @@ impl Renderer {
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas,
         capture: &SubtreeCapture<S>, target_format: rune_gpu::TextureFormat,
     ) -> rune_staging::Readback {
-        let slices = paint_slices!(capture, true, [0; 4]);
-        self.render_subtree_to_readback_inner(device, queue, images, atlas, &slices, target_format)
+        let slices = PaintSlices::from_subtree(capture);
+        self.render_subtree_to_readback_inner(device, queue, images, atlas, &slices, target_format, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn render_subtree_to_readback_inner(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas,
         slices: &PaintSlices<'_>, target_format: rune_gpu::TextureFormat,
+        prepare_surfaces: PrepareSurfaces<'_>,
     ) -> rune_staging::Readback {
         let max_dim = self.max_texture_dim().max(1);
         let (w, h) = (slices.size.0.clamp(1, max_dim), slices.size.1.clamp(1, max_dim));
@@ -691,10 +719,16 @@ impl Renderer {
         let prev = self.save_layer_state();
         let prev_sync = self.layers.sync_element_shaders;
         self.layers.sync_element_shaders = true;
+        let prev_dither = self.uploads.dither;
+        self.uploads.dither = prev_dither && crate::layers_core::policy::is_sdr_8bit(target_format);
         self.set_srgb_blend(slices.srgb_blend);
         self.apply_paint_slices(slices);
         self.forget_instances();
         self.upload_images(device, queue, images);
+        #[cfg(feature = "media")]
+        let saved_surfaces = self.enter_subtree_surfaces(device, queue, prepare_surfaces);
+        #[cfg(not(feature = "media"))]
+        let _ = prepare_surfaces;
         let byte_source = is_srgb_byte_source(slices.srgb_blend, target_format);
         self.prepare_inner_impl(
             device, queue, atlas, slices.instances, (w, h),
@@ -709,7 +743,10 @@ impl Renderer {
         );
         readback.copy_from(&mut encoder, &texture);
         self.submit(queue, encoder);
+        self.uploads.dither = prev_dither;
         self.set_srgb_blend(prev.srgb_blend);
+        #[cfg(feature = "media")]
+        self.leave_subtree_surfaces(saved_surfaces);
         self.restore_layer_state(prev);
         self.layers.sync_element_shaders = prev_sync;
         self.forget_instances();
@@ -725,8 +762,8 @@ impl Renderer {
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, capture: &SubtreeCapture<S>,
     ) -> Result<Pixels, String> {
-        let slices = paint_slices!(capture, true, [0; 4]);
-        self.capture_prepared_subtree_pixels_inner(device, queue, images, atlas, &slices)
+        let slices = PaintSlices::from_subtree(capture);
+        self.capture_prepared_subtree_pixels_inner(device, queue, images, atlas, &slices, None)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -734,6 +771,7 @@ impl Renderer {
     fn capture_prepared_subtree_pixels_inner(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, slices: &PaintSlices<'_>,
+        prepare_surfaces: PrepareSurfaces<'_>,
     ) -> Result<Pixels, String> {
         let (w, h) = slices.size;
         if w == 0 || h == 0 { return Err("subtree capture has zero size".into()); }
@@ -744,7 +782,7 @@ impl Renderer {
         let target_format = self.subtree_target_format(slices.srgb_blend);
         let bgra = matches!(target_format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb);
         let srgb_target = target_format.is_srgb();
-        let readback = self.render_subtree_to_readback_inner(device, queue, images, atlas, slices, target_format);
+        let readback = self.render_subtree_to_readback_inner(device, queue, images, atlas, slices, target_format, prepare_surfaces);
         let Some(mut rgba) = readback.try_read(device) else {
             return Err("GPU readback failed or device was lost".into());
         };

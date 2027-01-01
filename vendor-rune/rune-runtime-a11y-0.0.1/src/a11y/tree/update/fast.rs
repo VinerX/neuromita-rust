@@ -114,8 +114,16 @@ pub(super) fn classify(
             if tree.drawn_gen == drawn_gen {
                 return FastOutcome::Unchanged;
             }
-            if !flush_bounds && tree.drawn_gen != 0 && check_live_geom_clean() {
-                return FastOutcome::UpdateDrawnGen(drawn_gen);
+            if !flush_bounds && check_live_geom_clean() {
+                // `live_geom_watch` only covers `Live<T>` bindings, not spring/track motion.
+                // Mark `tree.drawn_gen` stale (0) while spatial motion runs so a slide landing
+                // before `animating` clears is not skipped by `UpdateStampOnly`.
+                if !stamp.animating && tree.drawn_gen != 0 {
+                    return FastOutcome::UpdateDrawnGen(drawn_gen);
+                }
+                if stamp.animating && (defer_mode || view.spatial_non_streaming_motion_active()) {
+                    return if tree.drawn_gen == 0 { FastOutcome::Unchanged } else { FastOutcome::UpdateDrawnGen(0) };
+                }
             }
         } else if tree
             .stamp
@@ -135,8 +143,14 @@ pub(super) fn classify(
     };
 
     let live_geom_clean = check_live_geom_clean();
+    let non_scroll_spatial = stamp.animating && {
+        use crate::runtime::AnimSource as A;
+        const MASK: u16 = A::TRACKS | A::GROWTH | A::SCALE_SETTLE | A::TEXT_FLIGHT;
+        (view.anim_sources() & MASK) != 0
+    };
     if tree.drawn_gen != 0
         && live_geom_clean
+        && !non_scroll_spatial
         && (Stamp {
             scrolls: stamp.scrolls,
             text_fills: stamp.text_fills,
@@ -406,6 +420,7 @@ pub(super) fn try_prepare_range_value_only(
                 || n.vis.grid.is_some()
                 || n.scroll.is_some()
                 || view.is_caret_browsing_node(n)
+                || n.selection_group()
                 || cache::hash::node_has_relation(n)
             {
                 return RangeOutcome::Fallback;
@@ -619,6 +634,7 @@ pub(super) fn collect_geom_patch_slots(
     elem_kids: &mut Vec<(u64, u32)>,
     recycled_patches: &mut Vec<BatchGeomPatch>,
 ) -> (Vec<BatchGeomPatch>, Vec<u32>) {
+    let dfs_map = cache.dfs_map();
     let mut kids_ready = false;
     let mut patches = Vec::new();
     let mut sticky_indices = Vec::new();
@@ -642,7 +658,7 @@ pub(super) fn collect_geom_patch_slots(
             patches = std::mem::take(recycled_patches);
             patches.clear();
         }
-        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, i)) {
+        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, dfs_map, i)) {
             sticky_indices.push(patches.len() as u32);
         }
         patches.push(BatchGeomPatch {

@@ -50,6 +50,7 @@ serde = ["rune-kit-core/serde"]
 shell-layout = ["rune-kit-core/shell-layout"]
 sortable = ["rune-kit-core/sortable"]
 studio = ["rune-kit-core/studio"]
+subtitles = ["rune-kit-core/subtitles"]
 swipe-row = ["rune-kit-core/swipe-row"]
 syntax = ["rune-kit-core/syntax"]
 table = ["rune-kit-core/table"]
@@ -228,4 +229,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

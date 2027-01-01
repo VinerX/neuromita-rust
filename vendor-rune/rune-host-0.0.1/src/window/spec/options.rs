@@ -56,8 +56,10 @@ pub fn wrap_send_window_pointer(
     #[doc(hidden)] pub transient: super::TransientSpec,
     #[doc(hidden)] pub inspect_deny_input: bool,
     #[doc(hidden)] pub whole_frames: bool,
+    #[doc(hidden)] pub defer_first_present: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
     #[doc(hidden)] pub blur_policy: Option<crate::BlurPolicy>,
+    #[doc(hidden)] pub backdrop_blur_batching: Option<crate::BackdropBlurBatching>,
     #[doc(hidden)] pub text_drag_and_drop: Option<bool>,
     #[doc(hidden)] pub on_window_pointer: Option<WindowPointerHook>,
 }
@@ -186,12 +188,18 @@ impl WindowOptions {
     #[doc(hidden)] pub fn set_blur_policy_override(&mut self, policy: Option<crate::BlurPolicy>) {
         if let Some(policy) = policy { self.extra_mut().blur_policy = Some(policy); } else if let Some(extra) = self.extra.as_mut() { extra.blur_policy = None; }
     }
+    /// Overrides [`App::backdrop_blur_batching`](crate::App::backdrop_blur_batching) for this window.
+    pub fn backdrop_blur_batching(mut self, policy: crate::BackdropBlurBatching) -> Self { self.extra_mut().backdrop_blur_batching = Some(policy); self }
+    #[doc(hidden)] pub fn backdrop_blur_batching_override(&self) -> Option<crate::BackdropBlurBatching> { self.extra.as_ref().and_then(|e| e.backdrop_blur_batching) }
+    #[doc(hidden)] pub fn set_backdrop_blur_batching_override(&mut self, policy: Option<crate::BackdropBlurBatching>) {
+        if let Some(policy) = policy { self.extra_mut().backdrop_blur_batching = Some(policy); } else if let Some(extra) = self.extra.as_mut() { extra.backdrop_blur_batching = None; }
+    }
     /// Overrides [`App::text_drag_and_drop`](crate::App::text_drag_and_drop) for this window (default
     /// `true`). When `false`, text fields do not drag selections, accept text drops, or bind `wl_data_device`.
     pub fn text_drag_and_drop(mut self, on: bool) -> Self { self.extra_mut().text_drag_and_drop = Some(on); self }
     #[doc(hidden)] pub fn text_drag_and_drop_override(&self) -> Option<bool> { self.extra.as_ref().and_then(|e| e.text_drag_and_drop) }
     #[doc(hidden)] pub fn set_text_drag_and_drop_override(&mut self, on: Option<bool>) { if let Some(on) = on { self.extra_mut().text_drag_and_drop = Some(on); } else if let Some(extra) = self.extra.as_mut() { extra.text_drag_and_drop = None; } }
-    #[doc(hidden)] pub fn copy_runtime_overrides(&mut self, from: &Self) { self.set_blur_policy_override(from.blur_policy_override()); self.set_text_drag_and_drop_override(from.text_drag_and_drop_override()); }
+    #[doc(hidden)] pub fn copy_runtime_overrides(&mut self, from: &Self) { self.set_blur_policy_override(from.blur_policy_override()); self.set_backdrop_blur_batching_override(from.backdrop_blur_batching_override()); self.set_text_drag_and_drop_override(from.text_drag_and_drop_override()); }
     /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
     /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
@@ -232,7 +240,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() && extra.text_drag_and_drop.is_none() { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && !extra.defer_first_present && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() && extra.backdrop_blur_batching.is_none() && extra.text_drag_and_drop.is_none() { self.extra = None; }
         rest_after
     }
 
@@ -405,6 +413,7 @@ pub struct MacWindowOptions {
     #[doc(hidden)] pub collection_behavior: Option<usize>,
     #[doc(hidden)] pub exclude_from_capture: Option<bool>,
     #[doc(hidden)] pub nonactivating_panel: bool,
+    #[doc(hidden)] pub panel_keys: Option<crate::KeyPolicy>,
     #[doc(hidden)] pub launcher: bool,
     #[doc(hidden)] pub corner_radius: Option<f32>,
     #[doc(hidden)] pub corner_curve_circular: bool,
@@ -420,7 +429,7 @@ pub struct MacWindowOptions {
 }
 
 impl MacWindowOptions {
-    /// Use a key-taking NSPanel. Open/focus never activates the app or its other windows.
+    /// Use a non-activating NSPanel (key-taking unless overridden via [`Self::key_policy`]).
     pub fn nonactivating_panel(mut self, enabled: bool) -> Self {
         self.nonactivating_panel = enabled;
         if !enabled { self.launcher = false; }
@@ -608,31 +617,6 @@ impl MacWindowOptions {
         next
     }
 
-    /// Effective AppKit `NSWindow.CollectionBehavior` bit mask for a non-activating panel.
-    ///
-    /// Explicit [`Self::collection_behavior`] overrides take precedence; otherwise launcher
-    /// panels (`WindowOptions::launcher_panel()`) default to `MoveToActiveSpace` (without
-    /// `CanJoinAllSpaces`) so exiting a full-screen Space cannot strand them on a stale
-    /// desktop Space, while non-launcher panels keep `CanJoinAllSpaces`.
-    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    #[doc(hidden)] pub const fn panel_collection_behavior(&self) -> usize {
-        match self.collection_behavior {
-            Some(bits) => sanitize_collection_behavior(bits),
-            None if self.launcher => LAUNCHER_PANEL_COLLECTION_BEHAVIOR,
-            None => OVERLAY_PANEL_COLLECTION_BEHAVIOR,
-        }
-    }
-
-    /// Sanitized explicit AppKit `NSWindow.CollectionBehavior` override for an ordinary
-    /// window, if the caller specified one.
-    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    #[doc(hidden)] pub const fn window_collection_behavior(&self) -> Option<usize> {
-        match self.collection_behavior {
-            Some(bits) => Some(sanitize_collection_behavior(bits)),
-            None => None,
-        }
-    }
-
     /// Applies macOS creation-time winit attributes (`accepts_first_mouse` for all windows, and
     /// full-size-content titlebar visibility) without changing defaults when unset.
     #[cfg(target_os = "macos")]
@@ -724,6 +708,9 @@ const _: () = {
     }
 }
 
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub use macos::{RejoinStep, adopted_panel_input, rejoin_spaces_steps};
+
 /// Normalizes a requested window content aspect ratio `(width, height)`, clearing any
 /// constraint whose width or height is non-positive or non-finite.
 #[doc(hidden)] pub fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f32)> {
@@ -775,6 +762,8 @@ const _: () = {
 #[doc(hidden)] pub fn represented_path_is_dir(path: &std::path::Path) -> bool { path.to_string_lossy().ends_with('/') }
 
 #[doc(hidden)] pub mod linux;
+#[doc(hidden)] pub mod macos;
+mod present;
 #[doc(hidden)] pub mod windows;
 pub use linux::LinuxWindowOptions;
 pub use windows::WindowsWindowOptions;

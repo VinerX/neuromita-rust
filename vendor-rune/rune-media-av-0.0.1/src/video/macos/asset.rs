@@ -9,18 +9,20 @@ use super::{Decoded, Native};
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 #[cfg(feature = "ogg-audio")]
 use crate::video::foreign;
+use crate::video::source::looks_like_hls_url;
 use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
 #[cfg(target_os = "macos")]
 use rune_objc::av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
 use rune_objc::av_foundation::{
-    AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVAssetTrack, AVMediaTypeAudio,
+    AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVAssetTrack,
+    AVAssetTrackSegment, AVMediaCharacteristicContainsAlphaChannel, AVMediaTypeAudio,
     AVMediaTypeVideo, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
 };
 use rune_objc::core_graphics::{
     CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
-use rune_objc::core_media::CMTime;
+use rune_objc::core_media::{CMTime, CMTimeRange};
 use rune_objc::foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, CfRef, Retained, autoreleasepool};
 use rune_image::ColorGamut;
@@ -112,7 +114,8 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
                 return Err(format!("not a file: {}", path.display()));
             }
             let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            Ok(NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy())))
+            NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
+                .ok_or_else(|| format!("invalid file path: {}", path.display()))
         }
         MediaSource::Stream(stream) => {
             Err(format!("in-memory {} media is opened by its stream loader", stream.ext()))
@@ -192,10 +195,22 @@ pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Resul
     Ok(StreamAsset::plain(unsafe { AVURLAsset::with_url_options(&url, Some(&options)) }))
 }
 
+/// Whether `source` is an HLS playlist URL whose tracks AVFoundation populates only once an
+/// `AVPlayerItem` loads it.
+pub(super) fn is_hls_source(source: &MediaSource) -> bool {
+    source.is_live_segments() || matches!(source, MediaSource::Url(url) if looks_like_hls_url(url))
+}
+
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
 /// decoded from it: up front for a foreign extension, or when its own asset has no audio track
 /// and its bytes are Ogg or WebM.
 pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(StreamAsset, Meta), String> {
+    // AVFoundation lists an HLS playlist's tracks only after an AVPlayerItem loads it, so skip the
+    // eager track check and let the ready player item report duration, size, or the load error.
+    if is_hls_source(source) {
+        let meta = Meta { duration: f64::NAN, size: None, frame: None, sound: kind == Kind::Audio };
+        return Ok((asset(source, headers)?, meta));
+    }
     let opened = |asset: StreamAsset| meta(&asset, kind).map(|meta| (asset, meta));
     #[cfg(feature = "ogg-audio")]
     {
@@ -235,7 +250,8 @@ pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
     #[cfg(not(feature = "ogg-audio"))]
     let Decoded = decoded;
     match source {
-        MediaSource::File(_) | MediaSource::Stream(_) => true,
+        MediaSource::File(_) => true,
+        MediaSource::Stream(stream) => !stream.is_live(),
         // Byte prefix: never slices a `str` mid-character (`url[..5]` panics on a non-ASCII byte 5).
         MediaSource::Url(url) => url
             .as_bytes()
@@ -404,6 +420,43 @@ pub(super) fn has_sound(asset: &AVAsset) -> bool {
     unsafe { first_track(asset, AVMediaTypeAudio) }.is_some()
 }
 
+/// Whether the first video track carries an alpha channel (such as HEVC-with-Alpha `.mov`).
+/// Blocks until tracks load; free once an item using the asset is ready to play.
+pub(super) fn has_alpha(asset: &AVAsset) -> bool {
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let Some(track) = (unsafe { first_track(asset, AVMediaTypeVideo) }) else {
+        return false;
+    };
+    // SAFETY: `AVMediaCharacteristicContainsAlphaChannel` is an immutable static AVFoundation
+    // `NSString *` constant (macOS 10.15+ / iOS 13+).
+    let Some(alpha) = (unsafe { NSString::retain_ptr(AVMediaCharacteristicContainsAlphaChannel) }) else {
+        return false;
+    };
+    track.has_media_characteristic(&alpha)
+}
+
+/// Converts premultiplied 8-bit BGRA bytes to straight alpha in place, matching `ByteFrame`'s
+/// `Format::Bgra` contract in `video.wgsl`. Opaque pixels (`a == 255`) are untouched.
+pub(super) fn unpremultiply_bgra(bytes: &mut [u8]) {
+    for px in bytes.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            continue;
+        }
+        let a_u32 = u32::from(a);
+        for c in &mut px[..3] {
+            let v = (u32::from(*c) * 255 + a_u32 / 2) / a_u32;
+            *c = v.min(255) as u8;
+        }
+    }
+}
+
 /// How the first video track's buffers turn upright. Blocks until tracks load; free once an
 /// item using the asset is ready to play.
 pub(super) fn orient(asset: &AVAsset) -> Orient {
@@ -424,8 +477,129 @@ pub(super) fn generator(asset: &AVURLAsset, max: Option<f64>) -> Retained<AVAsse
     g
 }
 
+/// Offset pulled back from a half-open segment's exclusive `end` (60 ticks at `cm`'s 600 kHz
+/// timescale) so `AVAssetImageGenerator` targets the segment's final frame rather than the gap.
+const SEGMENT_END_EPS: f64 = 1e-4;
+
+fn numeric_range(range: CMTimeRange) -> Option<(f64, f64)> {
+    if !range.is_valid() || !range.start.is_numeric() || !range.duration.is_numeric() {
+        return None;
+    }
+    let start = range.start.seconds();
+    let duration = range.duration.seconds();
+    let end = start + duration;
+    if !(start.is_finite() && duration.is_finite() && duration > 0.0 && end.is_finite()) {
+        return None;
+    }
+    let start = start.max(0.0);
+    (end > start).then_some((start, end))
+}
+
+/// Non-empty presentation time ranges `[start, end)` (in seconds) of the first video track.
+/// Blocks until tracks load; free once an item using the asset is ready to play.
+pub(super) fn picture_ranges(asset: &AVAsset) -> Vec<(f64, f64)> {
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let Some(track) = (unsafe { first_track(asset, AVMediaTypeVideo) }) else {
+        return Vec::new();
+    };
+    if let Some(segments) = track.segments() {
+        let count = segments.count();
+        if count > 0 {
+            let mut ranges = Vec::with_capacity(count);
+            for i in 0..count {
+                let Some(obj) = segments.object_at_index(i) else { continue };
+                // SAFETY: `-[AVAssetTrack segments]` yields `AVAssetTrackSegment` instances.
+                let seg = unsafe { obj.cast::<AVAssetTrackSegment>() };
+                if !seg.is_empty()
+                    && let Some(range) = numeric_range(seg.time_mapping().target)
+                {
+                    ranges.push(range);
+                }
+            }
+            return ranges;
+        }
+    }
+    numeric_range(track.time_range()).into_iter().collect()
+}
+
+/// Whether `at` falls inside a non-empty picture range. Returns `true` when `ranges` is empty or
+/// `at` is non-finite so unknown tracks (such as HLS) are never treated as gaps.
+pub(super) fn has_picture_at(ranges: &[(f64, f64)], at: f64) -> bool {
+    ranges.is_empty() || !at.is_finite() || ranges.iter().any(|&(start, end)| at >= start && at < end)
+}
+
+fn nearest_picture_range(ranges: &[(f64, f64)], at: f64) -> Option<(f64, f64)> {
+    if !at.is_finite() {
+        return ranges.first().copied();
+    }
+    let mut best: Option<((f64, f64), f64)> = None;
+    for &(start, end) in ranges {
+        if at >= start && at < end {
+            return Some((start, end));
+        }
+        let dist = if at < start { start - at } else { at - end };
+        if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some(((start, end), dist));
+        }
+    }
+    best.map(|(range, _)| range)
+}
+
+/// Clamps `at` into the nearest non-empty picture range (ties keep the earlier range).
+pub(super) fn nearest_picture_time(ranges: &[(f64, f64)], at: f64) -> f64 {
+    let Some((start, end)) = nearest_picture_range(ranges, at) else {
+        return at;
+    };
+    if !at.is_finite() || at < start {
+        start
+    } else if at >= end {
+        (end - SEGMENT_END_EPS).max(start)
+    } else {
+        at
+    }
+}
+
 pub(super) fn image(generator: &AVAssetImageGenerator, at: f64) -> Result<(ByteFrame, f64), String> {
     let (cg, pts) = copy_cgimage(generator, at)?;
+    Ok((bgra(&cg)?, pts))
+}
+
+/// Decodes a poster at `at`, clamping into the nearest non-empty video-track segment when `at`
+/// sits in a pictureless gap (such as leading or trailing audio-only spans).
+pub(super) fn poster_image(
+    generator: &AVAssetImageGenerator,
+    ranges: &[(f64, f64)],
+    frame_step: f64,
+    at: f64,
+) -> Result<(ByteFrame, f64), String> {
+    let target = nearest_picture_time(ranges, at);
+    let (cg, pts) = match copy_cgimage(generator, target) {
+        Ok(decoded) => decoded,
+        Err(first_err) => {
+            let Some((start, end)) = nearest_picture_range(ranges, at) else {
+                return Err(first_err);
+            };
+            let step = if frame_step.is_finite() && frame_step > 0.0 { frame_step } else { DEFAULT_FRAME };
+            let last_inside = (end - SEGMENT_END_EPS).max(start);
+            let candidates = if at >= end || end - target < step {
+                [(end - step * 0.5).max(start), (end - step).max(start)]
+            } else if at < start || target - start < step {
+                [(start + step * 0.5).min(last_inside), start]
+            } else {
+                return Err(first_err);
+            };
+            let mut recovered = None;
+            for cand in candidates {
+                if (cand - target).abs() > 1e-6
+                    && let Ok(decoded) = copy_cgimage(generator, cand)
+                {
+                    recovered = Some(decoded);
+                    break;
+                }
+            }
+            recovered.ok_or(first_err)?
+        }
+    };
     Ok((bgra(&cg)?, pts))
 }
 
@@ -461,11 +635,13 @@ fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>, ColorG
     Ok((w as u32, h as u32, bytes, gamut))
 }
 
-/// Draws a decoded image into BGRA bytes (opaque, so premultiplied equals straight), preserving
-/// Display P3 primaries for wide-gamut sources.
+/// Draws a decoded image into straight-alpha BGRA bytes (unpremultiplying any translucent pixels
+/// to match `ByteFrame`'s `Format::Bgra` contract), preserving Display P3 primaries for wide-gamut
+/// sources.
 pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
     let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    let (width, height, bytes, gamut) = draw_cgimage(image, info)?;
+    let (width, height, mut bytes, gamut) = draw_cgimage(image, info)?;
+    unpremultiply_bgra(&mut bytes);
     Ok(ByteFrame {
         width,
         height,

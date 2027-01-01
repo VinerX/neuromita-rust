@@ -32,6 +32,11 @@ use crate::time::Instant;
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    fn clock_resample_after_stall(&mut self, clock: &mut FrameClock, at: Instant) -> Option<(bool, f64)> {
+        self.driver(|rt, app| clock.resample_after_stall_core(rt, app, at))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn latch_post_acquire_live(&mut self) -> bool {
         self.driver(|rt, app| rt.latch_post_acquire_live(app))
@@ -43,6 +48,14 @@ use crate::time::Instant;
 
     fn window_focus(&mut self, focused: bool) {
         self.driver(|rt, app| rt.window_focus(app, focused));
+    }
+
+    fn window_focus_keep_app_drag(&mut self, focused: bool) {
+        self.driver(|rt, app| rt.window_focus_keep_app_drag(app, focused));
+    }
+
+    fn window_focus_keep_pointer(&mut self, focused: bool) {
+        self.driver(|rt, app| rt.window_focus_keep_pointer(app, focused));
     }
 
     fn keys_lost(&mut self) {
@@ -59,6 +72,10 @@ use crate::time::Instant;
 
     fn apply_network_watch_snapshot(&mut self, status: crate::NetworkStatus, watch_gen: u64) -> bool {
         self.driver(|rt, app| rt.apply_network_watch_snapshot(app, status, watch_gen))
+    }
+
+    fn apply_input_source_watch_snapshot(&mut self, source: &crate::InputSource, watch_gen: u64) -> bool {
+        self.driver(|rt, app| rt.apply_input_source_watch_snapshot(app, source, watch_gen))
     }
 
     fn popup_answer(&mut self, popup: &mut dyn PopupMenuPresenter) -> bool {
@@ -107,6 +124,11 @@ use crate::time::Instant;
 
     fn handoff_app_drag_to_drag_out(&mut self, x: f32, y: f32) -> bool {
         self.driver(|rt, app| rt.try_handoff_app_drag_to_drag_out(app, (x, y)))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn peek_app_drag_out_item(&mut self) -> Option<rune_transfer::drag_out::DragItem> {
+        self.driver(|rt, app| rt.peek_app_drag_out_item(app))
     }
 
     fn pointer_down(&mut self, x: f32, y: f32) {

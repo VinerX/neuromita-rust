@@ -48,6 +48,8 @@ pub struct Layer {
     pub scroll_fade_blur: Option<usize>,
     pub drop_shadow: Option<usize>,
     pub drop_shadow_reach: [f32; 4],
+    pub render_effect: Option<usize>,
+    pub render_effect_reach: [f32; 4],
     /// Optional per-layer explicit `ScrollFade::stops` curve (`LAYER_FADE_STOPS_PARAM`).
     pub fade_stops: Option<[f32; 2]>,
     pub support: f32,
@@ -71,6 +73,8 @@ pub struct Layer {
     /// Inline leaf cutout role when this cutout scope (and up to 3 nested cutout children) wraps
     /// a single `Kind::Rect` or `Kind::Image` and renders without an offscreen layer pass.
     pub inline_cutout: super::cutout::InlineCutout,
+    /// Composite dithering requirement accumulated from this layer's contents and blur.
+    pub dither: rune_paint::dither::LayerDither,
 }
 
 impl Layer {
@@ -108,6 +112,9 @@ pub enum Disposition {
     /// Single-leaf circular cutout drawn inline via `Layers::inline_cutouts[slot]` with zero
     /// offscreen render pass or target allocation.
     InlineCutout(u32),
+    /// Plain `BlendMode::DstOut` shape group drawn straight into its parent's target with the
+    /// erasing blend and zero offscreen render pass or target allocation.
+    InlineErase,
     /// Drawn into a target of its own, then composited. The target keeps `cache` for the next frame.
     Render {
         rect: [f32; 4],
@@ -136,7 +143,7 @@ impl Disposition {
             | Self::Tiled { rect }
             | Self::ScrollFadeBlur { rect }
             | Self::BlurAtlas { rect } => rect,
-            Self::Skip | Self::Inline | Self::InlineCutout(_) => [0.0; 4],
+            Self::Skip | Self::Inline | Self::InlineCutout(_) | Self::InlineErase => [0.0; 4],
         }
     }
 }
@@ -285,6 +292,7 @@ fn isolated_surfaces_inner(order: &mut [(u32, usize)], instances: &[Instance]) -
                 let motion_blur = inst.params[3] == LAYER_MOTION_BLUR_PARAM;
                 let sfb = inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM;
                 let drop_shadow = inst.params[3] == LAYER_DROP_SHADOW_PARAM;
+                let render_effect = inst.params[3] == LAYER_RENDER_EFFECT_PARAM;
                 let fade_stops = inst.layer_fade_stops().is_some();
                 let turn = inst.layer_transform().is_some();
                 let hole = if cache { 0.0 } else { inst.radii[3] };
@@ -294,6 +302,7 @@ fn isolated_surfaces_inner(order: &mut [(u32, usize)], instances: &[Instance]) -
                     || motion_blur
                     || sfb
                     || drop_shadow
+                    || render_effect
                     || fade_stops
                     || opacity != 1.0
                     || additive

@@ -6,6 +6,8 @@
 //! `requestVideoFrameCallback` or a media frame event (`loadeddata`, `seeked`, `resize`)
 //! reports a new frame. Paused and off-screen clips re-arm no callbacks and upload nothing.
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+mod ass_tracks;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
 mod custom;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
@@ -33,6 +35,10 @@ use self::state::{
 use self::state::TextTrackRegistry;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::tracks::OwnedTrackUrls;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(super) use self::ass_tracks::{
+    active_styled_cues, add_text_track_ass, replace_text_track_ass,
+};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(super) use self::tracks::{
     active_text_cue, active_text_cues, active_text_track, add_text_track, add_text_track_webvtt,
@@ -70,6 +76,8 @@ pub(crate) struct Native {
     pub(super) element: Option<WebElement>,
     #[cfg(feature = "web-video")]
     pub(super) tracks: TextTrackRegistry,
+    #[cfg(feature = "web-video")]
+    pub(super) ass_tracks: ass_tracks::WebAssTracks,
     #[cfg(feature = "web-video")]
     pub(super) owned_track_urls: OwnedTrackUrls,
     #[cfg(feature = "web-video")]
@@ -135,6 +143,7 @@ pub(super) fn create_media_stream(stream: JsValue) -> Player {
     let shared = Arc::new(Shared {
         source: MediaSource::Url("mediastream:".to_owned()),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Video,
         video_only: false,
         ctl: Mutex::new(ctl),
@@ -142,6 +151,7 @@ pub(super) fn create_media_stream(stream: JsValue) -> Player {
         waker: WakerSlot::default(),
         notified: AtomicU64::new(0),
         native: Mutex::new(Native { live_stream: slot, ..Native::default() }),
+        grade: Default::default(),
         backend: &BACKEND,
     });
     register_enable_hook();
@@ -157,6 +167,7 @@ pub(super) fn create_custom(
     let shared = Arc::new(Shared {
         source: MediaSource::Url("custom:".to_owned()),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Video,
         video_only: false,
         ctl: Mutex::new(ctl),
@@ -167,6 +178,7 @@ pub(super) fn create_custom(
             custom: custom::CustomSourceSlot::Pending(attach),
             ..Native::default()
         }),
+        grade: Default::default(),
         backend: &BACKEND,
     });
     register_enable_hook();
@@ -314,6 +326,10 @@ pub(super) fn created(shared: &Arc<Shared>) {
             return;
         }
     }
+    if shared.audio.is_some() {
+        lock(&shared.ctl).fail("paired video and audio sources (Player::tracks) aren't supported on web yet; use Player::web_custom with MediaSource (MSE)".into());
+        return;
+    }
     if let Err(err) = validate_source(&shared.source, &shared.headers, shared.kind) {
         lock(&shared.ctl).fail(err);
         return;
@@ -444,6 +460,15 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed() && !c.ended() && c.buffering
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
     lock(&shared.ctl).presented
 }
@@ -480,7 +505,10 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
                 rune_core::time::now(),
                 true,
             );
-            (active, host.surface_wake)
+            let surface_wake = host.surface_wake.take();
+            drop(host);
+            ass_tracks::sync_in_turn(native, ctl);
+            (active, surface_wake)
         });
         if let Some(wake) = wake {
             wake();
@@ -491,14 +519,20 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    let now = rune_core::time::now();
     #[cfg(feature = "web-video")]
-    let rvfc_supported = lock(&shared.native)
-        .element
-        .as_ref()
-        .is_some_and(|el| el.tracker.rvfc_supported());
+    {
+        let native = lock(&shared.native);
+        let rvfc_supported =
+            native.element.as_ref().is_some_and(|el| el.tracker.rvfc_supported());
+        let ctl = lock(&shared.ctl);
+        let base = next_due(&ctl, rvfc_supported, now);
+        ass_tracks::clamp_due(&native, &ctl, base, now)
+    }
     #[cfg(not(feature = "web-video"))]
-    let rvfc_supported = false;
-    next_due(&lock(&shared.ctl), rvfc_supported, rune_core::time::now())
+    {
+        next_due(&lock(&shared.ctl), false, now)
+    }
 }
 
 
@@ -517,3 +551,11 @@ mod media_stream_tests;
 #[cfg(test)]
 #[path = "web/custom_tests.rs"]
 mod custom_tests;
+
+#[cfg(test)]
+#[path = "web/buffering_tests.rs"]
+mod buffering_tests;
+
+#[cfg(test)]
+#[path = "web/rvfc_tests.rs"]
+mod rvfc_tests;

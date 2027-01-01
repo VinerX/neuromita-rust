@@ -21,7 +21,7 @@ use crate::el::{
     DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutTxFn, MagicTapFn, ModalSpec, PasteFn,
     PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollOffsetTxFn, ScrollSnapFn,
     SelectionChangeFn,
-    SelectionCopy, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
+    SelectionCopy, SelectionDragImageFn, SelectionMenuBuildFn, SelectionMenuPickFn, SystemContextMenuActionFn,
     SystemContextMenuBuildFn, VirtualDocumentCopy,
     VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
@@ -245,7 +245,7 @@ impl DerefMut for HandlersMid {
     )]
     pub modified_presses: Option<Box<Vec<ModifiedPress>>>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
-    pub on_any_press: Option<AnyPressFn>,
+    pub on_any_press: Option<AnyPressFn>, pub on_press_within: Option<PressFn>, pub keeps_press_from_within: bool, pub on_layout_bounds: Option<crate::el::layout_watch::LayoutBoundsFn>,
     /// `El::modal_secondary_repost` on a non-modal dismiss scrim.
     pub secondary_repost: bool,
     /// `El::pointer_lock`: declarative relative mouse-look capture.
@@ -257,12 +257,15 @@ impl DerefMut for HandlersMid {
     pub drag_threshold: Option<f32>,
     /// `El::click_slop`: per-axis mouse/pen click drift slop in points (`None` keeps `CLICK_SLOP`).
     pub click_slop: Option<f32>,
+    pub hit_slop: [f32; 4],
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
     /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
     pub touch_drag_axis: Option<bool>,
     /// `El::claims_drag_axis`: `Some(true)` claims horizontal drags from descendants, `Some(false)` vertical.
     pub claims_drag_axis: Option<bool>,
+    /// `El::claims_drag_axis_ratio`: minimum `|major| / |minor|` ratio for `claims_drag_axis` (`None` = `1.0`).
+    pub claims_drag_axis_ratio: Option<f32>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` / `El::long_press_pointer_kinds` (boxed so elements without one pay 8 bytes).
@@ -285,6 +288,8 @@ impl DerefMut for HandlersMid {
     pub on_growth_settled: Option<PressFn>,
     /// `El::on_anim_complete`: runs when an animation tagged with `AnimExt::completion(token)` settles or cancels.
     pub on_anim_complete: Option<AnimCompleteFn>,
+    /// `El::on_sequence_end`: runs once when a one-shot `El::sequence` finishes.
+    pub on_sequence_end: Option<PressFn>,
     /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
@@ -309,9 +314,9 @@ impl DerefMut for HandlersMid {
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
     pub reveal_caret: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
-    pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>,
+    pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>, pub on_scroll_end: Option<ScrollOffsetFn>, pub on_scroll_end_tx: Option<ScrollOffsetTxFn>,
     pub selection_copy: Option<SelectionCopy>,
-    pub selection_copy_html: Option<SelectionCopy>,
+    pub selection_copy_html: Option<SelectionCopy>, pub selection_drag_image: Option<SelectionDragImageFn>,
     pub virtual_document_copy: Option<VirtualDocumentCopy>,
     pub on_selection_change: Option<SelectionChangeFn>,
     /// `El::local_only`: `Some(true)` keeps handlers and edits on this element (and descendants
@@ -500,9 +505,7 @@ impl Handlers {
     /// avoiding allocating `HandlersMid` on clear/reset paths.
     #[inline(always)]
     #[doc(hidden)] pub fn rare_mut_if_some(&mut self) -> Option<&mut HandlersRare> {
-        self.mid
-            .get_mut_if_some()
-            .and_then(|m| m.rare.get_mut_if_some())
+        self.mid.get_mut_if_some().and_then(|m| m.rare.get_mut_if_some())
     }
 
     #[inline]
@@ -592,7 +595,7 @@ impl Handlers {
                                 .is_some_and(LongPressSpec::has_handler)
                             || r.system_context_menu.is_some()
                             || r.modal.is_some()
-                            || r.control_click_presses
+                            || r.control_click_presses || r.on_press_within.is_some() || r.keeps_press_from_within
                             || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
                     })
             })
@@ -731,7 +734,7 @@ impl Empty for HandlersRare {
         menu_shortcut: None,
         menu_shortcut_fallback: None,
         modified_presses: None,
-        on_any_press: None,
+        on_any_press: None, on_press_within: None, keeps_press_from_within: false, on_layout_bounds: None,
         secondary_repost: false,
         pointer_lock: None,
         gestures: None,
@@ -739,9 +742,10 @@ impl Empty for HandlersRare {
         drag_out: None,
         drag_threshold: None,
         click_slop: None,
+        hit_slop: [0.0; 4],
         touch_at_once: false,
         touch_drag_axis: None,
-        claims_drag_axis: None,
+        claims_drag_axis: None, claims_drag_axis_ratio: None,
         edge_drags: None,
         long_press: None,
         system_context_menu: None,
@@ -756,7 +760,7 @@ impl Empty for HandlersRare {
         on_at_bottom: None,
         on_scroll_snap: None,
         on_growth_settled: None,
-        on_anim_complete: None,
+        on_anim_complete: None, on_sequence_end: None,
         on_far_from_bottom: None,
         on_near_top: None,
         on_visible_rows: None,
@@ -771,9 +775,9 @@ impl Empty for HandlersRare {
         drawn_layout_width: None,
         reveal_caret: None,
         on_scroll_offset: None,
-        on_scroll_offset_tx: None,
+        on_scroll_offset_tx: None, on_scroll_end: None, on_scroll_end_tx: None,
         selection_copy: None,
-        selection_copy_html: None,
+        selection_copy_html: None, selection_drag_image: None,
         virtual_document_copy: None,
         on_selection_change: None,
         local_only: None,
@@ -794,11 +798,9 @@ impl Empty for HandlersRare {
     const RECYCLES: bool = true;
     fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
     fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_RARE_POOL, MAX_HANDLERS_RARE_POOL_LEN, clear_handlers_rare_pool, trim_handlers_rare_pool); }
-    #[cold]
-    #[inline(never)]
+    #[cold] #[inline(never)]
     fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
-    #[cold]
-    #[inline(never)]
+    #[cold] #[inline(never)]
     fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
 }
 

@@ -328,7 +328,7 @@ impl Gpu {
     fn take_prewarm_with_latch(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
     ) -> Result<Option<(Gpu, Renderer)>, SurfaceSetupError> {
-        if let Some(err) = apple_unavailable_backend_error() {
+        if let Some(err) = unavailable_backend_error() {
             return Err(err);
         }
         if let Some(latch) = latch && latch.is_failed() {
@@ -408,6 +408,9 @@ impl Gpu {
         mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
         mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupFailure> {
+        if let Some(err) = unavailable_backend_error() {
+            return Err(err.into());
+        }
         let initial_surface = make_surface(&instance).map_err(|message| SurfaceSetupError {
             kind: crate::gpu::fallback::Failure::SurfaceCreate, message,
         })?;
@@ -439,7 +442,7 @@ impl Gpu {
         make_surface: &mut dyn FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
         setup: &mut dyn FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
     ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
-        if let Some(err) = apple_unavailable_backend_error() {
+        if let Some(err) = unavailable_backend_error() {
             return Err(err);
         }
         let instance = Self::instance_for(wanted);
@@ -497,6 +500,9 @@ impl Gpu {
         setup: &mut dyn FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
     ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
         use crate::gpu::fallback::Failure;
+        if let Some(err) = unavailable_backend_error() {
+            return Err(err);
+        }
         let surface = make_surface(&instance)
             .map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
         gpu_events::starting();
@@ -565,27 +571,40 @@ impl Gpu {
 
 }
 
+/// Error reported on Apple targets when `metal-backend` is disabled.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const APPLE_NO_BACKEND_ERROR: &str =
+    "no Apple GPU backend is enabled (enable Rune's `metal-backend` feature)";
+
+/// Error reported on Apple targets when `GpuBackend::Wgpu` is selected (or Metal is gated off).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub const APPLE_WGPU_UNAVAILABLE_ERROR: &str =
+    "GpuBackend::Wgpu is unavailable on Apple targets (Rune no longer ships the wgpu backend)";
+
 /// Target-parameterized form of [`apple_unavailable_backend_error`] for cross-platform tests.
+///
+/// `_has_wgpu_metal_fallback` is retained for signature compatibility and ignored because
+/// `wgpu-metal-fallback` is a deprecated no-op alias after retiring `wgpu`.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub fn apple_unavailable_backend_error_for(
     is_apple: bool,
     has_metal_backend: bool,
-    has_wgpu_metal_fallback: bool,
+    _has_wgpu_metal_fallback: bool,
     metal_enabled: bool,
 ) -> Option<SurfaceSetupError> {
     if !is_apple {
         return None;
     }
-    if !has_metal_backend && !has_wgpu_metal_fallback {
+    if !has_metal_backend {
         return Some(SurfaceSetupError {
             kind: rune_gpu::fallback::Failure::DeviceCreate,
-            message: "no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into(),
+            message: APPLE_NO_BACKEND_ERROR.into(),
         });
     }
-    if has_metal_backend && !has_wgpu_metal_fallback && !metal_enabled {
+    if !metal_enabled {
         return Some(SurfaceSetupError {
             kind: rune_gpu::fallback::Failure::DeviceCreate,
-            message: "GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into(),
+            message: APPLE_WGPU_UNAVAILABLE_ERROR.into(),
         });
     }
     None
@@ -606,6 +625,60 @@ impl Gpu {
         cfg!(feature = "wgpu-metal-fallback"),
         metal_enabled,
     )
+}
+
+/// Target-parameterized form of [`windows_unavailable_backend_error`] for cross-platform tests.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn windows_unavailable_backend_error_for(
+    is_windows: bool,
+    has_dx12_backend: bool,
+    has_cpu_boot: bool,
+) -> Option<SurfaceSetupError> {
+    if !is_windows || has_dx12_backend {
+        return None;
+    }
+    let message = if has_cpu_boot {
+        "no Windows GPU backend is enabled (enable Rune's `dx12-backend` feature)"
+    } else {
+        "no Windows GPU or CPU backend is enabled (enable Rune's `dx12-backend` feature for GPU rendering, or `cpu-boot` for CPU-rendered windows)"
+    };
+    Some(SurfaceSetupError {
+        kind: rune_gpu::fallback::Failure::DeviceCreate,
+        message: message.into(),
+    })
+}
+
+/// Target-parameterized Windows overlay backend error: suggests `.renderer(RendererKind::Cpu)` for
+/// eligible non-compositor overlays when `cpu-boot` is enabled and `dx12-backend` is off.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn windows_overlay_unavailable_backend_error_for(
+    is_windows: bool,
+    has_dx12_backend: bool,
+    has_cpu_boot: bool,
+    has_compositor: bool,
+) -> Option<SurfaceSetupError> {
+    let mut err = windows_unavailable_backend_error_for(is_windows, has_dx12_backend, has_cpu_boot)?;
+    if has_cpu_boot && !has_compositor {
+        err.message = "no Windows GPU backend is enabled (enable Rune's `dx12-backend` feature, or pass `.renderer(RendererKind::Cpu)` for a CPU-layered overlay)".into();
+    }
+    Some(err)
+}
+
+/// Returns an explicit `SurfaceSetupError` when a Windows build omits `dx12-backend`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn windows_unavailable_backend_error() -> Option<SurfaceSetupError> {
+    windows_unavailable_backend_error_for(
+        cfg!(target_os = "windows"),
+        cfg!(feature = "dx12-backend"),
+        cfg!(feature = "cpu-boot"),
+    )
+}
+
+/// Returns an explicit `SurfaceSetupError` when the active target has no compiled GPU backend
+/// enabled (Apple without `metal-backend`, or Windows without `dx12-backend`).
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn unavailable_backend_error() -> Option<SurfaceSetupError> {
+    apple_unavailable_backend_error().or_else(windows_unavailable_backend_error)
 }
 
 /// Whether `try_setup_on_with_fallback` should drop a stale `wgpu::Instance` (whose DXGI factory

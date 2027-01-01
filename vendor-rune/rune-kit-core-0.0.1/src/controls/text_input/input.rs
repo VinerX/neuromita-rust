@@ -1,6 +1,6 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, row};
 
-use crate::{Acts, FocusRingMetrics, Kit, State, headless};
+use crate::{Acts, ControlSize, FocusRingMetrics, Kit, State, headless};
 
 use super::{ActionButton, EditActs, action_button, editor_input_spec, field_shell, trailing_slot};
 
@@ -230,6 +230,9 @@ impl TextInput {
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
         let (edit_secure, edit_focused) = (self.spec.edit.is_secure(), self.spec.edit.focused);
+        let has_text = !self.spec.edit.text.is_empty()
+            || self.spec.edit.preedit().is_some_and(|(pre, _)| !pre.is_empty());
+        let show_clear = self.clear && has_text;
         let raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint).grow(1.0).shrink().min_w(0.0);
         let field = headless::TextField::wrap(raw)
             .single_line()
@@ -283,13 +286,30 @@ impl TextInput {
             (None, Some(t)) => e = e.child(trailing_slot(t)),
             (None, None) => {}
         }
-        if (self.copy && !(self.secure || edit_secure)) || self.clear {
-            let (label, help, glyph, side, radius) = if self.clear {
+        if (self.copy && !(self.secure || edit_secure)) || show_clear {
+            let (label, help, glyph, side, radius) = if show_clear {
                 let (label, help) = match self.clear_label.filter(|l| !l.trim().is_empty()) {
                     Some(label) => (label.clone(), Some(label)),
                     None => (rune::labels::label(rune::Label::Clear), None),
                 };
-                (label, help, k.glyph.clear, 28.0, k.radius.md)
+                let glyph_delta = k.text_size(16.0) - 16.0;
+                let custom_ib = k.metrics.icon_button.is_some_and(|ib| {
+                    let scale = k.text_scale();
+                    let def = crate::IconButtonMetrics::kit(k).regular;
+                    let expected_icon = (def.icon as f64 * scale as f64) as f32;
+                    let expected_size = (def.size as f64 + (expected_icon as f64 - def.icon as f64)) as f32;
+                    (ib.regular.size - expected_size).abs() > 1e-3
+                        || (ib.regular.icon - expected_icon).abs() > 1e-3
+                        || (ib.regular.radius - def.radius).abs() > 1e-3
+                });
+                let (raw_side, radius) = if custom_ib {
+                    let ib = k.raw_icon_button_metrics(ControlSize::Regular);
+                    (ib.size, ib.radius)
+                } else {
+                    (28.0 + glyph_delta, k.radius.md)
+                };
+                let side = raw_side.min(height.max(0.0)) - glyph_delta;
+                (label, help, k.glyph.clear, side, radius)
             } else {
                 (rune::labels::label(rune::Label::Copy), None, k.glyph.copy, 20.0, k.radius.sm)
             };
@@ -303,7 +323,7 @@ impl TextInput {
             .self_center()
             // Inside by default, clear of the field's edge (`text-input.css`, opencode#64909).
             .focus_ring(fr.width, fr.offset, c.border_focus);
-            if self.clear {
+            if show_clear {
                 b = b.mr(-m.padding_x);
             }
             e = e.child(b);

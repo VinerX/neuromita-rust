@@ -6,7 +6,7 @@ use crate::Tx;
 #[doc(hidden)] pub type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
 pub type PrimaryReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<String>, &mut Tx)>;
 #[doc(hidden)] pub type FormatsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<String>, &mut Tx)>;
-pub type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<Vec<u8>>, &mut Tx)>;
+pub type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx)>;
 #[doc(hidden)] pub type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
 /// A `Tx::offer_primary_selection` text, read when something asks for the primary selection.
 #[derive(Clone)]
@@ -18,6 +18,9 @@ impl PrimaryProvider {
 impl std::fmt::Debug for PrimaryProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimaryProvider") }
 }
+/// Pending `Tx::offer_primary_selection` or `Tx::offer_primary_selection_formats` (last wins).
+#[derive(Clone, Debug)]
+#[doc(hidden)] pub enum PrimaryOfferRequest { Text(PrimaryProvider), Formats(crate::ClipboardOffer) }
 
 /// A `Tx::read_clipboard` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
@@ -65,9 +68,10 @@ impl std::fmt::Debug for ClipboardFormatRead {
 #[doc(hidden)] pub enum PendingClipboardRead {
     Content(ClipboardRead),
     Formats(ClipboardFormatsRead),
-    Format { mime: String, cb: ClipboardFormatRead },
+    Format { mime: String, options: Option<crate::ClipboardReadOptions>, cb: ClipboardFormatRead },
     PrimarySelection(PrimarySelectionRead),
-    PrimarySelectionFormat { mime: String, cb: ClipboardFormatRead },
+    PrimarySelectionFormat { mime: String, options: Option<crate::ClipboardReadOptions>, cb: ClipboardFormatRead },
+    Find(PrimarySelectionRead),
 }
 
 /// A `Tx::copy_image_then` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
@@ -104,10 +108,12 @@ impl Tx {
     }
 
     #[inline(never)]
-    fn set_primary_selection_inner(&mut self, provider: PrimaryProvider) {
+    fn set_primary_selection_inner(&mut self, req: PrimaryOfferRequest) {
         crate::el::used::mark_selection();
         crate::el::used::mark_clipboard();
-        self.cold_mut().primary_selection = Some(provider);
+        if let Some(PrimaryOfferRequest::Formats(prev)) = self.cold_mut().primary_selection.replace(req) {
+            prev.fire_lost();
+        }
     }
 
     #[inline(never)]
@@ -157,9 +163,16 @@ impl Tx {
     /// # }
     /// ```
     pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
-        self.set_primary_selection_inner(PrimaryProvider(Rc::new(move |states| {
+        self.set_primary_selection_inner(PrimaryOfferRequest::Text(PrimaryProvider(Rc::new(move |states| {
             states.cast::<S>().map(|s| text(s))
-        })));
+        }))));
+    }
+
+    /// Publishes a multi-MIME [`ClipboardOffer`](crate::ClipboardOffer) on Linux's primary selection
+    /// (Wayland `zwp_primary_selection_v1` / data-control, or X11 `PRIMARY`) without changing
+    /// `CLIPBOARD`. Empty offers and non-Linux platforms fire `on_lost` and do nothing.
+    pub fn offer_primary_selection_formats(&mut self, offer: crate::ClipboardOffer) {
+        self.set_primary_selection_inner(PrimaryOfferRequest::Formats(offer));
     }
 
     /// Request a clipboard write from the shell after this handler finishes.
@@ -368,6 +381,36 @@ impl Tx {
         cold.clear_secret = true;
     }
 
+    /// Withdraw the last non-secret [`ClipboardOffer`](crate::ClipboardOffer) this process wrote
+    /// (for example after finishing a cut-and-paste move), leaving the clipboard empty only while
+    /// that offer is still owned.
+    ///
+    /// A newer selection taken by another application, a plain/image copy, and secret copies are
+    /// left untouched. A non-secret offer queued earlier in the same handler is dropped and its
+    /// `on_lost` notice fires. No-op on web.
+    pub fn clear_clipboard_offer(&mut self) { self.clear_clipboard_offer_inner(None); }
+
+    /// Withdraw the non-secret [`ClipboardOffer`](crate::ClipboardOffer) identified by `token` only
+    /// while it is still the active owned offer. A stale token (after a newer in-app copy or an
+    /// external replacement) does nothing. No-op on web.
+    pub fn clear_clipboard_offer_if(&mut self, token: crate::ClipboardOfferToken) {
+        self.clear_clipboard_offer_inner(Some(token));
+    }
+
+    #[inline(never)]
+    fn clear_clipboard_offer_inner(&mut self, token: Option<crate::ClipboardOfferToken>) {
+        crate::el::used::mark_clipboard();
+        let cold = self.cold_mut();
+        let pending_matches = cold.copy.as_ref().is_some_and(|c| {
+            !c.is_secret() && c.offer_token().is_some_and(|t| token.is_none_or(|want| want == t))
+        });
+        if pending_matches {
+            if let Some(old) = cold.copy.take() { old.fire_lost(); }
+            if let Some(cb) = cold.copy_image_callback.take() { cold.superseded_copy_images.push(cb); }
+        }
+        cold.clear_offer.push(token);
+    }
+
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
     pub fn request_paste(&mut self) {
         crate::el::used::mark_clipboard();
@@ -390,6 +433,27 @@ impl Tx {
     /// ```
     pub fn copy_formats(&mut self, offer: crate::ClipboardOffer) {
         self.set_copy(crate::ClipboardWrite::offer(offer), None);
+    }
+
+    /// Like [`Tx::copy_formats`], returning an opaque [`ClipboardOfferToken`](crate::ClipboardOfferToken)
+    /// for conditional withdrawal via [`Tx::clear_clipboard_offer_if`].
+    pub fn copy_formats_with_token(&mut self, offer: crate::ClipboardOffer) -> crate::ClipboardOfferToken {
+        let (write, token) = crate::ClipboardWrite::offer_with_token(offer);
+        self.set_copy(write, None);
+        token
+    }
+
+    /// Like [`Tx::copy_formats_then`], also returning the offer's [`ClipboardOfferToken`](crate::ClipboardOfferToken).
+    pub fn copy_formats_then_with_token<S: 'static>(
+        &mut self,
+        offer: crate::ClipboardOffer,
+        on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
+    ) -> crate::ClipboardOfferToken {
+        let (write, token) = crate::ClipboardWrite::offer_with_token(offer);
+        self.set_copy_with_fn(write, Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
+        }));
+        token
     }
 
     /// Like [`Tx::copy_formats`], and calls `on_result` on a later frame with `Ok(())` once the
@@ -440,9 +504,10 @@ impl Tx {
     }
 
     #[inline(never)]
-    fn push_read_format(&mut self, mime: String, f: FormatReadFn) {
+    fn push_read_format(&mut self, mime: String, options: Option<crate::ClipboardReadOptions>, f: FormatReadFn) {
         self.push_clipboard_read(PendingClipboardRead::Format {
             mime,
+            options,
             cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
         });
     }
@@ -455,11 +520,25 @@ impl Tx {
     }
 
     #[inline(never)]
-    fn push_read_primary_format(&mut self, mime: String, f: FormatReadFn) {
+    fn push_read_primary_format(&mut self, mime: String, options: Option<crate::ClipboardReadOptions>, f: FormatReadFn) {
         self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
             mime,
+            options,
             cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
         });
+    }
+
+    #[inline(never)]
+    fn push_read_find(&mut self, f: PrimaryReadFn) {
+        self.push_clipboard_read(PendingClipboardRead::Find(
+            PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    #[inline(never)]
+    fn copy_find_inner(&mut self, text: String) {
+        crate::el::used::mark_clipboard();
+        self.cold_mut().find_copy = Some(text);
     }
 
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
@@ -517,8 +596,8 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_format(mime.into(), Box::new(move |s, data, tx| {
-            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        self.push_read_format(mime.into(), None, Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res.ok(), tx); }
         }));
     }
 
@@ -531,7 +610,32 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
+        self.push_read_format(mime.into(), None, Box::new(move |s, res, tx| f(StateAccess::new(s), res.ok(), tx)));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the OS clipboard off the event thread with
+    /// caller-selected byte limits, idle timeout, and optional cancellation
+    /// ([`ClipboardReadOptions`](crate::ClipboardReadOptions)), delivering a typed
+    /// `Result<Vec<u8>, ClipboardReadError>` to `f` on a later frame.
+    pub fn read_clipboard_format_with<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(&mut S, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_format(mime.into(), Some(options), Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res, tx); }
+        }));
+    }
+
+    /// [`Self::read_clipboard_format_with`] delivering the active state via [`StateAccess`].
+    pub fn read_clipboard_format_with_erased(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(StateAccess<'_>, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_format(mime.into(), Some(options), Box::new(move |s, res, tx| f(StateAccess::new(s), res, tx)));
     }
 
     /// Reads the Linux primary selection (Wayland's `PRIMARY` / X11's `PRIMARY`) off the event
@@ -587,8 +691,8 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| {
-            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        self.push_read_primary_format(mime.into(), None, Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res.ok(), tx); }
         }));
     }
 
@@ -601,7 +705,66 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
+        self.push_read_primary_format(mime.into(), None, Box::new(move |s, res, tx| f(StateAccess::new(s), res.ok(), tx)));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the Linux primary selection off the event
+    /// thread with caller-selected byte limits, idle timeout, and optional cancellation
+    /// ([`ClipboardReadOptions`](crate::ClipboardReadOptions)), delivering a typed
+    /// `Result<Vec<u8>, ClipboardReadError>` to `f` on a later frame.
+    pub fn read_primary_selection_format_with<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(&mut S, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_primary_format(mime.into(), Some(options), Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res, tx); }
+        }));
+    }
+
+    /// [`Self::read_primary_selection_format_with`] delivering the active state via
+    /// [`StateAccess`].
+    pub fn read_primary_selection_format_with_erased(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(StateAccess<'_>, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_primary_format(mime.into(), Some(options), Box::new(move |s, res, tx| f(StateAccess::new(s), res, tx)));
+    }
+
+    /// Writes plain UTF-8 text to the macOS shared Find pasteboard (`NSPasteboardNameFind`, used
+    /// by `Cmd+E` "Use Selection for Find" and `Cmd+G` across native macOS apps) off the event
+    /// thread. Does not touch the standard clipboard.
+    ///
+    /// Clean no-op on platforms without a dedicated Find pasteboard (Windows, Linux, web, iOS,
+    /// Android).
+    pub fn copy_find(&mut self, text: impl Into<String>) {
+        self.copy_find_inner(text.into());
+    }
+
+    /// Reads plain UTF-8 text from the macOS shared Find pasteboard (`NSPasteboardNameFind`) off
+    /// the event thread and delivers `Some(text)` (or `None` when empty or on non-macOS platforms)
+    /// to `f` on a later frame. Never falls back to the standard clipboard.
+    pub fn read_find<S: 'static>(
+        &mut self,
+        f: impl FnOnce(&mut S, Option<String>, &mut Tx) + 'static,
+    ) {
+        self.push_read_find(Box::new(move |s, text, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, text, tx); }
+        }));
+    }
+
+    /// [`Self::read_find`] delivering the active state via [`StateAccess`] so non-generic handlers
+    /// can read the macOS Find pasteboard without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_find_erased(
+        &mut self,
+        f: impl FnOnce(StateAccess<'_>, Option<String>, &mut Tx) + 'static,
+    ) {
+        self.push_read_find(Box::new(move |s, text, tx| f(StateAccess::new(s), text, tx)));
     }
 
     /// Queues a plain-text clipboard write only when `CLIPBOARD_HOOK` is already registered,

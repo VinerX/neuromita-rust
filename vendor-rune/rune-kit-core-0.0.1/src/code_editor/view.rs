@@ -109,10 +109,11 @@ impl CodeEditor {
         let project_line_fills_on = self.surface.line_fills_include_gutter && !is_secure && !line_fills.is_empty();
         let gutter_line_fills =
             if is_secure { Vec::new() } else { std::mem::take(&mut self.surface.gutter_line_fills) };
+        let overlays = std::mem::take(&mut self.rooms);
+        let on_line_hover = (!disabled).then_some(overlays.on_hover).flatten();
         let show_active_line = self.highlight_active_line && !disabled;
-        let has_plan = self.surface.line_numbers || show_active_line || project_line_fills_on;
-        let need_source_meta =
-            !self.surface.folds.is_empty() || self.surface.layout_handle.is_some() || project_line_fills_on;
+        let has_plan = self.surface.line_numbers || show_active_line || project_line_fills_on || on_line_hover.is_some();
+        let need_source_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some() || project_line_fills_on || !overlays.rooms.is_empty();
         let text_probe = SnapshotTextProbe::editor(
             model_id.unwrap_or_else(|| edit.model_id()), edit.content_revision(), edit.certified_text_hash(),
         );
@@ -141,6 +142,8 @@ impl CodeEditor {
             Vec::new()
         };
 
+        let (room_widgets, src_room_gaps) = super::rooms::resolve_line_rooms(overlays.rooms, &edit.text, source_starts.unwrap_or(&[]), &fold_map, is_secure);
+        let line_buttons = if is_secure { Vec::new() } else { overlays.buttons };
         let pad_x = self.surface.pad_x;
         let pad_y = self.surface.pad_y;
         let explicit_wrap_width = self.surface.wrap_width;
@@ -156,7 +159,7 @@ impl CodeEditor {
         let mut pad_x2 = 2.0 * pad_x;
         let mut wrap_pending = false;
         let mut active_line_for_syntax: Option<usize> = None;
-        let (plan, row_fills) = if has_plan {
+        let (plan, room_gaps, row_fills) = if has_plan {
             let mut display_edit_tmp: Option<TextEdit> = None;
             let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = if edit.is_composing() {
@@ -216,12 +219,13 @@ impl CodeEditor {
                 wrap_width: resolved.wrap_width,
                 wrap_pending,
                 wrap_anywhere: self.wrap_anywhere,
+                word_break: rune::WordBreak::Normal,
                 // Keep `None` so `wrap_rows` stays on its `O(1)` identity hash, shares the default
                 // cache key with `CodeView`, and preserves Tier 2 superblock scanning and skips.
                 line_starts: None,
                 format_numbers: self.surface.line_numbers,
             };
-            let plan = if edit.is_secure() {
+            let mut plan = if edit.is_secure() {
                 GutterPlan::build_with_folds_secure(
                     source_text,
                     &display_text,
@@ -242,6 +246,7 @@ impl CodeEditor {
                     active_byte_map,
                 )
             };
+            let room_gaps = super::rooms::apply_line_rooms(&mut plan, &src_room_gaps);
             let row_fills = if project_line_fills_on {
                 if edit.has_display_transforms() || edit.preedit().is_some() {
                     let display_edit: &TextEdit = match &display_edit_tmp {
@@ -279,9 +284,9 @@ impl CodeEditor {
             } else {
                 Vec::new()
             };
-            (plan, row_fills)
+            (plan, room_gaps, row_fills)
         } else {
-            (GutterPlan::default(), Vec::new())
+            (GutterPlan::default(), Vec::new(), Vec::new())
         };
 
         if let Some(handle) = &self.surface.layout_handle {
@@ -310,14 +315,14 @@ impl CodeEditor {
             let settled = confirmed
                 || (explicit_wrap_width.is_some() && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
             let query = SnapshotCacheQuery {
-                source: &edit.text, text_probe, opts, folds: fold_map, measure_rows: !pending, secure: is_secure,
+                source: &edit.text, text_probe, opts, word_break: rune::WordBreak::Normal, folds: fold_map, measure_rows: !pending, secure: is_secure,
             };
             handle.publish_or_reuse(query, settled, cached_snap.as_ref(), |folds| {
                 let starts = CodeLayoutSnapshot::clone_line_starts_or(
                     cached_snap.as_ref(), owned_starts, || resolve_line_starts(&edit.text, None),
                 );
                 let bm = CodeLayoutSnapshot::clone_byte_map_for(cached_snap.as_ref(), fold_byte_map, &folds);
-                CodeLayoutSnapshot::build_with_folds_inner(&edit.text, starts, folds, bm, opts, !pending, is_secure)
+                CodeLayoutSnapshot::build_with_folds_inner(&edit.text, starts, folds, bm, opts, rune::WordBreak::Normal, !pending, is_secure)
             });
         }
 
@@ -400,6 +405,7 @@ impl CodeEditor {
         let text_decorations = std::mem::take(&mut self.surface.text_decorations);
         with_some!(field:
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
+            (!room_widgets.is_empty()).then_some(room_widgets) => line_widgets,
             (!field_line_fills.is_empty()).then_some(field_line_fills) => line_fills,
             (!text_decorations.is_empty()).then_some(text_decorations) => text_decorations,
             self.caret_color => caret_color,
@@ -534,6 +540,8 @@ impl CodeEditor {
                 explicit_gutter_width: self.gutter_width.is_some_and(|w| w.is_finite() && w > 0.0),
                 stretch_body: false,
                 editor_select: gutter_select,
+                gutter_overlays: super::rooms::GutterOverlays { room_gaps, buttons: line_buttons },
+                line_hover: on_line_hover.map(|cb| (site_key, cb)),
                 disabled,
             },
         );
@@ -646,6 +654,8 @@ pub(super) struct SurfaceBody {
     pub(super) explicit_gutter_width: bool,
     pub(super) stretch_body: bool,
     pub(super) editor_select: Option<EditorGutterSelect>,
+    pub(super) gutter_overlays: super::rooms::GutterOverlays,
+    pub(super) line_hover: Option<(u64, super::rooms::LineHoverFn)>,
     pub(super) disabled: bool,
 }
 
@@ -686,6 +696,7 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
         }
     };
 
+    let line_hover = b.line_hover.map(|(sk, cb)| (super::rooms::LineHitMap::from_plan(&b.plan), sk, cb));
     let mut body = row().key("body").dir(Direction::Ltr).w_full();
     body = if b.stretch_body { body.items_stretch() } else { body.items_start() };
     if surface.line_numbers {
@@ -709,10 +720,14 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             },
             surface.on_gutter_press.as_ref(),
             b.editor_select,
+            b.gutter_overlays,
             b.disabled,
         ));
     }
     body = body.child(code_slot);
+    if let Some((hit, sk, cb)) = line_hover {
+        body = super::rooms::attach_line_hover(body, hit, b.pad_y, sk, cb);
+    }
 
     wrap_scroll_content(
         body,

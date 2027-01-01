@@ -93,6 +93,7 @@ pub fn scope_is_tileable(
             && c.mask.is_none()
             && c.motion_blur.is_none()
             && c.drop_shadow.is_none()
+            && c.render_effect.is_none()
             && c.scroll_fade_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
@@ -623,6 +624,9 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     },
                 );
                 quad.fade = l.fade;
+                if !crate::layers_core::policy::is_sdr_8bit(tile.target.texture.format()) {
+                    quad = quad.with_layer_dither(l.dither);
+                }
                 fx.slabs.write_quad_cached(
                     tile.target.slab_slot.index(),
                     &quad,

@@ -85,14 +85,14 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, link_cursor, helps, on_link_hover, on_link_focus, on_hover_offset, advance_in,
+        positioned, link_cursor, helps, span_hovers, on_link_hover, on_link_focus, on_hover_offset, word_at, advance_in,
         caret, caret_style, selection_style, rings,
-        hanging_indent, line_layouts, middle_truncate, middle_truncate_options, strikes, double_strikes,
+        hanging_indent, line_layouts, middle_truncate, middle_truncate_options, ellipsis, ellipsis_el, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
-        font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        font_features, line_height_mode, word_break, wrap_trailing_spaces, text_wrap, text_box_trim, text_box_edge, word_spacing, font_width, font_synthesis, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         line_fills, blocks, soft_breaks, pills, pill_colors, rich_style,
-        text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit, grid_cell_extras,
+        text_stroke, text_shadows, text_stroke_ranges, text_shadow_ranges, code_block_style, text_gradient, text_path, copy_edit, grid_cell_extras,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
     opt_box_eq(&a.source, source)
@@ -107,9 +107,11 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.link_cursor == *link_cursor
         && a.helps.len() == helps.len()
         && a.helps.iter().zip(helps).all(|(x, y)| same_text_help(x, y))
+        && a.span_hovers == *span_hovers
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.on_link_focus.is_some() == on_link_focus.is_some()
         && a.on_hover_offset.is_some() == on_hover_offset.is_some()
+        && a.word_at.is_some() == word_at.is_some()
         && a.caret == *caret
         && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection_style == *selection_style
@@ -119,6 +121,8 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
         && a.middle_truncate == *middle_truncate
         && opt_box_eq(&a.middle_truncate_options, middle_truncate_options)
+        && a.ellipsis == *ellipsis
+        && a.ellipsis_el == *ellipsis_el
         && a.strikes == *strikes
         && a.double_strikes == *double_strikes
         && a.double_underlines == *double_underlines
@@ -133,6 +137,14 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.source_a11y_replacements == *source_a11y_replacements
         && a.font_features == *font_features
         && a.line_height_mode == *line_height_mode
+        && a.word_break == *word_break
+        && a.wrap_trailing_spaces == *wrap_trailing_spaces
+        && a.text_wrap == *text_wrap
+        && a.text_box_trim == *text_box_trim
+        && a.text_box_edge == *text_box_edge
+        && a.word_spacing.to_bits() == word_spacing.to_bits()
+        && a.font_width.ratio().to_bits() == font_width.ratio().to_bits()
+        && a.font_synthesis == *font_synthesis
         && a.text_columns.hash_bits() == text_columns.hash_bits()
         && a.inline_boxes == *inline_boxes
         && a.inline_anchors == *inline_anchors
@@ -147,6 +159,8 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.rich_style == *rich_style
         && a.text_stroke == *text_stroke
         && a.text_shadows == *text_shadows
+        && a.text_stroke_ranges == *text_stroke_ranges
+        && a.text_shadow_ranges == *text_shadow_ranges
         && a.code_block_style == *code_block_style
         && opt_box_eq(&a.text_gradient, text_gradient)
         && match (&a.text_path, text_path) {

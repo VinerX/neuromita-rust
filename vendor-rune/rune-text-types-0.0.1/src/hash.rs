@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::{
     CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle,
+    TextBoxEdge, TextBoxTrim, WordBreak,
 };
 use rune_core::tok::{OpticalSize, TextStyle};
 
@@ -466,6 +467,63 @@ pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 {
     }
     let mut h = KeyHasher::default();
     (key, 0x6c69_6e65_686d_6f64u64, mode as u8).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes a non-default [`WordBreak`] into a [`shape_key`]. Returns `key` unchanged when
+/// `mode` is [`WordBreak::Normal`], keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_word_break(key: u64, mode: WordBreak) -> u64 {
+    if mode == WordBreak::Normal {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x776f_7264_6272_6b01u64, mode as u8).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes `wrap_trailing_spaces` into a [`shape_key`]. Returns `key` unchanged when `false`,
+/// keeping default text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_wrap_trailing_spaces(key: u64, enabled: bool) -> u64 {
+    if !enabled {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x7772_6170_7473_7063u64).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes a non-default [`TextBoxTrim`] and [`TextBoxEdge`] into a [`shape_key`]. Returns `key`
+/// unchanged when `trim` is [`TextBoxTrim::None`], keeping untrimmed text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_text_box_trim(key: u64, trim: TextBoxTrim, edge: TextBoxEdge) -> u64 {
+    if trim == TextBoxTrim::None {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    let tag = (trim as u8) | ((edge.over as u8) << 2) | ((edge.under as u8) << 4);
+    (key, 0x7462_6f78_7472_696du64, tag).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes non-default element word spacing, font width, and font-synthesis policy into a
+/// [`shape_key`]. Returns `key` unchanged when all three match their defaults, keeping plain text
+/// keys bit-identical.
+#[doc(hidden)]
+pub fn mix_font_extras(
+    key: u64,
+    word_spacing: f32,
+    font_width: crate::FontWidth,
+    font_synthesis: crate::FontSynthesis,
+) -> u64 {
+    if word_spacing == 0.0 && font_width == crate::FontWidth::NORMAL && font_synthesis.is_all() {
+        return key;
+    }
+    let ws_bits = if word_spacing == 0.0 { 0u32 } else { word_spacing.to_bits() };
+    let mut h = KeyHasher::default();
+    (key, 0x666f_6e74_6578_7401u64, ws_bits, font_width.ratio().to_bits(), font_synthesis.bits())
+        .hash(&mut h);
     h.finish()
 }
 

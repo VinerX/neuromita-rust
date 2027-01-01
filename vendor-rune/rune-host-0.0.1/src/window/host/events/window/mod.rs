@@ -350,6 +350,7 @@ impl Host {
         }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
+            if occluded { self.revoke_stall_present(); }
             if self.dispatch_window_event_hook(event_loop, &event) {
                 return;
             }
@@ -364,7 +365,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             let was_shrunk = !occluded
                 && self.life.shown()
-                && self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
+                && (self.hidden_surface.is_detached() || self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk));
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
                 let was_covered = self.life.covered();
                 let rest_before = self.rest;
@@ -477,7 +478,7 @@ impl Host {
                 ..
             } => self.on_keyboard_input(event_loop, event),
             WindowEvent::Ime(ime) => self.on_ime(event_loop, ime),
-            WindowEvent::MouseWheel { delta, phase, source, .. } => self.on_wheel(delta, phase, source),
+            WindowEvent::MouseWheel { delta, phase, source, inverted, momentum, .. } => self.on_wheel(delta, phase, source, inverted, momentum),
             WindowEvent::PinchGesture { delta, phase, .. } => self.on_pinch(delta, phase),
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
@@ -808,18 +809,24 @@ mod tests {
     fn macos_stale_system_cover_probe_matches_user_input_only() {
         let dev = DeviceId::dummy();
         let probes = [
-            WindowEvent::CursorMoved { device_id: dev, position: PhysicalPosition::new(1.0, 2.0) },
+            WindowEvent::CursorMoved { device_id: dev, position: PhysicalPosition::new(1.0, 2.0), time: None },
             WindowEvent::CursorEntered { device_id: dev },
             WindowEvent::MouseInput {
                 device_id: dev,
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
+                time: None,
             },
             WindowEvent::MouseWheel {
                 device_id: dev,
                 delta: MouseScrollDelta::LineDelta(0.0, 1.0),
                 phase: TouchPhase::Moved,
                 source: MouseScrollSource::Unknown,
+                inverted: None,
+                momentum: None,
+                may_begin: None,
+                momentum_follows: None,
+                time: None,
             },
             WindowEvent::PinchGesture { device_id: dev, delta: 0.1, phase: TouchPhase::Moved },
             WindowEvent::RotationGesture { device_id: dev, delta: 1.0, phase: TouchPhase::Moved },

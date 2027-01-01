@@ -625,7 +625,7 @@ fn video_dxbc_is_fresh() {
 #[test]
 fn renderers_load_the_precompiled_uber_shader() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    assert!(super::uber(&gpu.device, |_| ()).is_some(), "a DX12 device takes the uber bytecode");
+    assert_eq!(super::uber(&gpu.device, |_| ()).is_some(), !super::skips_precompiled_uber(&gpu.device), "hardware DX12 takes uber bytecode; WARP skips it");
     for (at, spec) in crate::render::variant::DXBC_PINNED.iter().enumerate() {
         if super::fragment_pinned(at).unwrap_or(&[]).is_empty() {
             assert!(!super::PINNED_FRESH[at], "absent pinned {} must not be fresh", spec.tag);
@@ -814,8 +814,8 @@ fn layer_effect_dxbc_loads_and_respects_disable_toggle() {
 #[test]
 fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
     use crate::render::variant::{
-        DXBC_PINNED, PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE,
-        PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST,
+        DXBC_PINNED, PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_GRADIENT, PINNED_SLOT_IMAGE,
+        PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_LAYER, PINNED_SLOT_LAYER_OPAQUE, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST,
         PINNED_SLOT_RECT_OPAQUE, PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
     };
 
@@ -849,7 +849,7 @@ fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
     for non_dxbc_slot in [
         PINNED_SLOT_IMAGE_FAST,
         PINNED_SLOT_RECT_OPAQUE,
-        PINNED_SLOT_RECT_FAST,
+        PINNED_SLOT_RECT_FAST, PINNED_SLOT_LAYER_OPAQUE, PINNED_SLOT_GRADIENT,
         PINNED_SLOTS,
     ] {
         assert_eq!(super::pinned_spec_index(non_dxbc_slot), None, "slot {non_dxbc_slot} must not map to DXBC");

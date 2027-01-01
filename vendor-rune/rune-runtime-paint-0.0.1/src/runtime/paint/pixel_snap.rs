@@ -25,7 +25,8 @@
 //! While the layer moves (a zoom, a pinch, a spring), its content draws at its exact sub-pixel
 //! edges, except that each box lets go of its resting correction over the first pixel that box
 //! moves, so content at the pivot stays put. Once the layer holds still the correction to the
-//! grid eases in over [`SETTLE`], so a zoom ends with no pop. Nothing depends on where a box
+//! grid eases in over [`SETTLE`], so a zoom ends with no pop (or lands at once when cached or
+//! inside an actively moving scroller, avoiding full-page repaints while scrolling). Nothing depends on where a box
 //! sits against the pivot: whether the layer moves is how far it moves points of the window,
 //! and how near its scale is to 1 is one value for the whole layer, how far the scale moves the
 //! layer's edges or points of the window. Two layers that draw a point in the same place snap it alike, wherever each
@@ -234,6 +235,10 @@ impl RigidSnap {
     #[doc(hidden)] pub layers: HashMap<NodeId, Layer>,
     /// Per-scroll-viewport / growth-stack continuous rigid-translation glide tracks.
     rigid_tracks: HashMap<NodeId, rigid::RigidTrack>,
+    /// Start-of-frame snapshot of `rigid_tracks` captured in [`Self::begin_frame`] so same-frame
+    /// fallback retries ([`Self::reset_pass`]) re-evaluate rigid movement from the prior frame
+    /// instead of seeing zero delta against the aborted pass.
+    rigid_frame_start: Vec<(NodeId, rigid::RigidTrack)>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     #[doc(hidden)] pub now: Vec<LayerSnap>,
     /// Previous paint pass's layers, to confirm a settled layer snapped identically (`layer_steady`).
@@ -281,15 +286,21 @@ impl Glides {
         if self.rigid_tracks.len() > 64 {
             self.rigid_tracks.retain(|_, r| frame.wrapping_sub(r.seen) < KEEP);
         }
+        self.rigid_frame_start.clear();
+        if !self.rigid_tracks.is_empty() {
+            self.rigid_frame_start.extend(self.rigid_tracks.iter().map(|(&id, &tr)| (id, tr)));
+        }
     }
 
-    /// Resets per-pass layer scratch before a same-frame fresh fallback paint retry without
-    /// advancing `frame`, pruning glide tracks, or clearing `snapped_y_this_frame` (so a retry
-    /// still observes scrollports that snapped on this frame).
+    /// Resets per-pass layer scratch and restores `rigid_tracks` to their start-of-frame snapshot
+    /// before a same-frame fresh fallback paint retry without advancing `frame`, pruning glide
+    /// tracks, or clearing `snapped_y_this_frame` (so a retry re-evaluates rigid scroll and growth
+    /// movement identically while still observing scrollports that snapped on this frame).
     #[inline]
     #[doc(hidden)] pub fn reset_pass(&mut self) {
         self.now.clear();
         self.easing = false;
+        self.restore_rigid_pass();
     }
 
     #[doc(hidden)] pub fn rest(&mut self, tree: &crate::runtime::types::TreeState) {
@@ -297,9 +308,11 @@ impl Glides {
         self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
         self.layers.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.rigid_tracks.retain(|&id, _| tree.slot_of_id(id).is_some());
+        self.rigid_frame_start.clear();
         crate::runtime::rest::shrink_map(&mut self.glides, 16);
         crate::runtime::rest::shrink_map(&mut self.layers, 16);
         crate::runtime::rest::shrink_map(&mut self.rigid_tracks, 16);
+        crate::runtime::rest::shrink_vec(&mut self.rigid_frame_start, self.rigid_tracks.len().max(16));
         crate::runtime::rest::shrink_vec(&mut self.now, 16);
         crate::runtime::rest::shrink_vec(&mut self.prev_now, 16);
     }
@@ -389,6 +402,32 @@ impl Glides {
         layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map_or([0.0; 2], |l| [l.rigid[0], l.shift[0]])
     }
 
+    /// XOR mask for `layer`'s current vertical `[rigid[1], shift[1]]` (`0` when unlayered).
+    #[inline(always)]
+    #[doc(hidden)] pub fn layer_snap_y_mix(&self, layer: u32) -> u64 {
+        layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map_or(0, LayerSnap::y_mix)
+    }
+
+    /// XOR mask for `layer`'s previous-frame vertical `[rigid[1], shift[1]]` (`0` when unlayered).
+    #[inline(always)]
+    #[doc(hidden)] pub fn prev_layer_snap_y_mix(&self, layer: u32) -> u64 {
+        layer.checked_sub(1).and_then(|i| self.prev_now.get(i as usize)).map_or(0, LayerSnap::y_mix)
+    }
+
+    /// True when `layer`'s vertical `[rigid[1], shift[1]]` matches the previous frame bit-for-bit.
+    #[inline(always)]
+    #[doc(hidden)] pub fn layer_snap_y_eq(&self, layer: u32) -> bool {
+        let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return true };
+        match (self.now.get(idx), self.prev_now.get(idx)) {
+            (Some(cur), Some(prev)) => {
+                cur.rigid[1].to_bits() == prev.rigid[1].to_bits()
+                    && cur.shift[1].to_bits() == prev.shift[1].to_bits()
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Settled on both frames with identical non-X snap state and rigid X either steady or shifted by `ddx_px`.
     #[inline]
     #[doc(hidden)] pub fn layer_horizontal_shift_ok(&self, layer: u32, ddx_px: f32) -> bool {
@@ -396,6 +435,17 @@ impl Glides {
         let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return false };
         match (self.now.get(idx), self.prev_now.get(idx)) {
             (Some(cur), Some(prev)) => cur.horizontal_shift_ok(prev, ddx_px),
+            _ => false,
+        }
+    }
+
+    /// Settled on both frames with identical non-Y snap state and vertical rigid shift matching `shift_y`.
+    #[inline]
+    #[doc(hidden)] pub fn layer_vertical_shift_ok(&self, layer: u32, old_ry: f32, new_ry: f32, shift_y: f32) -> bool {
+        if !shift_y.is_finite() || shift_y != shift_y.trunc() { return false; }
+        let Some(idx) = layer.checked_sub(1).map(|i| i as usize) else { return false };
+        match (self.now.get(idx), self.prev_now.get(idx)) {
+            (Some(cur), Some(prev)) => cur.vertical_shift_ok(prev, old_ry, new_ry, shift_y),
             _ => false,
         }
     }
@@ -435,28 +485,30 @@ impl Glides {
         self.easing
     }
 
-    /// Node `id` has its own scale and heads a layer: `r` is its drawn rect and `unscaled` the
-    /// same rect before the scales on it and above it (device px edges), and `rigid` its rigid
-    /// translation (device px). `cached` content snaps without easing, as its raster isn't
-    /// redrawn while the correction eases. The returned index goes in `Inherit::layer`.
     /// Vertical rigid translation (device px) recorded when `layer` opened, if any.
     #[inline]
     #[doc(hidden)] pub fn layer_rigid_y(&self, layer: u32) -> Option<f32> {
         layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map(|l| l.rigid[1])
     }
 
+    /// Node `id` has its own scale and heads a layer: `r` is its drawn rect and `unscaled` the
+    /// same rect before the scales on it and above it (device px edges), and `rigid` its rigid
+    /// translation (device px). When `instant` is true (cached content, whose raster isn't redrawn
+    /// while easing, or a layer inside an actively moving scroller), a layer that holds still
+    /// lands on the grid at once instead of easing over [`SETTLE`]. The returned index goes in
+    /// `Inherit::layer`.
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-    #[doc(hidden)] pub fn layer(&mut self, id: NodeId, pose: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
-        self.layer_with_shift(id, pose, rigid, [round(rigid[0]), round(rigid[1])], shift_int_y, cached)
+    #[doc(hidden)] pub fn layer(&mut self, id: NodeId, pose: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift_int_y: i64, instant: bool) -> u32 {
+        self.layer_with_shift(id, pose, rigid, [round(rigid[0]), round(rigid[1])], shift_int_y, instant)
     }
 
-    #[doc(hidden)] pub fn layer_with_shift(&mut self, id: NodeId, (r, unscaled, sc): ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
+    #[doc(hidden)] pub fn layer_with_shift(&mut self, id: NodeId, (r, unscaled, sc): ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift: [f32; 2], shift_int_y: i64, instant: bool) -> u32 {
         let shift_y = shift_int_y as f64;
         let cur = LayerPose { rect: [r[0] - rigid[0], (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32, r[2] - rigid[0], (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32], sc };
         let (t, frame, size) = (self.t, self.frame, self.size);
         let l = self.layers.entry(id).or_insert(Layer { pose: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
         let eased = |since: f64| {
-            let x = if cached { 1.0 } else { ((t - since) / SETTLE).clamp(0.0, 1.0) as f32 };
+            let x = ((t - since) / SETTLE).clamp(0.0, 1.0) as f32;
             x * x * (3.0 - 2.0 * x)
         };
         let to;
@@ -485,10 +537,14 @@ impl Glides {
                 LayerPhase::Moving { last } => last,
                 LayerPhase::Rest { since } => since,
             };
-            l.phase = LayerPhase::Rest { since };
-            to = eased(since);
+            to = if instant { 1.0 } else { eased(since) };
             if to == 1.0 {
+                // Pin `since` so a later frame with `instant == false` (such as a surrounding
+                // scroller stopping before `SETTLE` elapses) stays snapped instead of rewinding.
+                l.phase = LayerPhase::Rest { since: f64::NEG_INFINITY };
                 l.outs = [(cur, 0.0); 2];
+            } else {
+                l.phase = LayerPhase::Rest { since };
             }
         }
         l.seen = frame;

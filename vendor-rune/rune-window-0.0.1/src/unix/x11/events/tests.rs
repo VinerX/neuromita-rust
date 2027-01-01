@@ -1,18 +1,24 @@
 use std::collections::VecDeque;
 
 use rune_core::FxHashSet;
-use rune_x11::{CURRENT_TIME, Event as XrbEvent, xinput::Fp3232, xkb, xproto};
+use rune_x11::{
+    CURRENT_TIME, Event as XrbEvent,
+    xinput::{self, Fp3232},
+    xkb, xproto,
+};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
-use crate::event::{ElementState, Modifiers, WindowEvent};
+use crate::event::{ElementState, Ime, Modifiers, WindowEvent};
 use crate::keyboard::{Key, ModifiersState, NamedKey};
 use crate::unix::xkb::{KeyboardContext, XkbContext, xkb_state_component};
 use crate::unix::x11::connection::xkb_select_events_masks;
 use crate::unix::x11::event_loop::pop_next_xcb_event;
 use crate::unix::x11::hints::{adjust_size_for_dpi, cast_size_to_hint, dpi_normal_hints};
-use crate::unix::x11::input::{DeviceValuators, ScrollAxis, ValuatorInfo};
+use crate::unix::x11::input::{
+    DeviceValuators, ScrollAxis, ValuatorInfo, should_refresh_on_device_changed,
+};
 use crate::unix::x11::make_window_id;
-use crate::unix::x11::xim::x11_key_state_from_xlib;
+use crate::unix::x11::xim::{ImeEvent, x11_key_state_from_xlib};
 use crate::unix::x11::monitor::{
     MAX_X11_SCALE_FACTOR, calc_dpi_factor, is_valid_x11_scale_factor,
 };
@@ -26,7 +32,7 @@ use super::input::{
 };
 use super::{
     PendingDndRequest, dispatch_xim_replayed_key, is_keyboard_mapping_notify,
-    is_keymap_reload_event, matches_pending_dnd_request,
+    is_keymap_reload_event, matches_pending_dnd_request, translate_ime_event,
 };
 
 fn fp(integral: i32) -> Fp3232 {
@@ -108,6 +114,99 @@ fn xi2_valuator_decoders_handle_word_indices_past_2048_without_overflow_or_alias
     });
     assert_eq!(delta_short, (0.0, -5.0));
     assert_eq!(truncated, [(1, -5.0)]);
+}
+
+fn xi_scroll_device(
+    deviceid: u16,
+    val_num: u16,
+    increment: i32,
+    value: Option<i32>,
+    valuator_first: bool,
+) -> xinput::XIDeviceInfo {
+    let scroll = xinput::DeviceClass {
+        type_: 3,
+        sourceid: deviceid,
+        data: xinput::DeviceClassData::Scroll(xinput::ScrollClass {
+            number: val_num,
+            scroll_type: xinput::ScrollType::VERTICAL,
+            flags: 0,
+            increment: fp(increment),
+        }),
+    };
+    let valuator = value.map(|v| xinput::DeviceClass {
+        type_: 2,
+        sourceid: deviceid,
+        data: xinput::DeviceClassData::Valuator(xinput::ValuatorClass {
+            number: val_num,
+            value: fp(v),
+            mode: 0,
+        }),
+    });
+    let mut classes = Vec::new();
+    if valuator_first {
+        classes.extend(valuator);
+        classes.push(scroll);
+    } else {
+        classes.push(scroll);
+        classes.extend(valuator);
+    }
+    xinput::XIDeviceInfo {
+        deviceid,
+        type_: 3, // XISlavePointer
+        attachment: 2,
+        enabled: true,
+        name: b"wheel".to_vec(),
+        classes,
+    }
+}
+
+#[test]
+fn xi2_scroll_valuators_keep_first_step_across_slave_switch_and_reenter() {
+    let mut valuators = DeviceValuators::default();
+    // Seed regardless of whether ValuatorClass precedes or follows ScrollClass.
+    let candidates = valuators.apply_device_infos(&[
+        xi_scroll_device(10, 3, 15, Some(100), true),
+        xi_scroll_device(11, 2, 10, Some(50), false),
+        xi_scroll_device(12, 3, 15, None, true),
+    ]);
+    assert_eq!(candidates, vec![(10, false), (11, false), (12, false)]);
+    assert_eq!(valuators.scroll[&(10, 3)].last_value, Some(100.0));
+    assert_eq!(valuators.scroll[&(11, 2)].last_value, Some(50.0));
+    assert_eq!(valuators.scroll[&(12, 3)].last_value, None);
+
+    // First wheel step right after initial refresh is emitted immediately.
+    let mask = [1u32 << 3];
+    assert_eq!(decode_xi_scroll_valuators(10, &mask, &[fp(115)], &mut valuators), (0.0, -1.0));
+
+    // Switching between pointer (6) and wheel (10) slaves must not trigger a refresh that drops
+    // or races the wheel slave's baseline; real capability changes still refresh.
+    let slave_switch = xinput::DeviceChangedEvent {
+        sequence: 1,
+        deviceid: 2,
+        time: 10,
+        sourceid: 10,
+        reason: xinput::ChangeReason::SLAVE_SWITCH,
+    };
+    let device_change = xinput::DeviceChangedEvent {
+        reason: xinput::ChangeReason::DEVICE_CHANGE,
+        ..slave_switch
+    };
+    assert!(!should_refresh_on_device_changed(&slave_switch));
+    assert!(should_refresh_on_device_changed(&device_change));
+    assert_eq!(decode_xi_scroll_valuators(10, &mask, &[fp(130)], &mut valuators), (0.0, -1.0));
+
+    // Pointer leaves, user scrolls wheel slave 10 outside the window (130 -> 490), then re-enters.
+    // Re-seeding updates slave 10 without jumping, and clears slave 11 when absent from the reply.
+    valuators.apply_baseline_sync(Some(&[xi_scroll_device(10, 3, 15, Some(490), true)]));
+    assert_eq!(valuators.scroll[&(10, 3)].last_value, Some(490.0));
+    assert_eq!(valuators.scroll[&(11, 2)].last_value, None);
+    assert_eq!(decode_xi_scroll_valuators(10, &mask, &[fp(505)], &mut valuators), (0.0, -1.0));
+
+    // A failed XIQueryDevice on enter clears baselines instead of keeping stale positions.
+    valuators.apply_baseline_sync(None);
+    assert_eq!(valuators.scroll[&(10, 3)].last_value, None);
+    assert_eq!(decode_xi_scroll_valuators(10, &mask, &[fp(900)], &mut valuators), (0.0, 0.0));
+    assert_eq!(decode_xi_scroll_valuators(10, &mask, &[fp(915)], &mut valuators), (0.0, -1.0));
 }
 
 #[test]
@@ -782,4 +881,50 @@ fn xim_replayed_key_preserves_event_modifier_state_after_xkb_clears() {
     composing.insert(WIN);
     dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true, 0x15, |w, ev| evs.push((w, ev)));
     assert!(evs.is_empty());
+
+    // `stamp_key_time` records non-zero X11 timestamps, skips `CurrentTime` (0), and leaves
+    // bracketing `ModifiersChanged` events untouched.
+    composing.remove(&WIN);
+    for (raw, expected) in [(42_u32, Some(std::time::Duration::from_millis(42))), (0_u32, None)] {
+        evs.clear();
+        dispatch_xim_replayed_key(
+            &mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, true, SHIFT,
+            |w, ev| evs.push((w, super::input::stamp_key_time(ev, raw))),
+        );
+        assert!(evs.iter().any(|(_, ev)| matches!(ev, WindowEvent::ModifiersChanged(_))));
+        assert!(evs.iter().any(|(_, ev)| matches!(ev, WindowEvent::KeyboardInput { time, .. } if *time == expected)));
+        dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, false, 0, |_, _| {});
+    }
+}
+
+#[test]
+fn translate_ime_event_keeps_next_preedit_after_commit_without_restart() {
+    const WIN: u32 = 0x42;
+    let mut composing = FxHashSet::default();
+
+    let start = translate_ime_event(&mut composing, WIN, ImeEvent::Start, true, true);
+    assert!(matches!(start, Some(WindowEvent::Ime(Ime::Preedit(ref s, Some((0, 0))))) if s.is_empty()));
+    assert!(composing.contains(&WIN));
+
+    let first = translate_ime_event(&mut composing, WIN, ImeEvent::Update("간".into(), 3), true, true);
+    assert!(matches!(first, Some(WindowEvent::Ime(Ime::Preedit(ref s, Some((3, 3))))) if s == "간"));
+
+    // Simulate `XimDrainedEvent::Commit` clearing `composing_windows` while the IM keeps its
+    // preedit callback session open and immediately draws the next Hangul syllable.
+    composing.remove(&WIN);
+    assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update(String::new(), 0), true, true).is_none());
+    assert!(!composing.contains(&WIN));
+
+    let next = translate_ime_event(&mut composing, WIN, ImeEvent::Update("나".into(), 3), true, true);
+    assert!(matches!(next, Some(WindowEvent::Ime(Ime::Preedit(ref s, Some((3, 3))))) if s == "나"));
+    assert!(composing.contains(&WIN));
+
+    let end = translate_ime_event(&mut composing, WIN, ImeEvent::End, true, true);
+    assert!(matches!(end, Some(WindowEvent::Ime(Ime::Preedit(ref s, None))) if s.is_empty()));
+    assert!(!composing.contains(&WIN));
+
+    // Stale-generation or inactive updates must never reopen composition.
+    assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), false, true).is_none());
+    assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), true, false).is_none());
+    assert!(!composing.contains(&WIN));
 }

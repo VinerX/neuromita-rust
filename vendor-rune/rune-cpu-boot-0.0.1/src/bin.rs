@@ -98,6 +98,8 @@ struct OpenLayer {
     limit: [f32; 4],
     cache: bool,
     turn: Option<([f32; 2], [f32; 2])>,
+    xform: Option<rune_paint::LayerTransform>,
+    fx_pad: [f32; 4],
     free: bool,
     frame: [f32; 4],
     sp_off: [f32; 2],
@@ -145,6 +147,8 @@ pub struct Layer {
     pub cache_ref: Option<CacheRef>,
     /// Whether this isolated `Show::Render` layer contains a `Kind::Effect` when `scene.cpu_effects`.
     pub cpu_effect: bool,
+    /// Composite dithering requirement accumulated from this layer's contents.
+    pub dither: rune_paint::dither::LayerDither,
 }
 
 /// A layer turned a multiple of 90° (`Instance::turned`).
@@ -158,8 +162,11 @@ pub struct Turn {
     pub target: [i32; 4],
     /// Window-space `SpatialNode::offset` applied when compositing this offscreen layer.
     pub(crate) offset: [f32; 2],
-    /// `true` when prerendered solely for a non-zero spatial offset (`border[1] == 0.0`).
+    /// `true` when prerendered solely for a non-zero spatial offset or software layer effect.
     pub(crate) unrotated: bool,
+    /// General transform (non-90° rotation, 2×3 affine, or 3×3 perspective) when `software_effects`
+    /// is enabled.
+    pub(crate) xform: Option<rune_paint::LayerTransform>,
 }
 
 /// `Renderer::prepare_layers`' planning walk, for the layers this painter draws (no blur, turns
@@ -183,31 +190,36 @@ fn plan_layers_into(
     plans: &mut Vec<Layer>, scope: &mut FxHashMap<u32, u32>, open: &mut Vec<OpenLayer>,
 ) {
     let mut marks = Vec::new();
-    plan_layers_inner(instances, &[SpatialNode::IDENTITY], viewport, plans, open, &mut marks);
+    plan_layers_inner(instances, &[SpatialNode::IDENTITY], viewport, crate::software_fx::SoftwareFx::default(), 0, plans, open, &mut marks);
     scope.clear();
     scope.extend(marks);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn plan_layers_inner(
     instances: &[Instance], spatial_nodes: &[SpatialNode], viewport: (u32, u32),
+    sw_fx: crate::software_fx::SoftwareFx<'_>, root_offset: u32,
     plans: &mut Vec<Layer>, open: &mut Vec<OpenLayer>, marks: &mut Vec<(u32, u32)>,
 ) {
     plans.clear();
     open.clear();
     marks.clear();
-    let mut state = cold::PlanState { spatial_nodes, viewport, plans, open, marks };
+    let mut state = cold::PlanState { spatial_nodes, viewport, sw_fx, root_offset, plans, open, marks };
     for (index, i) in instances.iter().enumerate() {
         match i.kind() {
             Some(Kind::Layer) => cold::open_layer(&mut state, index, i),
             Some(Kind::LayerEnd) => cold::close_layer(&mut state, index),
-            _ => if let Some(o) = state.open.last_mut() && !o.cache {
-                let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
-                    bounds::spatial_layer_bounds(state.spatial_nodes, i)
-                } else {
-                    i.layer_bounds_non_scope()
-                };
-                cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+            _ => if let Some(o) = state.open.last_mut() {
+                state.plans[o.at].dither = state.plans[o.at].dither.union(rune_paint::dither::LayerDither::of_instance(i));
+                if !o.cache {
+                    let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
+                        bounds::spatial_layer_bounds(state.spatial_nodes, i)
+                    } else {
+                        i.layer_bounds_non_scope()
+                    };
+                    cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+                }
             },
         }
     }
@@ -275,7 +287,7 @@ impl Bins {
         let tiles = (cols * rows) as usize;
         self.cols = cols;
         self.rows = rows;
-        plan_layers_inner(scene.instances, scene.spatial_nodes, (w, h), &mut self.layers, &mut scratch.open, &mut self.scope.0);
+        plan_layers_inner(scene.instances, scene.spatial_nodes, (w, h), scene.sw_fx, scene.root_index_offset, &mut self.layers, &mut scratch.open, &mut self.scope.0);
         if scene.has_active_spatial_nodes() {
             self.inline_cutouts.clear();
         } else {
@@ -350,6 +362,7 @@ impl Bins {
         scratch.first.clear();
         scratch.first.resize(tiles, 0);
         for &n_u32 in &scratch.full_tile {
+            if scene.sw_fx.root_additive || scene.instance_blend_at(n_u32).is_some() { continue; }
             let n = n_u32 as usize;
             let i = &scene.instances[n];
             if i.spatial_id() != 0 { continue; }
@@ -530,9 +543,8 @@ pub(super) fn intersect(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     (a.0.max(b.0), a.1.min(b.1))
 }
 
-/// Where on row `y` the clip is whole (`clip_alpha` is 1).
-pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
-    if clip.has_spatial() { return EMPTY; }
+/// Where on row `y` a local (spatial-free) clip is whole (`clip_alpha` is 1).
+fn local_clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     let c = clip.rect;
     if !(c[2] > c[0] && c[3] > c[1]) { return EMPTY; }
     let inset = clip.inset();
@@ -544,32 +556,64 @@ pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
     }
 }
 
+/// Where on row `y` the clip is whole (`clip_alpha` is 1), including any spatial node clip/fade
+/// chain and cumulative opacity.
+pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
+    let mut span = local_clip_span(clip, y);
+    let Some((len, opacity)) = clip.spatial_len_opacity() else { return span; };
+    if opacity != 1.0 { return EMPTY; }
+    for k in 0..len {
+        span = intersect(span, local_clip_span(&clip.spatial_factor(k), y));
+    }
+    span
+}
+
+/// Horizontal pixel-centre span on row `y` for a spatial-free clip where `clip.alpha([px, y])`
+/// is constant across `x`.
+fn local_clip_row_span(clip: &Clip, y: f32) -> (f32, f32) {
+    let c = clip.rect;
+    if !(c[2] > c[0] && c[3] > c[1]) {
+        return EMPTY;
+    }
+    let inset = clip.inset();
+    let edges = (c[0] + inset[0], c[2] - inset[2]);
+    match clip.radii {
+        None => edges,
+        Some(_) if (c[2] - c[0]) > 4_194_304.0 || (c[3] - c[1]) > 4_194_304.0 => EMPTY,
+        Some(radii) => intersect(edges, Solid { edges: c, radii, inset: 0.5 }.span(y)),
+    }
+}
+
 /// Horizontal pixel-centre span on row `y` where `clip.alpha([px, y])` is constant across `x`,
 /// paired with that constant row alpha (`1.0` when `y` is past top/bottom insets).
 ///
 /// Outside the horizontal interior or for an empty clip, returns `EMPTY`. For non-rounded clips
 /// the horizontal interior span `(c[0] + inset[0], c[2] - inset[2])` stays valid across every row
-/// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`).
+/// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`). Spatial
+/// node clip/fade chains intersect their per-node spans and multiply into `row_alpha`.
 #[inline]
 pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
-    if clip.has_spatial() { return (EMPTY, 0.0); }
-    let c = clip.rect;
-    if !(c[2] > c[0] && c[3] > c[1]) {
+    let mut span = local_clip_row_span(clip, y);
+    let Some((len, opacity)) = clip.spatial_len_opacity() else {
+        let c = clip.rect;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return (EMPTY, 0.0);
+        }
+        let inset = clip.inset();
+        let row_alpha = if y >= c[1] + inset[1] && y <= c[3] - inset[3] {
+            1.0
+        } else {
+            clip.vertical_alpha(y)
+        };
+        return (span, row_alpha);
+    };
+    if !(opacity > 0.0 && opacity <= 1.0) {
         return (EMPTY, 0.0);
     }
-    let inset = clip.inset();
-    let row_alpha = if y >= c[1] + inset[1] && y <= c[3] - inset[3] {
-        1.0
-    } else {
-        clip.vertical_alpha(y)
-    };
-    let edges = (c[0] + inset[0], c[2] - inset[2]);
-    let span = match clip.radii {
-        None => edges,
-        Some(_) if (c[2] - c[0]) > 4_194_304.0 || (c[3] - c[1]) > 4_194_304.0 => EMPTY,
-        Some(radii) => intersect(edges, Solid { edges: c, radii, inset: 0.5 }.span(y)),
-    };
-    (span, row_alpha)
+    for k in 0..len {
+        span = intersect(span, local_clip_row_span(&clip.spatial_factor(k), y));
+    }
+    (span, clip.vertical_alpha(y))
 }
 
 /// The region a box kind paints in one colour, if it's opaque there: the interior of a

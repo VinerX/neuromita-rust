@@ -505,3 +505,52 @@ fn badge_builder_suppresses_empty_serializes_json_and_formats_fallback() {
     assert!(matches!(format_title_with_badge("prod-db", Some("")), Cow::Borrowed("prod-db")));
     assert_eq!(format_title_with_badge("prod-db", Some("offline")), "prod-db (offline)");
 }
+
+#[test]
+fn popup_item_shortcut_hint_is_independent_and_serializes_when_nonempty() {
+    let sc: crate::Shortcut = "ctrl+shift+p".parse().unwrap();
+    let both = PopupItem::new("pal", "Command Palette")
+        .shortcut_hint("Ctrl+Shift+P / F1")
+        .key_equivalent(sc.clone());
+    assert_eq!(both.shortcut_hint_text(), Some("Ctrl+Shift+P / F1"));
+    assert_eq!(both.key_equivalent_shortcut(), Some(&sc));
+
+    let cleared = both.clone().shortcut_hint("");
+    assert_eq!(cleared.shortcut_hint_text(), None);
+    assert_eq!(cleared.key_equivalent_shortcut(), Some(&sc));
+
+    let json = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("empty", "Empty").shortcut_hint(""))
+        .item(both)
+        .to_json();
+    let items = json["items"].as_array().expect("items array");
+    assert_eq!(items[0].get("shortcutHint"), None);
+    assert_eq!(items[1].get("shortcutHint"), None);
+    assert_eq!(items[2]["shortcutHint"], "Ctrl+Shift+P / F1");
+    assert!(items[2]["keyEquivalent"].is_string());
+}
+
+#[test]
+fn popup_submenu_and_native_menu_item_badges_normalize_and_serialize() {
+    let sub = PopupMenu::new()
+        .badge("offline")
+        .item(PopupItem::new("reconnect", "Reconnect"));
+    assert_eq!(sub.badge_text(), Some("offline"));
+    assert_eq!(sub.clone().badge("").badge_text(), None);
+
+    let json = PopupMenu::new()
+        .submenu("plain", PopupMenu::new().item(PopupItem::new("a", "A")))
+        .submenu("empty", PopupMenu::new().badge("").item(PopupItem::new("b", "B")))
+        .submenu("prod-db", sub)
+        .to_json();
+    let items = json["items"].as_array().expect("items array");
+    assert_eq!(items[0].get("badge"), None);
+    assert_eq!(items[1].get("badge"), None);
+    assert_eq!(items[2]["badge"], "offline");
+
+    fn noop(_: &mut (), _: &mut crate::Tx) {}
+    let leaf = crate::MenuItem::new("prod-db", noop).badge("unreachable");
+    assert_eq!(leaf.badge_text(), Some("unreachable"));
+    assert_eq!(leaf.badge("").badge_text(), None);
+}

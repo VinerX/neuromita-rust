@@ -11,7 +11,8 @@ pub enum Align {
 
 /// How an image or surface fits inside its element rectangle (`El::pixels_fit`,
 /// `El::native_surface`, `El::video`, `El::web_image_fit`): preserving its aspect ratio
-/// ([::Fit], [::Fill]) or stretching it to the rectangle ([::Stretch]).
+/// ([`Self::Fit`], [`Self::Fill`], [`Self::ScaleDown`]) or stretching it to the rectangle
+/// ([`Self::Stretch`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceFit {
     /// Scales uniformly so the whole image is visible, letterboxing or pillarboxing any spare
@@ -24,6 +25,11 @@ pub enum SurfaceFit {
     /// Scales each axis independently so the whole image fills the element rectangle exactly,
     /// ignoring its aspect ratio (`object-fit: fill`).
     Stretch,
+    /// Like [`Self::Fit`], but never enlarges past one texel per device pixel: an image that fits
+    /// inside the element draws at 1:1 (like `El::surface_unscaled`), and a larger one scales down
+    /// uniformly (`object-fit: scale-down` at display scale 1; CSS `object-fit: scale-down` in
+    /// `El::web_image_fit` and HTML export).
+    ScaleDown,
 }
 
 impl SurfaceFit {
@@ -103,10 +109,10 @@ impl SurfaceFit {
     /// letterbox/pillarbox band or outside the element), when `image_size` has a zero side, when
     /// `element_size` is non-positive or non-finite, or when `point` is non-finite.
     ///
-    /// Note: when a `Pixels` image is cropped (`SurfaceFit::Fill` or oversized
-    /// `SurfacePlace::unscaled`), the renderer starts atlas sampling at the nearest whole texel of
-    /// the active mip level, while this function inverts the continuous crop window `[x0, y0, x1, y1]`
-    /// produced by `fit_in`.
+    /// Note: when a `Pixels` image is cropped at one texel per device pixel at rest (oversized
+    /// `SurfacePlace::unscaled` or `SurfaceFit::Fill` at unit scale), `fit_in` snaps the crop
+    /// origin onto a whole texel so bilinear sampling stays crisp, while scaled crops keep exact
+    /// fractional origins; this function matches the same crop window `[x0, y0, x1, y1]`.
     ///
     /// For logical layout coordinates (`PointerEvent`, `Drag`) on HiDPI displays (`Env::scale != 1.0`),
     /// use [`Self::source_point_scaled`]. For drags that leave the image, use
@@ -306,9 +312,13 @@ impl SurfacePlace {
     }
 }
 
+/// Tolerance within which a uniform scale factor is treated as one texel per device pixel.
+const UNIT_SCALE_EPS: f32 = 1e-6;
+
 /// Where an image of `size` texels draws in `rect` ([x, y, w, h], device pixels) and which window
 /// of it shows, as fractions [x0, y0, x1, y1]. `None` and `Stretch` draw across the whole
-/// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled); `Fill`
+/// rect; `Fit` letterboxes (on whole pixels at unscaled rest, continuous while scaled);
+/// `ScaleDown` draws at 1:1 when the image fits and behaves like `Fit` otherwise; `Fill`
 /// keeps the rect and crops the overflow. Spare space and overflow split by `place`'s anchor
 /// (centred by default); an unscaled place draws one texel per pixel and crops or leaves the rest
 /// empty.
@@ -367,18 +377,24 @@ pub fn fit_in_exact(
             std::array::from_fn(|i| exact[i] + (snapped[i] - exact[i]) * u)
         }
     };
-    if place.unscaled {
+    if place.unscaled || (fit == Some(SurfaceFit::ScaleDown) && iw <= w && ih <= h) {
         let (dw, dh) = (iw.min(w), ih.min(h));
         let (sx, sy) = (dw / iw, dh / ih);
         let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
         let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
         let snapped = [x + ((w - dw) * kx).round(), y + ((h - dh) * ky).round(), dw, dh];
-        return (blend(exact, snapped), [x0, y0, x1, y1]);
+        let crop = [x0, y0, x1, y1];
+        let crop = if u > 0.0 {
+            blend(crop, snap_unit_crop(size, [dw, dh], [kx, ky]))
+        } else {
+            crop
+        };
+        return (blend(exact, snapped), crop);
     }
     if fit == Some(SurfaceFit::Stretch) {
         return (rect, whole);
     }
-    if fit == Some(SurfaceFit::Fit) {
+    if matches!(fit, Some(SurfaceFit::Fit | SurfaceFit::ScaleDown)) {
         let (we, he) = if exact_size[0].is_finite()
             && exact_size[1].is_finite()
             && exact_size[0] > 0.0
@@ -411,7 +427,31 @@ pub fn fit_in_exact(
     if !(k > 0.0 && k.is_finite()) { return (rect, whole); }
     let (sx, sy) = ((w / (iw * k)).clamp(0.0, 1.0), (h / (ih * k)).clamp(0.0, 1.0));
     let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
-    (rect, [x0, y0, x1, y1])
+    let crop = [x0, y0, x1, y1];
+    if u > 0.0 && (k - 1.0).abs() < UNIT_SCALE_EPS {
+        return (rect, blend(crop, snap_unit_crop(size, [w / k, h / k], [kx, ky])));
+    }
+    (rect, crop)
+}
+
+/// Computes a crop window `[x0, y0, x1, y1]` whose origin sits on whole texels while keeping the
+/// visible span `shown` and staying inside `[0.0, 1.0]`. Used when an image draws at one texel per
+/// device pixel at rest so an odd centred overflow does not start on a half-texel and blur.
+fn snap_unit_crop(size: (u32, u32), shown: [f32; 2], share: [f32; 2]) -> [f32; 4] {
+    let axis = |n: u32, vis: f32, k: f32| -> (f32, f32) {
+        let n = f64::from(n);
+        let vis = f64::from(vis).clamp(0.0, n);
+        let hidden = (n - vis).max(0.0);
+        // Round half away from zero in `f64` so every `u32` odd overflow puts the extra hidden
+        // texel before the crop (matching `image_rect` and spare-margin rounding) without `f32`
+        // drift, and clamp to `hidden.floor()` so near-integer boxes never push the end past `n`.
+        let start = (hidden * f64::from(k)).round().clamp(0.0, hidden.floor());
+        let end = (start + vis).min(n);
+        ((start / n) as f32, (end / n) as f32)
+    };
+    let (x0, x1) = axis(size.0, shown[0], share[0]);
+    let (y0, y1) = axis(size.1, shown[1], share[1]);
+    [x0, y0, x1, y1]
 }
 
 /// The visible fraction `[a, b]` of an axis when `span` of it shows and `share` of the hidden part lies before.
@@ -450,7 +490,7 @@ fn grid_px(v_pt: f32, scale: f32) -> f32 {
 /// to the runtime's `paint/build.rs` + `pixel_snap` edge snapper at rest (`snap_weight = 1.0`)
 /// or while easing.
 #[inline]
-fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
+pub(crate) fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
     let raw = v_pt * scale;
     let u = if snap_weight.is_nan() { 0.0 } else { snap_weight.clamp(0.0, 1.0) };
     if u <= 0.0 {
@@ -578,26 +618,51 @@ fn axis_fraction(p: f32, start: f32, len: f32, end: f32) -> f32 {
 }
 
 /// The image's rect in device pixels inside `node` ([x, y, w, h]); it may overflow the node, which
-/// then crops it. `unscaled` draws one texel per device pixel and ignores `fit`.
+/// then crops it. `unscaled` draws one texel per device pixel and ignores `fit`. Returns an empty
+/// finite rect (`[node[0], node[1], 0.0, 0.0]`, or `[0.0; 4]` when the node origin is non-finite)
+/// when `source` has a zero side, `node` is non-positive or non-finite, or scaling overflows.
 pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: SurfacePlace) -> [f32; 4] {
+    let [nx, ny, nw, nh] = node;
+    if !nx.is_finite() || !ny.is_finite() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let empty = [nx, ny, 0.0, 0.0];
+    if source[0] == 0
+        || source[1] == 0
+        || !nw.is_finite()
+        || !nh.is_finite()
+        || nw <= 0.0
+        || nh <= 0.0
+    {
+        return empty;
+    }
     let (sw, sh) = (source[0] as f32, source[1] as f32);
     let scale = if place.unscaled {
         1.0
     } else {
-        let (a, b) = (node[2] / sw, node[3] / sh);
+        let (a, b) = (nw / sw, nh / sh);
         match fit {
             SurfaceFit::Fit => a.min(b),
             SurfaceFit::Fill => a.max(b),
             // Each axis reaches the node's edge: the rect is the node itself.
             SurfaceFit::Stretch => return node,
+            SurfaceFit::ScaleDown => a.min(b).min(1.0),
         }
     };
+    if !(scale > 0.0 && scale.is_finite()) {
+        return empty;
+    }
     let [kx, ky] = place.share();
     let (w, h) = (sw * scale, sh * scale);
-    let x = node[0] + (node[2] - w) * kx;
-    let y = node[1] + (node[3] - h) * ky;
+    let x = nx + (nw - w) * kx;
+    let y = ny + (nh - h) * ky;
     // At unit scale favour sharp shared text over a subpixel translation of its image.
-    if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] }
+    let rect = if (scale - 1.0).abs() < UNIT_SCALE_EPS { [x.round(), y.round(), w, h] } else { [x, y, w, h] };
+    if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+        rect
+    } else {
+        empty
+    }
 }
 
 mod surface;

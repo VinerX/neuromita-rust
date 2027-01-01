@@ -19,6 +19,8 @@ use crate::pixels::Pixels;
 use crate::ColorGamut;
 use crate::{DecodeFailure, Decoded, DecodedSlot, ImageError, ImageId, ImageLimits, State};
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod file_buf;
 mod finish;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use finish::{FailCloseGuard, PendingPixels, PendingReady, fail_close_notify_all, fail_close_prepare, fail_close_state};
@@ -420,6 +422,8 @@ pub(crate) enum EncodedBytes {
     #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
+    #[cfg(target_vendor = "apple")]
+    Mapped(file_buf::MappedBytes),
 }
 
 impl EncodedBytes {
@@ -428,6 +432,8 @@ impl EncodedBytes {
         match self {
             Self::Owned(bytes) => Arc::from(bytes),
             Self::Shared(bytes) => bytes,
+            #[cfg(target_vendor = "apple")]
+            Self::Mapped(bytes) => Arc::from(bytes.as_slice()),
         }
     }
 }
@@ -440,9 +446,14 @@ impl std::ops::Deref for EncodedBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Shared(bytes) => bytes,
+            #[cfg(target_vendor = "apple")]
+            Self::Mapped(bytes) => bytes.as_slice(),
         }
     }
 }
+
+pub(crate) type AnimatedRgbaDecodeFn =
+    fn(crate::AnimatedRgba, ImageLimits, &dyn Fn() -> bool) -> Option<Result<Decoded, ImageError>>;
 
 pub(crate) enum Input {
     Encoded(Arc<[u8]>),
@@ -451,6 +462,7 @@ pub(crate) enum Input {
     EncodedScaledLimited(Arc<[u8]>, u32, Box<ImageLimits>),
     EncodedResized(Box<(Arc<[u8]>, ResizeTarget, ImageLimits)>),
     Rgba(u32, u32, Arc<[u8]>),
+    AnimatedRgba(Box<(crate::AnimatedRgba, ImageLimits, AnimatedRgbaDecodeFn)>),
     Blocks(Box<crate::Blocks>),
     Icon(
         #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
@@ -538,6 +550,10 @@ impl Input {
                 decode_alive(EncodedBytes::Shared(bytes), Some(target), limits, fonts, alive).map(|r| r.map_err(DecodeFailure::from))
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::AnimatedRgba(job) => {
+                let (anim, limits, run) = *job;
+                run(anim, limits, alive).map(|r| r.map_err(DecodeFailure::from))
+            }
             Input::Blocks(blocks) => Some(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()).map_err(DecodeFailure::from)),
             Input::Svg(bytes, px) => svg_fonts::mip_chain_alive(&bytes, px, ImageLimits::new(), fonts, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::SvgLimited(svg) => {
@@ -576,6 +592,10 @@ impl Input {
                 decode_alive(EncodedBytes::Shared(bytes), Some(target), limits, fonts, alive).map(wrap)
             }
             Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(wrap),
+            Input::AnimatedRgba(job) => {
+                let (anim, limits, run) = *job;
+                run(anim, limits, alive).map(wrap)
+            }
             Input::Blocks(blocks) => Some(wrap(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()))),
             Input::Svg(bytes, px) => svg_fonts::mip_chain_alive(&bytes, px, ImageLimits::new(), fonts, alive).map(wrap),
             Input::SvgLimited(svg) => {
@@ -621,7 +641,7 @@ impl Input {
                 if has_svg_extension(&path) || is_svg(&bytes) {
                     crate::scaled::decode_svg_resized_alive(&bytes, target, limits, fonts, alive).map(wrap)
                 } else {
-                    decode_alive(EncodedBytes::Owned(bytes), Some(target), limits, fonts, alive).map(wrap)
+                    decode_alive(bytes, Some(target), limits, fonts, alive).map(wrap)
                 }
             }
             Input::Url(url, px) => {
@@ -707,9 +727,9 @@ fn decode_file_with_limits(
     let res = if has_svg_extension(path) || is_svg(&bytes) {
         svg_fonts::mip_chain_alive(&bytes, svg_px, limits, fonts, alive)?
     } else if let Some(max_px) = scaled_px {
-        decode_alive(EncodedBytes::Owned(bytes), Some(ResizeTarget::max_square(max_px)), limits, fonts, alive)?
+        decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), limits, fonts, alive)?
     } else {
-        decode_alive(EncodedBytes::Owned(bytes), None, limits, fonts, alive)?
+        decode_alive(bytes, None, limits, fonts, alive)?
     };
     Some(DecodeOutcome::Decoded(res.map_err(DecodeFailure::from)))
 }

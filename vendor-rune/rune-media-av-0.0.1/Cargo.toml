@@ -26,6 +26,7 @@ license = "MIT"
 [features]
 audio-decode = ["dep:rune-audio"]
 default = [
+    "dx12-backend",
     "ios-media",
     "macos-media",
     "metal-backend",
@@ -34,6 +35,10 @@ default = [
     "wgsl-compiler",
     "windows-media",
     "rune-media-surface/default",
+]
+dx12-backend = [
+    "rune-media-surface/dx12-backend",
+    "rune-gpu/dx12-backend",
 ]
 ios-media = [
     "rune-objc/av-foundation",
@@ -55,6 +60,7 @@ metal-wgsl-compiler = [
 ogg-audio = [
     "ios-media",
     "macos-media",
+    "windows-media",
     "dep:rune-audio",
 ]
 web-audio = [
@@ -85,6 +91,12 @@ path = "tests/audio_alloc.rs"
 [[test]]
 name = "audio_linux_null"
 path = "tests/audio_linux_null.rs"
+
+[[test]]
+name = "hevc_alpha_macos"
+path = "tests/hevc_alpha_macos.rs"
+harness = false
+required-features = ["macos-media"]
 
 [[test]]
 name = "media_stream_macos"
@@ -151,6 +163,11 @@ path = '..\rune-gpu'
 features = ["test-shader-archives"]
 default-features = false
 
+[dev-dependencies.rune-image]
+path = '..\rune-image'
+features = ["runtime"]
+default-features = false
+
 [dev-dependencies.rune-media-surface]
 path = '..\rune-media-surface'
 features = ["test-hooks"]
@@ -183,6 +200,8 @@ optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.rune-objc]
 path = '..\rune-objc'
@@ -239,4 +258,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

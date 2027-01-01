@@ -219,17 +219,22 @@ fn quartz_core_layers_and_transaction() {
 #[test]
 fn metal_abi_and_descriptors() {
     use core::mem::size_of;
-    use rune_objc::NSUInteger;
     use rune_objc::metal::{
         MTLClearColor, MTLColorWriteMask, MTLCommandBufferStatus, MTLCompareFunction,
-        MTLCounterDontSample, MTLCounterResultTimestamp, MTLDepthStencilDescriptor, MTLDevice,
-        MTLGPUFamily, MTLLanguageVersion, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLRegion,
-        MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLResourceOptions,
-        MTLSamplerDescriptor, MTLScissorRect, MTLSize, MTLTextureDescriptor, MTLTextureUsage,
-        MTLVertexDescriptor, MTLVertexFormat, MTLViewport,
+        MTLCounterDontSample, MTLCounterResultTimestamp, MTLCounterSampleBuffer,
+        MTLCounterSampleBufferDescriptor, MTLDepthStencilDescriptor, MTLDevice, MTLGPUFamily,
+        MTLLanguageVersion, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLRegion,
+        MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+        MTLResourceOptions, MTLSamplerDescriptor, MTLScissorRect, MTLSize, MTLTextureDescriptor,
+        MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat, MTLViewport,
+        MTLVisibilityResultMode,
     };
+    use rune_objc::{NSString, NSUInteger};
 
     assert_ref_type::<MTLDevice>();
+    let _: fn(&MTLCounterSampleBuffer) -> Option<NSString> = MTLCounterSampleBuffer::label;
+    let _: fn(&MTLCounterSampleBufferDescriptor) -> Option<NSString> =
+        MTLCounterSampleBufferDescriptor::label;
     assert_eq!(size_of::<MTLOrigin>(), 3 * size_of::<NSUInteger>());
     assert_eq!(size_of::<MTLSize>(), 3 * size_of::<NSUInteger>());
     assert_eq!(size_of::<MTLRegion>(), 6 * size_of::<NSUInteger>());
@@ -266,6 +271,23 @@ fn metal_abi_and_descriptors() {
 
     let tex = MTLTextureDescriptor::new();
     tex.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    assert_eq!(tex.pixel_format(), MTLPixelFormat::RGBA8Unorm);
+    tex.set_pixel_format(MTLPixelFormat::Invalid);
+    assert_eq!(tex.pixel_format(), MTLPixelFormat::Invalid);
+
+    // Compile-time safety contract checks for buffer/texture device constructors.
+    let _: fn(
+        &MTLDevice,
+        NSUInteger,
+        MTLResourceOptions,
+    ) -> Option<rune_objc::Retained<rune_objc::metal::MTLBuffer>> =
+        MTLDevice::new_buffer_with_length;
+    let _: unsafe fn(
+        &MTLDevice,
+        &MTLTextureDescriptor,
+    ) -> Option<rune_objc::Retained<rune_objc::metal::MTLTexture>> =
+        MTLDevice::new_texture_with_descriptor;
+
     let _rp = MTLRenderPassDescriptor::new();
     let _pipe = MTLRenderPipelineDescriptor::new();
     let ds = MTLDepthStencilDescriptor::new();
@@ -273,16 +295,202 @@ fn metal_abi_and_descriptors() {
     ds.set_depth_write_enabled(true);
     let _samp = MTLSamplerDescriptor::new();
     let _vtx = MTLVertexDescriptor::new();
+
+    #[deny(unused_unsafe)]
+    let _require_unsafe_visibility_mode =
+        |enc: &MTLRenderCommandEncoder, mode: MTLVisibilityResultMode, offset: NSUInteger| {
+            // SAFETY: Never invoked; compile-time check that `set_visibility_result_mode` is `unsafe`.
+            unsafe { enc.set_visibility_result_mode(mode, offset) };
+        };
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_command_lifecycle_safety_signatures() {
+    use rune_objc::metal::{
+        MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandBufferStatus,
+        MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLDrawable,
+        MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    };
+
+    // Each call sits in its own `unsafe` block under `#[deny(unused_unsafe)]`, so
+    // reverting any lifecycle method back to safe `pub fn` fails compilation.
+    #[deny(unused_unsafe)]
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        clippy::undocumented_unsafe_blocks
+    )]
+    fn assert_lifecycle_methods_are_unsafe(
+        cb: &MTLCommandBuffer,
+        enc: &MTLCommandEncoder,
+        blit: &MTLBlitCommandEncoder,
+        compute: &MTLComputeCommandEncoder,
+        render: &MTLRenderCommandEncoder,
+        render_desc: &MTLRenderPassDescriptor,
+        compute_desc: &MTLComputePassDescriptor,
+        blit_desc: &MTLBlitPassDescriptor,
+        event: &MTLEvent,
+        drawable: &MTLDrawable,
+    ) {
+        let _ = unsafe { cb.render_command_encoder(render_desc) };
+        let _ = unsafe { cb.compute_command_encoder() };
+        let _ = unsafe { cb.compute_command_encoder_with_descriptor(compute_desc) };
+        let _ = unsafe { cb.blit_command_encoder() };
+        let _ = unsafe { cb.blit_command_encoder_with_descriptor(blit_desc) };
+        unsafe { cb.encode_wait_for_event(event, 0) };
+        unsafe { cb.encode_signal_event(event, 0) };
+        unsafe { cb.present_drawable(drawable) };
+        unsafe { cb.commit() };
+        unsafe { cb.wait_until_scheduled() };
+        unsafe { cb.wait_until_completed() };
+        unsafe { enc.end_encoding() };
+        unsafe { blit.end_encoding() };
+        unsafe { compute.end_encoding() };
+        unsafe { render.end_encoding() };
+    }
+
+    // Read-only inspection methods remain safe.
+    let _: fn(&MTLCommandBuffer) -> MTLCommandBufferStatus = MTLCommandBuffer::status;
+    let _: fn(&MTLCommandBuffer) -> Option<rune_objc::Retained<rune_objc::AnyObject>> =
+        MTLCommandBuffer::error;
+    let _ = assert_lifecycle_methods_are_unsafe;
 }
 
 #[cfg(all(feature = "metal", feature = "core-graphics"))]
 #[test]
 fn metal_device_enumeration() {
-    use rune_objc::metal::{copy_all_devices, create_system_default_device};
+    use rune_objc::metal::{
+        MTLCommandBufferStatus, copy_all_devices, create_system_default_device,
+    };
 
     let all = copy_all_devices();
     if let Some(dev) = create_system_default_device() {
         assert!(!dev.name().to_string_utf8().is_empty());
         assert!(all.len() >= 1);
+
+        if let Some(queue) = dev.new_command_queue()
+            && let Some(cb) = queue.command_buffer()
+        {
+            assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+            assert!(cb.error().is_none());
+            // SAFETY: `cb` is freshly created, uncommitted, and has no active encoder.
+            if let Some(blit) = unsafe { cb.blit_command_encoder() } {
+                // SAFETY: `blit` is active and ended once before committing `cb`.
+                unsafe { blit.end_encoding() };
+            }
+            // SAFETY: `cb` is uncommitted and has no active encoders.
+            unsafe { cb.commit() };
+            // SAFETY: `cb` was committed above.
+            unsafe { cb.wait_until_completed() };
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+            assert!(cb.error().is_none());
+        }
     }
+}
+
+#[cfg(all(feature = "metal", feature = "core-graphics"))]
+#[test]
+fn metal_counter_sample_buffer_label_allows_default_nil() {
+    use rune_objc::NSString;
+    use rune_objc::metal::{
+        MTLCounterSampleBufferDescriptor, MTLCounterSet, MTLStorageMode,
+        create_system_default_device,
+    };
+
+    let Some(dev) = create_system_default_device() else {
+        return;
+    };
+    let Some(sets) = dev.counter_sets() else {
+        return;
+    };
+    let Some(first_raw) = sets.get_raw(0) else {
+        return;
+    };
+    if first_raw.is_null() {
+        return;
+    }
+    // SAFETY: `MTLDevice.counterSets` holds live `id<MTLCounterSet>` entries for the lifetime of `sets`.
+    let first_set: &MTLCounterSet = unsafe { &*first_raw.cast::<MTLCounterSet>() };
+
+    let desc = MTLCounterSampleBufferDescriptor::new();
+    assert!(desc.label().is_none());
+    desc.set_counter_set(Some(first_set));
+    desc.set_storage_mode(MTLStorageMode::Shared);
+    // SAFETY: 4 samples is within Metal counter sample buffer limits.
+    unsafe { desc.set_sample_count(4) };
+
+    if let Ok(buf) = dev.new_counter_sample_buffer(&desc) {
+        assert!(buf.label().is_none());
+    }
+
+    let expected = NSString::from_str("rune-objc-counter-label");
+    desc.set_label(Some(&expected));
+    if let Ok(buf) = dev.new_counter_sample_buffer(&desc) {
+        assert_eq!(
+            buf.label().map(|s| s.to_string_utf8()),
+            Some("rune-objc-counter-label".to_owned()),
+        );
+    }
+}
+
+#[cfg(all(feature = "metal", feature = "core-graphics"))]
+#[test]
+#[deny(unused_unsafe)]
+fn metal_device_rejects_invalid_buffer_and_texture_inputs() {
+    use rune_objc::metal::{
+        MTLPixelFormat, MTLResourceOptions, MTLResourceStorageModeShift, MTLTextureDescriptor,
+        create_system_default_device,
+    };
+
+    let Some(dev) = create_system_default_device() else {
+        return;
+    };
+
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeMemoryless)
+            .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(
+            64,
+            MTLResourceOptions::StorageModeMemoryless
+                | MTLResourceOptions::CPUCacheModeWriteCombined,
+        )
+        .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(
+            64,
+            MTLResourceOptions::from_bits_retain(4 << MTLResourceStorageModeShift),
+        )
+        .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(0, MTLResourceOptions::StorageModeShared)
+            .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeShared)
+            .is_some()
+    );
+    #[cfg(any(target_os = "macos", target_abi = "macabi"))]
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeManaged)
+            .is_some()
+    );
+    #[cfg(not(any(target_os = "macos", target_abi = "macabi")))]
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeManaged)
+            .is_none()
+    );
+
+    let td = MTLTextureDescriptor::new();
+    td.set_pixel_format(MTLPixelFormat::Invalid);
+    // SAFETY: `new_texture_with_descriptor` rejects `MTLPixelFormat::Invalid` before calling Metal.
+    assert!(unsafe { dev.new_texture_with_descriptor(&td) }.is_none());
+
+    td.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    // SAFETY: Default 1x1 RGBA8Unorm 2D texture descriptor is valid on every Metal device.
+    assert!(unsafe { dev.new_texture_with_descriptor(&td) }.is_some());
 }

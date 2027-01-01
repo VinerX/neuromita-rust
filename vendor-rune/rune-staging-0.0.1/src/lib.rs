@@ -80,12 +80,12 @@ const TEX_OFFSET_ALIGN: u64 = 512;
 /// on `wasm32` (where `rune_gpu::Buffer` is `!Send` and `on_submitted_work_done` still requires `Send`),
 /// while `map_buffer_on_submit` callbacks never retain `Inner` or its `rune_gpu::Device`.
 pub(crate) struct ReturnedQueue {
-    chunks: Mutex<Option<Vec<Chunk>>>,
+    chunks: Mutex<Option<trim::ReturnedState>>,
 }
 
 impl Default for ReturnedQueue {
     fn default() -> Self {
-        Self { chunks: Mutex::new(Some(Vec::new())) }
+        Self { chunks: Mutex::new(Some(trim::ReturnedState::default())) }
     }
 }
 
@@ -100,6 +100,7 @@ pub(crate) struct StagingAtomics {
     lost: AtomicU64,
     busy: AtomicBool,
     pub(crate) submit_queued: AtomicBool,
+    heavy_active: AtomicBool,
     oversized_active: AtomicBool,
     oversized_in_flight: AtomicUsize,
     normal_active_gen: AtomicU64,
@@ -145,6 +146,7 @@ const _: () = assert!(std::mem::size_of::<Staging>() == 4);
 #[derive(Default)]
 struct InFlightCounters {
     in_flight_bytes: AtomicU64,
+    normal_in_flight_bytes: AtomicU64,
     in_flight_chunks: AtomicUsize,
     returned_bytes: AtomicU64,
     returned_chunks: AtomicUsize,
@@ -259,7 +261,7 @@ impl KeepGen {
 /// Hands a chunk back when the GPU has finished copying out of it. Dropped without that (its
 /// encoder was dropped unsubmitted, or the device was lost), it counts a lost chunk.
 struct Return {
-    chunk: Option<Chunk>,
+    ticket: Option<u64>,
     atomics: Arc<StagingAtomics>,
     returned: Arc<ReturnedQueue>,
     track_oversized_in_flight: bool,
@@ -272,6 +274,7 @@ impl Return {
         let size = std::mem::take(&mut self.in_flight_size);
         if size > 0 {
             self.atomics.counters.in_flight_bytes.fetch_sub(size, Ordering::Relaxed);
+            if size <= KEEP_CHUNK_MAX { self.atomics.counters.normal_in_flight_bytes.fetch_sub(size, Ordering::Relaxed); }
             self.atomics.counters.in_flight_chunks.fetch_sub(1, Ordering::Relaxed);
         }
         size
@@ -284,7 +287,10 @@ impl Drop for Return {
         if self.track_oversized_in_flight {
             self.atomics.oversized_in_flight.fetch_sub(1, Ordering::AcqRel);
         }
-        if self.chunk.is_some() { self.atomics.lost.fetch_add(1, Ordering::Relaxed); }
+        if let Some(id) = self.ticket.take() {
+            drop(self.returned.take_in_flight(id));
+            self.atomics.lost.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -300,6 +306,7 @@ impl Drop for LostGuard {
     fn drop(&mut self) {
         if self.in_flight_size > 0 {
             self.atomics.counters.in_flight_bytes.fetch_sub(self.in_flight_size, Ordering::Relaxed);
+            if self.in_flight_size <= KEEP_CHUNK_MAX { self.atomics.counters.normal_in_flight_bytes.fetch_sub(self.in_flight_size, Ordering::Relaxed); }
             self.atomics.counters.in_flight_chunks.fetch_sub(1, Ordering::Relaxed);
         }
         if !self.ran { self.atomics.lost.fetch_add(1, Ordering::Relaxed); }
@@ -374,12 +381,16 @@ impl Staging {
     /// Records the pending writes into `encoder` here, ahead of what is recorded after them.
     /// `encoder` must be submitted: dropped, the writes never land (`lost` counts it).
     pub fn flush(&self, encoder: &mut rune_gpu::CommandEncoder) {
-        if !self.busy() && !self.shared.atomics.oversized_active.load(Ordering::Acquire) { return; }
+        if !self.busy()
+            && !self.shared.atomics.heavy_active.load(Ordering::Acquire)
+            && !self.shared.atomics.oversized_active.load(Ordering::Acquire)
+        { return; }
         self.with_locked(|s, atomics, returned, retired| {
             if s.pending.is_empty() && s.active.is_empty() {
                 s.recorded_active = false;
                 s.recorded_textures.clear();
                 atomics.busy.store(false, Ordering::Release);
+                if s.normal.is_heavy() { s.step_normal_flush(0, atomics, returned, retired); }
                 s.step_oversized(atomics, returned, oversized::Event::Flush { had_oversized: false }, retired);
             } else {
                 s.encode(encoder, atomics, returned, retired);
@@ -476,16 +487,7 @@ impl Staging {
                 .saturating_mul(std::mem::size_of::<rune_gpu::Texture>());
             chunks.saturating_add(pending).saturating_add(recorded_textures)
         };
-        let returned = self
-            .shared
-            .returned
-            .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or(0, |v| {
-                v.capacity().saturating_mul(std::mem::size_of::<Chunk>())
-            });
+        let returned = self.shared.returned.heap_bytes();
         std::mem::size_of::<StagingShared>()
             .saturating_add(std::mem::size_of::<StagingAtomics>())
             .saturating_add(std::mem::size_of::<ReturnedQueue>())
@@ -692,22 +694,7 @@ impl Inner {
             encoder.on_submitted_work_done(move || guard.complete());
         }
         let uploaded_bytes = std::mem::take(&mut self.staged_bytes);
-        let trim_normal = matches!(
-            ring::step(&mut self.normal, ring::Event::Flush { uploaded_bytes }),
-            Some(ring::Effect::TrimToSmallActive)
-        );
-        let normal_keep_chunk_max = self.normal.keep_chunk_max();
-        if trim_normal {
-            returned.invalidate_normal_burst(atomics);
-            self.receive(atomics, returned, retired);
-            ring::trim_active_free(
-                &mut self.free,
-                &mut self.active,
-                self.normal.keep_bytes(),
-                normal_keep_chunk_max,
-                retired,
-            );
-        }
+        let normal_keep_chunk_max = self.step_normal_flush(uploaded_bytes, atomics, returned, retired);
         let mut had_oversized = false;
         for mut chunk in self.active.drain(..) {
             let size = chunk.buffer.size();
@@ -717,6 +704,7 @@ impl Inner {
             chunk.view = None;
             chunk.buffer.unmap();
             atomics.counters.in_flight_bytes.fetch_add(size, Ordering::Relaxed);
+            if !is_oversized { atomics.counters.normal_in_flight_bytes.fetch_add(size, Ordering::Relaxed); }
             atomics.counters.in_flight_chunks.fetch_add(1, Ordering::Relaxed);
             if !recycle {
                 retired.push(chunk);
@@ -737,8 +725,9 @@ impl Inner {
                 None
             };
             let buffer = chunk.buffer.clone();
+            let ticket = returned.park_in_flight(chunk, retired);
             let mut back = Return {
-                chunk: Some(chunk),
+                ticket,
                 atomics: Arc::clone(atomics),
                 returned: Arc::clone(returned),
                 track_oversized_in_flight: is_oversized,
@@ -747,12 +736,8 @@ impl Inner {
             };
             encoder.map_buffer_on_submit(&buffer, rune_gpu::MapMode::Write, .., move |mapped| {
                 let done_size = back.finish_in_flight();
-                if mapped.is_ok()
-                    && let Some(chunk) = back.chunk.take()
-                    && back.keep.is_none_or(|k| k.is_live(&back.atomics))
-                {
-                    let dropped = back.returned.push(&back.atomics, chunk, done_size, back.keep);
-                    drop(dropped);
+                if mapped.is_ok() && let Some(id) = back.ticket.take() {
+                    drop(back.returned.complete_in_flight(&back.atomics, id, done_size, back.keep));
                 }
             });
         }

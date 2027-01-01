@@ -35,12 +35,15 @@ impl RuntimeCore {
             return [x - t[0], y - t[1]];
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
+        let [lx, ly] = if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
             let [ox, oy] = self.presented_origin_for(i, d[0], d[1]);
-            return if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] };
-        }
-        let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
-        [(ux - b[0]) / k, (uy - b[1]) / k]
+            if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] }
+        } else {
+            let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
+            [(ux - b[0]) / k, (uy - b[1]) / k]
+        };
+        let origin = self.virtual_growth_origin(i);
+        if origin == 0.0 { [lx, ly] } else { [lx, (f64::from(ly) + origin) as f32] }
     }
 
     /// The turn node `i` draws inside (`Inh::turn` is 1-based, 0 for none).
@@ -278,7 +281,13 @@ impl RuntimeCore {
                 && j != i && self.tree.contains_descendant(i, j)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
+            // `indices.inputs` appends `exiting_slots` after ascending present slots, so it is
+            // only guaranteed sorted by `SlotId` when no exiting slots are live.
+            let start = if indices.preorder && !self.tree.has_exiting() {
+                indices.inputs.partition_point(|&j| j <= i)
+            } else {
+                0
+            };
             let mut inputs = indices.inputs[start..].iter().copied().filter(|&j| matches(j));
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
@@ -545,7 +554,7 @@ impl RuntimeCore {
                 }
             };
             if order.is_empty() {
-                for (i, _) in self.tree.walk_nodes() { visit(i, i); }
+                for (k, (i, _)) in self.tree.walk_nodes().enumerate() { visit(k, i); }
             } else {
                 for (k, &i) in order.iter().enumerate() { visit(k, i as usize); }
             }
@@ -559,10 +568,9 @@ impl RuntimeCore {
         for &(k, i, is_disabled) in cache.entries.iter().rev() {
             let (k, i) = (k as usize, i as usize);
             if Some(i) == hit_target { break; }
-            if order.is_empty() && hit_target.is_some_and(|ht| i <= ht) { break; }
             if !is_disabled {
                 let Some(base) = min_hit else { continue };
-                if i == base || (order.is_empty() && i <= base) { continue; }
+                if i == base { continue; }
             }
             if self.subtree_exiting(i) || !self.allowed(i) {
                 continue;
@@ -576,21 +584,25 @@ impl RuntimeCore {
                 continue;
             }
             if self.cursor_node_visible_at(i, x, y) {
-                if let Some(ht) = hit_target && !order.is_empty() {
-                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == ht));
-                    if rank.is_some_and(|r| k <= r) {
-                        break;
+                let at_or_below = |target: usize, cached: &mut Option<Option<usize>>| {
+                    if order.is_empty() {
+                        // Stable `SlotId`s do not match DFS order; compare via `SlotTopo`.
+                        crate::runtime::input::focus::cmp_preorder(&self.tree, i, target).is_le()
+                    } else {
+                        cached
+                            .get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == target))
+                            .is_some_and(|r| k <= r)
                     }
+                };
+                if let Some(ht) = hit_target && at_or_below(ht, &mut ht_rank) {
+                    break;
                 }
                 if !is_disabled
                     && hit_target.is_none()
                     && let Some(base) = base_hit
-                    && !order.is_empty()
+                    && at_or_below(base, &mut base_rank)
                 {
-                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == base));
-                    if rank.is_some_and(|r| k <= r) {
-                        continue;
-                    }
+                    continue;
                 }
                 return Some(i);
             }
@@ -750,10 +762,15 @@ impl RuntimeCore {
 /// the lean to the box's width, matching `clip.wgsl` `sd_slanted`).
 #[inline]
 fn slant_contains(box_edges: [f32; 4], slant: f32, x: f32, y: f32) -> bool {
-    if slant == 0.0 { return true; }
+    if slant == 0.0 || !slant.is_finite() { return true; }
     let (hx, hy) = ((box_edges[2] - box_edges[0]) * 0.5, (box_edges[3] - box_edges[1]) * 0.5);
-    if hx <= 0.0 || hy <= 0.0 { return false; }
-    let t = slant.clamp(-(hx / hy), hx / hy);
+    if !hx.is_finite() || !hy.is_finite() || hx <= 0.0 || hy <= 0.0 { return false; }
+    let max_t = hx / hy;
+    let t = if max_t.is_finite() && max_t > 0.0 { slant.clamp(-max_t, max_t) } else { 0.0 };
     let inner_hx = (hx - t.abs() * hy).max(0.0);
     ((x - (box_edges[0] + hx)) + t * (y - (box_edges[1] + hy))).abs() <= inner_hx
 }
+
+#[cfg(test)]
+#[path = "query/slant_tests.rs"]
+mod slant_tests;

@@ -54,7 +54,9 @@ impl Host {
         let answered = self.app.popup_answer(&mut self.popup)
             | self.file_dialog.answer_core(self.app.rt_mut())
             | self.app.rt_mut().take_share_answers()
+            | self.app.rt_mut().take_auth_session_answers()
             | self.app.rt_mut().take_open_with_results()
+            | self.app.rt_mut().take_open_url_results()
             | self.app.rt_mut().take_trash_answers();
         let producer_only = !(clipboard || captured || answered);
         #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -65,7 +67,27 @@ impl Host {
         // `AppHandle::update_if` callbacks (including UI-thread stalls) do not interrupt worker
         // presentation; revoke immediately below if the drain actually mutated state or requested
         // host/window/shell work.
+        let (commits_before, repaint_before, was_animating) = (
+            self.app.rt().commit_generation(),
+            self.app.rt().paint.repaint_pending,
+            self.app.rt().animating || self.app.compositor_animating(),
+        );
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
+        if self.app.rt().commit_generation() != commits_before
+            || (!repaint_before && self.app.rt().paint.repaint_pending)
+        {
+            // An `AppHandle::inspect` call stepped a zero-dt frame during drain: clear
+            // resting-frame caches so the next paced draw presents it instead of skipping.
+            if !was_animating && self.app.rt().animating {
+                self.clock.hold(crate::time::now());
+            }
+            self.idle = false;
+            if let Some(w) = self.win.as_mut() {
+                crate::window::Presented::invalidate(&mut w.presented);
+                w.timer_frame.no_longer_quiet();
+                w.loop_frame.touched();
+            }
+        }
         let poll_only = requests.poll_only();
         let changed = clipboard
             || captured
@@ -95,6 +117,13 @@ impl Host {
             quiet = !frame;
             self.clipboard.flush_core(self.app.rt_mut());
         }
+        let keep_stall = crate::window::host::draw::stall_step::drain_keeps_stall_present(
+            poll_only,
+            self.app.has_compositor(),
+            self.app.rt().has_pending_frame_captures(),
+            self.app.rt().has_pending_after_presented(),
+        );
+        if !keep_stall { self.revoke_stall_present(); } else { self.drain_stall_present_records(); }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
             return;
@@ -112,16 +141,27 @@ impl Host {
         if let Some(scheme) = requests.color_scheme {
             self.set_app_color_scheme(scheme);
         }
-        let shows = matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)));
+        let retired = self.retired_app_owner;
+        let shows = !retired
+            && (matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)))
+                || (requests.release_first_present && self.first_present.is_held()));
         let polled = wake && !quiet && self.poll_hidden(event_loop, shows);
-        if let Some(position) = requests.position { self.set_position(event_loop, position); }
-        if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
-        if let Some(place) = requests.place { self.place(event_loop, place); }
-        if let Some(request) = requests.window { self.window_request(event_loop, request); }
-        if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
-        // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
-        if requests.activation == Some(Activation::Minimize) {
-            self.app.rt_mut().minimize_step(MinimizeEvent::Asked);
+        if !retired {
+            if let Some(position) = requests.position { self.set_position(event_loop, position); }
+            if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
+            if let Some(place) = requests.place { self.place(event_loop, place); }
+            if let Some(request) = requests.window {
+                self.native_handle.record_host_visibility_applied(&request);
+                self.window_request(event_loop, request);
+            }
+            if requests.release_first_present {
+                self.release_first_present(event_loop);
+            }
+            if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
+            // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
+            if requests.activation == Some(Activation::Minimize) {
+                self.app.rt_mut().minimize_step(MinimizeEvent::Asked);
+            }
         }
         self.shell(event_loop);
         let offscreen = (wake && self.win.is_some() && !self.life.finished() && !event_loop.exiting())
@@ -228,5 +268,123 @@ impl Host {
         if !polled && !framed { self.app.rt_mut().schedule_pending_wakes(); }
         if !framed && !self.app.rt().needs_commit() { self.apply_post_frame_cold_trim(); }
         if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
+    }
+
+    /// Runs a single [`Tx::in_window`](crate::Tx::in_window) callback scoped to this window's
+    /// runtime without marking shared state dirty in sibling windows, then flushes clipboard,
+    /// shell, accessibility, and redraw scheduling just like a quiet `AppHandle::update_if`.
+    #[doc(hidden)] pub fn apply_window_tx_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        f: Box<dyn FnOnce(&mut crate::Tx)>,
+    ) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let (shown, stale_before) = (self.shown_win().is_some(), self.app.rt().needs_commit());
+        let updated = self.app.run_window_tx(f);
+        self.clipboard.flush_core(self.app.rt_mut());
+        let changed = updated
+            || self.app.rt().patch_pending()
+            || (!stale_before && self.app.rt().needs_commit())
+            || self.app.rt().has_pending_frame_captures()
+            || self.app.rt().has_pending_after_presented();
+        let keep_stall = crate::window::host::draw::stall_step::drain_keeps_stall_present(
+            true,
+            self.app.has_compositor(),
+            self.app.rt().has_pending_frame_captures(),
+            self.app.rt().has_pending_after_presented(),
+        );
+        if !keep_stall {
+            self.revoke_stall_present();
+        } else if changed {
+            self.drain_stall_present_records();
+        }
+        self.shell(event_loop);
+        let answered = !changed
+            && ((!stale_before && self.app.rt().needs_commit()) || self.app.rt().has_pending_input());
+        if answered {
+            self.clipboard.flush_core(self.app.rt_mut());
+        }
+        let changed = changed || answered;
+        let urgent = self.app.rt_mut().take_urgent_frame() || self.app.rt().patch_pending();
+        let asked_hold = self.app.rt_mut().take_hold_frame();
+        let work = WakeWork::of(
+            WakeFacts {
+                window: self.win.is_some(),
+                launcher: self.launcher(),
+                visible: self.life.shown(),
+                was_shown: shown,
+                changed,
+                quiet: !changed,
+                covered: self.life.covered(),
+            },
+            || self.win.as_ref().is_some_and(Win::minimized),
+        );
+        let framed = match work {
+            WakeWork::Nothing => false,
+            WakeWork::HiddenFrame => {
+                self.reset_frame_hold();
+                self.refresh_hidden()
+            }
+            WakeWork::CoveredFrame => {
+                self.reset_frame_hold();
+                self.covered_frame();
+                self.shell(event_loop);
+                true
+            }
+            WakeWork::Paint => {
+                let now = crate::time::now();
+                if let Some(w) = &mut self.win {
+                    w.loop_frame.touched();
+                    if urgent && !w.backing_off(now) {
+                        w.admit_urgent_frame();
+                    }
+                }
+                let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
+                self.arm_or_redraw_frame_hold(asked_hold, can_hold, now)
+            }
+        };
+        if !framed {
+            self.app.rt_mut().schedule_pending_wakes();
+        }
+        if !self.life.finished() {
+            self.a11y_turn();
+        }
+        self.publish();
+    }
+
+    /// Releases an active [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present)
+    /// hold, revealing the already-created window and scheduling a redraw with the latest state.
+    /// No-op when no hold is active, the window is already shown, or no native window exists.
+    #[doc(hidden)] pub fn release_first_present(&mut self, event_loop: &ActiveEventLoop) {
+        if self.life.finished() || self.poll_gpu_loss() {
+            self.first_present.cancel();
+            return;
+        }
+        for effect in self.first_present.step(crate::window::state::FirstPresentEvent::Release) {
+            let crate::window::state::FirstPresentEffect::Reveal { focus } = effect;
+            #[cfg(target_os = "macos")]
+            let focus = crate::platform::macos::handover::first_present_focus(
+                focus,
+                !self.macos_window.nonactivating_panel
+                    && !self.transient.has_parent()
+                    && self.win.as_ref().is_some_and(|w| {
+                        crate::platform::macos::handover::can_apply_incoming_placement(&w.window)
+                    }),
+            );
+            #[cfg(target_os = "windows")]
+            let focus = crate::platform::win32::handover::first_present_focus(
+                focus,
+                self.win.as_ref().is_some_and(|w| {
+                    crate::platform::win32::handover::is_incoming_window(&w.window)
+                }),
+            );
+            if self.win.is_some() && !self.life.shown() {
+                let reveal = crate::window::state::first_present_reveal(focus, self.wayland);
+                self.reveal(event_loop, reveal, None);
+                self.publish();
+            }
+        }
     }
 }

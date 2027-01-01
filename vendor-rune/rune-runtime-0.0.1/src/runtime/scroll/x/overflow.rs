@@ -40,10 +40,13 @@ impl requests::ScrollTables {
                 || matches!(st.x.motion, XMotion::Momentum(_))
                 || elastic
                 || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
-        let max = st.x.max;
+        let defer_x = st.defer_upper_clamp[0];
+        let max = if defer_x { st.x.max.max(st.x.offset).max(f64::from(f32::MAX) * 0.5) } else { st.x.max };
         let stepped = if elastic {
             let brake = scroll_fling::CoastBrake::from_decel(st.coast_decel[0], shared_t_stop);
             st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant, brake)
+        } else if let Some(stepped) = scroll_offset::step_x_tween(st, max, dt, settled) {
+            stepped
         } else {
             let frame = mode::XFrame {
                 spring: st.spring,
@@ -77,7 +80,11 @@ impl requests::ScrollTables {
             st.frame_scroll_motion = true;
         }
         if !st.coast_elastic[0] {
-            let clamped = scroll_offset::clamp_axis_offset(st.x.offset, st.x.max);
+            let clamped = if defer_x {
+                if st.x.offset.is_finite() { st.x.offset.max(0.0) } else { 0.0 }
+            } else {
+                scroll_offset::clamp_axis_offset(st.x.offset, st.x.max)
+            };
             if !st.x.offset.is_finite() || (clamped - st.x.offset).abs() > 1e-6 {
                 st.x.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
@@ -227,9 +234,47 @@ impl RuntimeCore {
         highlight: Option<&str>,
         instant: bool,
         exact_virtual: Option<(&str, &str)>,
+        focus_ring: bool,
     ) {
+        self.reveal_row_x_inner(app, scope, key, highlight, instant, exact_virtual, focus_ring, &[]);
+    }
+
+    /// [`Self::reveal_row_x`] respecting `r`'s per-viewport horizontal skip list.
+    pub(crate) fn reveal_row_x_for(
+        &mut self,
+        app: &mut dyn AppDriver,
+        r: &crate::runtime::ScrollReveal,
+        instant: bool,
+        exact_virtual: Option<(&str, &str)>,
+    ) {
+        self.reveal_row_x_inner(
+            app,
+            r.scope.as_deref(),
+            &r.key,
+            r.highlight.as_deref(),
+            instant,
+            exact_virtual,
+            r.focus_ring,
+            &r.skip_viewports,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reveal_row_x_inner(
+        &mut self,
+        app: &mut dyn AppDriver,
+        scope: Option<&str>,
+        key: &str,
+        highlight: Option<&str>,
+        instant: bool,
+        exact_virtual: Option<(&str, &str)>,
+        focus_ring: bool,
+        skip_viewports: &[(NodeId, crate::el::ScrollAxes)],
+    ) {
+        let mut was: Option<(NodeId, f64, Option<super::super::reveal::focus::PrevGlide>, f64, scroll_offset::GlideCurve)> = None;
         for pass in 0..4 {
             let mut estimated = false;
+            let mut target_idx = None;
             let geometry = exact_virtual
                 .map_or_else(
                     || self.resolve_reveal_target(scope, key, highlight),
@@ -237,13 +282,10 @@ impl RuntimeCore {
                 )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
-                    let v = std::iter::successors(self.tree.node(i).parent(), |&p| {
-                        self.tree.node(p).parent()
-                    })
-                    .take_while(|&p| in_scope(&self.tree.node(p).path, scope))
-                    .find(|&p| {
-                        self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.x()
-                    })?;
+                    target_idx = Some(i);
+                    let v = self
+                        .scroll_viewport_x(i)
+                        .filter(|&p| in_scope(&self.tree.node(p).path, scope))?;
                     let view = self.tree.node(v);
                     let vt = self.node_target(v);
                     let start = match view.flow() {
@@ -291,49 +333,82 @@ impl RuntimeCore {
             let Some((v, left, width, viewport)) = geometry else {
                 return;
             };
-            if self.tree.node(v).hidden() {
+            let v_node = self.tree.node(v);
+            if v_node.hidden() || skip_viewports.iter().any(|&(id, a)| id == v_node.id && a.x()) {
                 return;
             }
             let (margin, id) = (
-                f64::from(self.tree.node(v).scroll_edges.margin),
+                self.apply_focus_ring_margin(
+                    scroll_edge::reveal_margins_x(self.tree.node(v)),
+                    target_idx,
+                    v,
+                    true,
+                    viewport - width,
+                    focus_ring,
+                ),
                 self.tree.node(v).id,
             );
             let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));
-            let cur = {
+            let focus_curve = (pass == 0)
+                .then(|| self.focus_reveal_curve(v, focus_ring, instant))
+                .flatten();
+            let (cur, base, prev_glide) = {
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                     return;
                 };
                 st.x.max = max;
-                st.x.offset
+                let base = if focus_curve.is_some() {
+                    super::super::reveal::focus::glide_base_x(st, max)
+                } else {
+                    st.x.offset
+                };
+                (st.x.offset, base, super::super::reveal::focus::prev_glide_x(st, max))
             };
-            let raw_offset =
-                scroll_edge::reveal(cur, left, width, viewport, margin).clamp(0.0, max);
+            let raw_offset = if focus_ring {
+                scroll_edge::reveal_focus_sides(base, left, width, viewport, margin)
+            } else {
+                scroll_edge::reveal_sides(base, left, width, viewport, margin)
+            }.clamp(0.0, max);
+            if focus_curve.is_some() && !estimated && prev_glide.is_some() && (raw_offset - base).abs() <= 0.5 {
+                return;
+            }
             let offset = if estimated {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.snap.clear_axis(true);
                 }
                 raw_offset
-            } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
-                let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
-                let vis_lo = left + width + eff_margin - viewport;
-                let vis_hi = left - eff_margin;
+            } else if pass > 0 || (raw_offset - base).abs() > 1e-6 {
+                let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);
+                let vis_lo = left + width + me - viewport;
+                let vis_hi = left - ms;
                 self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
             } else {
-                cur
+                base
             };
-            if (offset - cur).abs() < 1e-6 && pass > 0 {
+            if focus_curve.is_some() && !estimated && prev_glide.is_some() && (offset - base).abs() <= 0.5 {
                 return;
             }
-            if offset.is_finite() && (!cur.is_finite() || (offset - cur).abs() > 1e-6) {
+            if let Some(curve) = focus_curve {
+                was = Some((id, cur, prev_glide, viewport, curve));
+            }
+            if (offset - cur).abs() < 1e-6 && pass > 0 {
+                break;
+            }
+            let stop_glide = focus_curve.is_some() && prev_glide.is_some();
+            if offset.is_finite() && (!cur.is_finite() || (offset - cur).abs() > 1e-6 || stop_glide) {
                 self.interrupt_scroll_coast(Some((id, true)));
             }
             if let Some(st) = self.scroll.scrolls.get_mut(&id)
-                && offset != st.x.offset
+                && (offset != st.x.offset || stop_glide)
             {
+                let before = st.x.offset;
                 st.x.offset = offset;
                 st.x.motion = XMotion::Rest;
+                st.tween[0] = None;
                 st.moved();
-                st.note_source(crate::ScrollSource::Programmatic);
+                if offset != before {
+                    st.note_source(crate::ScrollSource::Programmatic);
+                }
             }
             let window = if pass == 0 {
                 self.virtual_window_changed()
@@ -341,12 +416,12 @@ impl RuntimeCore {
                 self.virtual_viewport_uncovered()
             };
             if !window {
-                return;
+                break;
             }
             self.commit_virtual_scroll(
                 app,
                 &Tx {
-                    commit: if instant {
+                    commit: if instant || was.is_some() {
                         Commit::Instant
                     } else {
                         Commit::Animate
@@ -354,6 +429,16 @@ impl RuntimeCore {
                     ..Tx::default()
                 },
             );
+        }
+        if let Some((id, start, prev_glide, viewport, curve)) = was
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+            && (st.x.offset - start).abs() > 0.5
+        {
+            let end = st.x.offset;
+            super::super::reveal::focus::launch_focus_glide_x(st, curve, start, end, viewport, prev_glide);
+            if self.virtual_window_changed() {
+                self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            }
         }
     }
 }

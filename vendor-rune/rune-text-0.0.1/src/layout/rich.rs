@@ -5,6 +5,7 @@ use std::num::NonZeroU8;
 
 use crate::*;
 
+pub use rune_text_types::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
 pub use rune_text_types::spec::DEFAULT_MONO_TAB_COLUMNS;
 pub(crate) use rune_text_types::spec::text_dir_of;
 
@@ -21,10 +22,17 @@ fn keep_cache(cache: bool) -> Keep {
 pub struct RichLayoutOptions {
     align: Alignment,
     wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
     direction: crate::BaseDirection,
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
+    word_break: WordBreak,
+    text_box_trim: TextBoxTrim,
+    text_box_edge: TextBoxEdge,
+    word_spacing_bits: u32,
+    font_width_bits: u32,
+    font_synthesis: FontSynthesis,
     language: Option<Language>,
 }
 
@@ -33,10 +41,17 @@ impl Default for RichLayoutOptions {
         RichLayoutOptions {
             align: Alignment::Start,
             wrap_anywhere: false,
+            wrap_trailing_spaces: false,
             direction: crate::BaseDirection::Auto,
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
+            word_break: WordBreak::Normal,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::TEXT,
+            word_spacing_bits: 0,
+            font_width_bits: FontWidth::NORMAL.ratio().to_bits(),
+            font_synthesis: FontSynthesis::ALL,
             language: None,
         }
     }
@@ -58,6 +73,14 @@ impl RichLayoutOptions {
     /// `El::wrap_anywhere` does. Words that fit still break at spaces.
     pub fn wrap_anywhere(mut self) -> Self {
         self.wrap_anywhere = true;
+        self
+    }
+
+    /// Wraps overflowing trailing spaces, tabs, and ideographic spaces onto the next line instead
+    /// of letting them hang past the wrap width, matching CSS `white-space: break-spaces` and
+    /// `El::wrap_trailing_spaces`. Off by default.
+    pub fn wrap_trailing_spaces(mut self) -> Self {
+        self.wrap_trailing_spaces = true;
         self
     }
 
@@ -108,6 +131,79 @@ impl RichLayoutOptions {
     #[inline]
     pub(crate) const fn line_height_mode_value(self) -> LineHeightMode { self.line_height_mode }
 
+    /// Sets the word-breaking mode for this paragraph (default [`WordBreak::Normal`]).
+    pub fn word_break(mut self, mode: WordBreak) -> Self {
+        self.word_break = mode;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn word_break_value(self) -> WordBreak { self.word_break }
+
+    /// Sets which block edges of this paragraph to trim (default [`TextBoxTrim::None`]).
+    pub fn text_box_trim(mut self, trim: TextBoxTrim) -> Self {
+        self.text_box_trim = trim;
+        self
+    }
+
+    /// Sets the over and under font-metric edges used when [`Self::text_box_trim`] is active.
+    pub fn text_box_edge(mut self, over: TextBoxOver, under: TextBoxUnder) -> Self {
+        self.text_box_edge = TextBoxEdge::new(over, under);
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn text_box_trim_value(self) -> TextBoxTrim { self.text_box_trim }
+
+    #[inline]
+    pub(crate) const fn text_box_edge_value(self) -> TextBoxEdge { self.text_box_edge }
+
+    /// Sets extra word spacing in logical points added to each word separator (default `0.0`),
+    /// matching CSS `word-spacing`. Non-finite values are treated as `0.0`.
+    pub fn word_spacing(mut self, points: f32) -> Self {
+        let v = if points.is_finite() && points != 0.0 { points } else { 0.0 };
+        self.word_spacing_bits = v.to_bits();
+        self
+    }
+
+    /// Sets the requested font width for face matching and the variable `wdth` axis (default
+    /// [`FontWidth::NORMAL`]). Non-finite or non-positive widths reset to [`FontWidth::NORMAL`].
+    pub fn font_width(mut self, width: FontWidth) -> Self {
+        self.font_width_bits = width.sanitized().ratio().to_bits();
+        self
+    }
+
+    /// Controls whether faux bold (`weight`) and faux oblique (`style`) are synthesized when a
+    /// family has no matching face (default both `true`).
+    pub const fn font_synthesis(mut self, weight: bool, style: bool) -> Self {
+        self.font_synthesis = FontSynthesis::new(weight, style);
+        self
+    }
+
+    #[doc(hidden)]
+    pub const fn with_font_synthesis(mut self, synthesis: FontSynthesis) -> Self {
+        self.font_synthesis = synthesis;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn word_spacing_value(self) -> f32 { f32::from_bits(self.word_spacing_bits) }
+
+    #[inline]
+    pub(crate) const fn font_width_value(self) -> FontWidth {
+        FontWidth::from_ratio(f32::from_bits(self.font_width_bits))
+    }
+
+    #[inline]
+    pub(crate) const fn font_synthesis_value(self) -> FontSynthesis { self.font_synthesis }
+
+    #[inline]
+    pub(crate) const fn has_default_font_extras(self) -> bool {
+        self.word_spacing_bits == 0
+            && self.font_width_bits == FontWidth::NORMAL.ratio().to_bits()
+            && self.font_synthesis.is_all()
+    }
+
     /// Overrides the content language (BCP 47 tag, e.g. `"ja"`, `"zh-Hant"`, `"fr"`).
     /// Empty or whitespace-only tags clear it; malformed tags are ignored.
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
@@ -137,6 +233,10 @@ impl RichLayoutOptions {
     #[inline]
     pub(crate) fn is_wrap_anywhere(self) -> bool {
         self.wrap_anywhere
+    }
+    #[inline]
+    pub(crate) fn is_wrap_trailing_spaces(self) -> bool {
+        self.wrap_trailing_spaces
     }
     #[inline]
     pub(crate) fn mono_tab_columns_value(self) -> NonZeroU8 {
@@ -290,12 +390,34 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<BrokenParagraph> {
+        self.layout_rich_styled_no_wrap(text, spans, span_styles, &[], style, scale, max_width, options)
+    }
+
+    /// [`layout_rich_styled`](Self::layout_rich_styled) with normalized `no_wrap_ranges` kept
+    /// whole across soft line breaks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout_rich_styled_no_wrap(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        no_wrap_ranges: &[(u32, u32)],
+        style: TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        options: RichLayoutOptions,
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
+                no_wrap_ranges,
                 span_styles,
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,
+                word_break: options.word_break,
+                text_box_trim: options.text_box_trim,
+                text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
                 wrap_anywhere: options.wrap_anywhere,
+                wrap_trailing_spaces: options.wrap_trailing_spaces,
                 dir: options.text_dir(),
                 language: options.language,
                 ..TextInput::plain(text, spans, style)
@@ -344,6 +466,10 @@ impl TextSystem {
             && spans.is_empty()
             && span_styles.is_empty()
             && options.language.is_none()
+            && options.word_break == WordBreak::Normal
+            && !options.wrap_trailing_spaces
+            && options.text_box_trim == TextBoxTrim::None
+            && options.has_default_font_extras()
             && options.text_dir() != TextDir::Fixed(Flow::Rtl)
         {
             let wrap = if options.wrap_anywhere {
@@ -382,7 +508,11 @@ impl TextSystem {
             span_styles,
             mono_tab_columns: options.mono_tab_columns,
             line_height_mode: options.line_height_mode,
+            word_break: options.word_break,
+            text_box_trim: options.text_box_trim,
+            text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
             wrap_anywhere: options.wrap_anywhere,
+            wrap_trailing_spaces: options.wrap_trailing_spaces,
             dir: options.text_dir(),
             language: options.language,
             ..TextInput::plain(text, spans, style)
@@ -412,7 +542,9 @@ impl TextSystem {
             true,
         );
         let max = l.width();
-        let min = super::shape::min_content::scan_min_content_width(&l.shaped, options.wrap_anywhere)
+        let min = (!options.wrap_trailing_spaces)
+            .then(|| super::shape::min_content::scan_min_content_width(&l.shaped, options.wrap_anywhere))
+            .flatten()
             .map_or_else(
                 || {
                     let params = crate::engine::BreakParams {
@@ -420,6 +552,7 @@ impl TextSystem {
                         alignment: options.align,
                         alignment_options: crate::AlignmentOptions::default(),
                         wrap_anywhere: options.wrap_anywhere,
+                        wrap_trailing_spaces: options.wrap_trailing_spaces,
                         ..crate::engine::BreakParams::default()
                     };
                     self.engine_scratch
@@ -450,7 +583,11 @@ impl TextSystem {
                 inline_boxes,
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,
+                word_break: options.word_break,
+                text_box_trim: options.text_box_trim,
+                text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
                 wrap_anywhere: options.wrap_anywhere,
+                wrap_trailing_spaces: options.wrap_trailing_spaces,
                 dir: options.text_dir(),
                 language: options.language,
                 ..TextInput::plain(text, spans, style)

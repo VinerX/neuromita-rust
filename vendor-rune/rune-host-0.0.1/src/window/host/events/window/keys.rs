@@ -65,6 +65,100 @@ use super::*;
     }
 }
 
+/// Like [`clear_unfocused_blur_pointer`], preserving an active Wayland compositor-driven in-app
+/// payload drag owned by this window across a repeat `WindowEvent::Focused(false)`.
+#[doc(hidden)] pub fn clear_unfocused_blur_pointer_keep_app_drag(rt: &mut crate::runtime::RuntimeCore) -> bool {
+    if rt.has_active_pointer_interaction() || rt.any_button_down() {
+        rt.cancel_pointer_keep_app_drag();
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a macOS window blur should preserve hover and any started pointer press because key
+/// focus stayed within the same active application.
+#[inline]
+#[doc(hidden)] pub const fn should_keep_same_app_blur_pointer(
+    eligible: bool,
+    app_active: bool,
+    resigning: bool,
+) -> bool {
+    eligible && app_active && !resigning
+}
+
+/// Whether a blurred window is currently preserving hover and any started pointer press across a
+/// same-app key-window transfer (macOS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum SameAppBlurState {
+    #[default]
+    Idle,
+    /// Blurred while the app remained active at `deactivation_gen`; must finish cancelling pointer
+    /// and hover if the app later deactivates or the window stops being eligible.
+    Kept { deactivation_gen: u64 },
+}
+
+/// Outcome of stepping [`SameAppBlurState`] on blur or end-of-turn reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum SameAppBlurAction {
+    /// Leave pointer state unchanged.
+    None,
+    /// Finish cancelling the pointer and hover that an earlier same-app blur preserved.
+    CancelPointer,
+}
+
+impl SameAppBlurState {
+    /// Whether pointer state is currently preserved across a same-app blur.
+    #[inline]
+    #[doc(hidden)] pub const fn is_kept(self) -> bool {
+        matches!(self, Self::Kept { .. })
+    }
+
+    /// Clears kept blur state when the window regains key focus.
+    #[inline]
+    #[doc(hidden)] pub fn on_focus_gained(&mut self) {
+        *self = Self::Idle;
+    }
+
+    /// Records a blur decision at `deactivation_gen`, returning [`SameAppBlurAction::CancelPointer`]
+    /// if a previously kept blur must now finish cancelling.
+    #[doc(hidden)] pub fn on_blur(&mut self, keep: bool, deactivation_gen: u64) -> SameAppBlurAction {
+        if keep {
+            *self = Self::Kept { deactivation_gen };
+            SameAppBlurAction::None
+        } else {
+            let was_kept = self.is_kept();
+            *self = Self::Idle;
+            if was_kept { SameAppBlurAction::CancelPointer } else { SameAppBlurAction::None }
+        }
+    }
+
+    /// Reconciles a kept blur against current focus, window eligibility, and app activity.
+    #[doc(hidden)] pub fn reconcile(
+        &mut self,
+        focused: bool,
+        eligible: bool,
+        app_active: bool,
+        resigning: bool,
+        deactivation_gen: u64,
+    ) -> SameAppBlurAction {
+        let Self::Kept { deactivation_gen: kept_gen } = *self else {
+            return SameAppBlurAction::None;
+        };
+        if focused {
+            *self = Self::Idle;
+            return SameAppBlurAction::None;
+        }
+        if !should_keep_same_app_blur_pointer(eligible, app_active, resigning)
+            || deactivation_gen != kept_gen
+        {
+            *self = Self::Idle;
+            return SameAppBlurAction::CancelPointer;
+        }
+        SameAppBlurAction::None
+    }
+}
+
 impl Host {
     /// Whether a native `WindowEvent::Focused` transition should be delivered to
     /// `App::on_focus` and `El::on_window_focus`: focus gains always deliver, while blurs
@@ -124,12 +218,55 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
-        if Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused) {
+        #[cfg(target_os = "macos")]
+        if !focused { self.drain_momentum_pace(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let keep_app_drag = !focused
+            && self.wayland
+            && self.app.rt().owns_active_app_drag()
+            && self.win.as_ref().is_some_and(|w| crate::platform::wayland::drop::owns_active_app_drag(&w.window));
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let keep_app_drag = false;
+        let deliver_focus = Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused);
+        #[cfg(target_os = "macos")]
+        let (keep_same_app_pointer, cancel_kept_pointer) = {
+            let app_active = crate::platform::macos::app_active::ns_app_is_active();
+            if focused {
+                if let Some(w) = self.win.as_mut() {
+                    w.native.same_app_blur.on_focus_gained(app_active);
+                }
+                (false, false)
+            } else {
+                let eligible = self.macos_same_app_blur_eligible();
+                let rt = self.app.rt();
+                let arm = deliver_focus
+                    || rt.has_active_pointer_interaction()
+                    || rt.any_button_down()
+                    || rt.pointer().is_some();
+                match self.win.as_mut() {
+                    Some(w) => {
+                        let (keep, action) = w.native.same_app_blur.on_blur(eligible, app_active, arm);
+                        (keep, action == SameAppBlurAction::CancelPointer)
+                    }
+                    None => (false, false),
+                }
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (keep_same_app_pointer, cancel_kept_pointer) = (false, false);
+        if deliver_focus {
             self.observability.report_focus(focused);
             // Deliver independently of drawable availability, including hide/occlusion.
-            self.app.window_focus(focused);
+            if keep_app_drag {
+                self.app.window_focus_keep_app_drag(focused);
+            } else if keep_same_app_pointer {
+                self.app.window_focus_keep_pointer(focused);
+            } else {
+                self.app.window_focus(focused);
+            }
             // The key window's App takes the menu bar, so its items act in this window.
             if focused { self.menus.claim(); }
+            self.app.set_menu_focus(focused);
             #[cfg(target_os = "windows")]
             if focused { self.sync_windows_menu_theme(); }
             self.shell(event_loop);
@@ -137,7 +274,18 @@ impl Host {
             // Clear unfocused held pointers, keys, and IME without firing `App::on_focus(false)` or
             // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
             // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
-            if clear_unfocused_blur_pointer(self.app.rt_mut()) {
+            let cleared = if keep_app_drag {
+                clear_unfocused_blur_pointer_keep_app_drag(self.app.rt_mut())
+            } else if keep_same_app_pointer {
+                let _ = self.app.rt_mut().release_pointer_lock();
+                false
+            } else if cancel_kept_pointer {
+                self.app.rt_mut().finish_blur_pointer();
+                true
+            } else {
+                clear_unfocused_blur_pointer(self.app.rt_mut())
+            };
+            if cleared {
                 self.control_click = false;
             }
             self.app.keys_lost();
@@ -162,8 +310,12 @@ impl Host {
                     crate::time::now() + crate::window::surface::pacing::OCCLUDED_RETRY,
                 ));
             }
-        } else if !focused && !self.life.finished() && self.is_minimized_now() {
+            if !self.is_away_for_hidden_surface() && self.note_hidden_surface_shown() && let Some(w) = self.win.as_ref() {
+                w.request_redraw();
+            }
+        } else if !focused && !self.life.finished() && self.is_away_for_hidden_surface() {
             self.shrink_macos_unseen_drawable();
+            self.note_hidden_surface_away(crate::time::now());
         }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
             if focused && !self.is_minimized_now() {
@@ -178,8 +330,24 @@ impl Host {
     #[doc(hidden)] pub fn on_modifiers_changed(&mut self, m: winit::event::Modifiers) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        let prev_mods = self.mods;
         #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))]
         let mut redraw = app.modifiers(&mut self.mods, m.state());
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        {
+            use winit::keyboard::ModifiersState;
+            #[cfg(target_os = "windows")]
+            let mask = ModifiersState::SHIFT | ModifiersState::CAPS_LOCK;
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            let mask = ModifiersState::SHIFT
+                | ModifiersState::CAPS_LOCK
+                | ModifiersState::CONTROL
+                | ModifiersState::SUPER;
+            if (prev_mods ^ m.state()).intersects(mask) {
+                crate::platform::input_source::mark_dirty_in_turn();
+            }
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && app.rt().dragging_files() {
             redraw |= app.rt_mut().update_drag_mods(crate::window::map_mods(self.mods));
@@ -214,12 +382,19 @@ impl Host {
             rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
+        rune_el::hooks::set_focus_claims_menu_keys(focused && rt.focus_claims_menu_keys());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
                 | winit::keyboard::ModifiersState::NUM_LOCK
                 | winit::keyboard::ModifiersState::SCROLL_LOCK;
-            self.control_click = false;
+            #[cfg(target_os = "macos")]
+            let kept_pointer = l.native.same_app_blur.is_kept();
+            #[cfg(not(target_os = "macos"))]
+            let kept_pointer = false;
+            if !kept_pointer {
+                self.control_click = false;
+            }
             let next_ext = rt
                 .key_modifier_state()
                 .with_alt_graph(false)
@@ -247,6 +422,10 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         self.sync_windows_input_pane_focus();
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+        if focused {
+            crate::platform::input_source::mark_dirty_in_turn();
+        }
     }
 
     #[doc(hidden)] pub fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
@@ -263,6 +442,17 @@ impl Host {
         #[cfg(target_os = "windows")]
         if event.state == ElementState::Pressed {
             self.note_windows_hardware_key();
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(
+            event.physical_key,
+            winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::ShiftLeft
+                    | winit::keyboard::KeyCode::ShiftRight
+                    | winit::keyboard::KeyCode::CapsLock
+            )
+        ) {
+            crate::platform::input_source::mark_dirty_in_turn();
         }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
@@ -304,6 +494,16 @@ impl Host {
             }
             return;
         }
+        if pressed && let Some(preedit) = host_events::ime_take_dead_key_preedit(&l.window) {
+            host_events::dead_key_with_preedit(app.rt_mut(), &event, self.mods, preedit);
+            // Drain immediately so a handler claiming the dead key discards AppKit's marked text
+            // before the next `keyDown:` reaches `NSTextInputContext`.
+            if !self.run_immediate_dispatch(event_loop) {
+                self.reset_frame_hold();
+                if let Some(l) = &self.win { l.request_redraw(); }
+            }
+            return;
+        }
         // A menu item handing Rune its key: it acts after, if no handler takes it. So do
         // Windows' Alt+F4 close shortcut and the window menu's Alt+Space.
         let suppress = self.ime.step_dead_key(&event);
@@ -323,11 +523,13 @@ impl Host {
                 _ => None,
             };
             match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods, self.mods.alt_graph()) {
-                Some((run, false)) => {
+                Some((run, keys_first)) if keys_first || app.rt().focus_claims_menu_keys() => {
+                    Some(crate::runtime::Unhandled::Menu(run))
+                }
+                Some((run, _)) => {
                     run();
                     return;
                 }
-                Some((run, true)) => Some(crate::runtime::Unhandled::Menu(run)),
                 None => None,
             }
         } else {
@@ -426,6 +628,52 @@ impl Host {
             self.reset_frame_hold();
             if let Some(l) = &self.win {
                 l.request_redraw();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_same_app_blur_eligible(&self) -> bool {
+        !self.life.finished()
+            && self.life.shown()
+            && !self.launcher()
+            && !self.is_away_for_hidden_surface()
+            && !self.file_dialog.is_active(self.app.rt())
+            && self.win.as_ref().is_some_and(|w| {
+                w.native.panel.is_none() && w.window.is_visible() != Some(false)
+            })
+    }
+
+    /// Cancels hover and any started press preserved across a macOS same-app key-window blur once
+    /// the application deactivates (or the window stops being shown/eligible).
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn reconcile_macos_same_app_blur(&mut self) {
+        if !self.win.as_ref().is_some_and(|w| w.native.same_app_blur.is_kept()) {
+            return;
+        }
+        let focused = self.app.rt().window_has_focus();
+        let eligible = self.macos_same_app_blur_eligible();
+        let app_active = crate::platform::macos::app_active::ns_app_is_active();
+        let action = match self.win.as_mut() {
+            Some(w) => w.native.same_app_blur.reconcile(focused, eligible, app_active),
+            None => return,
+        };
+        if action != SameAppBlurAction::CancelPointer {
+            return;
+        }
+        self.app.rt_mut().finish_blur_pointer();
+        self.control_click = false;
+        let stale = self.app.rt().stale();
+        if let Some(l) = self.win.as_mut() {
+            l.apply_cursor_core(self.app.rt(), false);
+            if stale || self.frame_hold.is_holding() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
+                l.request_redraw();
+                let _ = crate::window::frame_hold::step(
+                    &mut self.frame_hold,
+                    crate::window::FrameHoldEvent::Reset,
+                );
             }
         }
     }

@@ -48,7 +48,7 @@ pub struct CommandEncoder {
     id: u64,
     slot: Option<SharedEncoder>,
     pool: Option<Arc<ExportsScratchPool>>,
-    hub: Arc<ErrorHub>,
+    pub(super) hub: Arc<ErrorHub>,
 }
 
 impl Drop for CommandEncoder {
@@ -298,10 +298,15 @@ impl CommandEncoder {
         buffer_transitions: impl Iterator<Item = BufferTransition<&'a Buffer>>,
         texture_transitions: impl Iterator<Item = TextureTransition<&'a Texture>>,
     ) {
-        let has_buf = buffer_transitions.count() != 0;
+        let (mut has_buf, mut destroyed_buf) = (false, false);
+        for bt in buffer_transitions {
+            let Some(raw) = bt.buffer.raw_vulkan() else { continue };
+            if raw.inner.is_destroyed() { destroyed_buf = true; } else { has_buf = true; }
+        }
         let texs: SmallBuf<_, 8> = texture_transitions.collect();
         let hub = &self.hub;
         self.with_enc(|enc| {
+            if destroyed_buf { hub.report_validation("transition_resources: buffer has been destroyed"); }
             if has_buf { enc.flush_pending_transfer_barrier(); }
             for tt in texs {
                 let Some(raw) = tt.texture.raw_vulkan() else { continue };
@@ -316,7 +321,9 @@ impl CommandEncoder {
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
 
-    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
+    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> { self.begin_render_pass_inner(desc, None) }
+
+    pub(super) fn begin_render_pass_inner<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>, density_map: Option<&super::density_map::VkFragmentDensityMap>) -> RenderPass<'a> {
         let hub = Arc::clone(&self.hub);
         let slot = self.slot();
         if slot
@@ -370,10 +377,7 @@ impl CommandEncoder {
             },
             None => None,
         };
-        let raw_desc = RenderPassDesc {
-            color_attachments: &color_atts[..color_len],
-            depth_stencil_attachment: ds_att,
-        };
+        let raw_desc = RenderPassDesc { color_attachments: &color_atts[..color_len], depth_stencil_attachment: ds_att };
         let ts_in = desc.timestamp_writes.as_ref().map(|t| {
             (t.query_set.raw.as_ref(), t.beginning_of_pass_write_index, t.end_of_pass_write_index)
         });
@@ -381,7 +385,8 @@ impl CommandEncoder {
         let queries = validate::resolve_pass_timestamps(&enc.shared, ts_in)
             .and_then(|(b, e)| validate::resolve_pass_occlusion(&enc.shared, occ_in).map(|o| (b, e, o)));
         let began = queries.and_then(|(begin_ts, end_ts, oqs)| {
-            enc.begin_render_pass_with_pre(&raw_desc, |e| {
+            super::super::multiview::validate_pass_occlusion(desc.multiview_mask, oqs.is_some())?;
+            enc.begin_render_pass_with_pre(&raw_desc, desc.multiview_mask, density_map.map(|d| (&d.view, d.format)), |e| {
                 // Reset occlusion pool outside the pass and write begin timestamp only after pass setup succeeds (P1-7).
                 if let Some(ref o) = oqs { e.reset_query_set(o, 0..o.count())?; }
                 if let Some((qs, idx)) = begin_ts { e.write_timestamp(qs, idx)?; }
@@ -506,21 +511,33 @@ impl RenderPass<'_> {
     }
 
     fn with_raw_pass(&mut self, f: impl FnOnce(&mut super::super::command::VulkanRenderPass<'_>, &ErrorHub)) {
+        // Restores occlusion-query state on return or unwind without running `VulkanRenderPass::drop`.
+        struct Restore<'a, 'e> {
+            temp: core::mem::ManuallyDrop<super::super::command::VulkanRenderPass<'e>>,
+            qs: &'a mut Option<VulkanQuerySet>,
+            active: &'a mut Option<u32>,
+        }
+        impl Drop for Restore<'_, '_> {
+            fn drop(&mut self) {
+                *self.qs = self.temp.occlusion_query_set.take();
+                *self.active = self.temp.active_occlusion_query.take();
+            }
+        }
         if !self.active { return; }
         let Some(slot) = self.slot.as_ref() else { return };
         let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else { return };
-        let mut temp = super::super::command::VulkanRenderPass {
-            encoder: enc,
-            occlusion_query_set: self.occlusion_query_set.take(),
-            active_occlusion_query: self.active_occlusion_query.take(),
-            end_timestamp: None,
+        let mut restore = Restore {
+            temp: core::mem::ManuallyDrop::new(super::super::command::VulkanRenderPass {
+                encoder: enc,
+                occlusion_query_set: self.occlusion_query_set.take(),
+                active_occlusion_query: self.active_occlusion_query.take(),
+                end_timestamp: None,
+            }),
+            qs: &mut self.occlusion_query_set,
+            active: &mut self.active_occlusion_query,
         };
-        f(&mut temp, &self.hub);
-        self.occlusion_query_set = temp.occlusion_query_set.take();
-        self.active_occlusion_query = temp.active_occlusion_query.take();
-        // Do not run `VulkanRenderPass::drop` (which ends the render pass); `exports::RenderPass::drop` ends it.
-        core::mem::forget(temp);
+        f(&mut restore.temp, &self.hub);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
@@ -607,15 +624,12 @@ impl RenderPass<'_> {
         });
     }
 
-    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = indirect_buffer.raw_vulkan() else { return };
-        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } });
-    }
-
-    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = indirect_buffer.raw_vulkan() else { return };
-        self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } });
-    }
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } }); } }
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect(buf, indirect_offset, count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { if let Some(buf) = indirect_buffer.raw_vulkan() { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect(buf, indirect_offset, count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) { if let (Some(buf), Some(cb)) = (indirect_buffer.raw_vulkan(), count_buffer.raw_vulkan()) { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_vk_error(hub, &err); } }); } }
+    pub fn multi_draw_indexed_indirect_count(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count_buffer: &Buffer, count_buffer_offset: BufferAddress, max_count: u32) { if let (Some(buf), Some(cb)) = (indirect_buffer.raw_vulkan(), count_buffer.raw_vulkan()) { self.with_raw_pass(|p, hub| { if let Err(err) = p.multi_draw_indexed_indirect_count(buf, indirect_offset, cb, count_buffer_offset, max_count) { report_vk_error(hub, &err); } }); } }
 
     pub fn begin_occlusion_query(&mut self, query_index: u32) {
         self.with_raw_pass(|p, hub| { if let Err(err) = p.begin_occlusion_query(query_index) { report_vk_error(hub, &err); } });
@@ -638,6 +652,7 @@ impl Drop for RenderPass<'_> {
         if !self.active { return; }
         self.active = false;
         let Some(slot) = self.slot.take() else { return };
+        let (mut unclosed_query, mut ts_err) = (false, None);
         let had_enc = {
             let mut guard = lock_unpoison(&slot.enc);
             if let Some(enc) = guard.as_mut() {
@@ -645,7 +660,7 @@ impl Drop for RenderPass<'_> {
                     // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
                     unsafe { enc.shared.raw.cmd_end_query(enc.active, qs.raw(), index) };
                     enc.record_cmd(1);
-                    self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
+                    unclosed_query = true;
                 }
                 // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
                 unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
@@ -653,12 +668,16 @@ impl Drop for RenderPass<'_> {
                 enc.pass_binds.reset();
                 enc.flush_post_pass_transitions();
                 if let Some((qs, idx)) = self.end_timestamp.take() {
-                    if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
+                    ts_err = enc.write_timestamp(&qs, idx).err();
                 }
                 true
             } else { false }
         };
         if had_enc { slot.active_pass.store(false, Ordering::Release); }
+        if unclosed_query {
+            self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
+        }
+        if let Some(err) = ts_err { report_vk_error(&self.hub, &err); }
     }
 }
 
@@ -693,12 +712,11 @@ impl ComputePass<'_> {
         let Some(slot) = self.slot.as_ref() else { return };
         let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else { return };
-        let mut temp = super::super::command::VulkanComputePass {
+        let mut temp = core::mem::ManuallyDrop::new(super::super::command::VulkanComputePass {
             encoder: enc,
             end_timestamp: None,
-        };
+        });
         f(&mut temp, &self.hub);
-        core::mem::forget(temp);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
@@ -756,18 +774,20 @@ impl Drop for ComputePass<'_> {
         if !self.active { return; }
         self.active = false;
         let Some(slot) = self.slot.take() else { return };
+        let mut ts_err = None;
         let had_enc = {
             let mut guard = lock_unpoison(&slot.enc);
             if let Some(enc) = guard.as_mut() {
                 enc.pass_binds.reset();
                 enc.flush_post_pass_transitions();
                 if let Some((qs, idx)) = self.end_timestamp.take() {
-                    if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
+                    ts_err = enc.write_timestamp(&qs, idx).err();
                 }
                 true
             } else { false }
         };
         if had_enc { slot.active_pass.store(false, Ordering::Release); }
+        if let Some(err) = ts_err { report_vk_error(&self.hub, &err); }
     }
 }
 

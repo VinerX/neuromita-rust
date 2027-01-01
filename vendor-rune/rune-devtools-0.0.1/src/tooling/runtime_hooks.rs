@@ -61,6 +61,14 @@ impl tooling_hooks::CommitMeterBackend for super::perf_warn::CommitMeter {
         super::perf_warn::CommitMeter::read(self, key, at);
     }
 
+    fn wants_noop_check(&self) -> bool {
+        super::perf_warn::CommitMeter::wants_noop_check(self)
+    }
+
+    fn rebuild_done(&mut self, unchanged: bool) {
+        super::perf_warn::CommitMeter::rebuild_done(self, unchanged);
+    }
+
     fn frame_ends(&mut self, scrolling: bool, committed: bool, instant: Option<&str>) {
         super::perf_warn::CommitMeter::frame_ends(self, scrolling, committed, instant);
     }
@@ -314,6 +322,8 @@ fn hot_original_only(f: &mut dyn FnMut()) {
         dev_tooling_enabled: || false,
         #[cfg(debug_assertions)]
         perf_warn_warm: super::perf_warn::warm,
+        #[cfg(debug_assertions)]
+        perf_warn_enabled: super::perf_warn::enabled,
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         record_first_view: super::perf_warn::launch::record_first_view,
         #[cfg(debug_assertions)]
@@ -322,6 +332,12 @@ fn hot_original_only(f: &mut dyn FnMut()) {
         overbuilt: super::perf_warn::overbuilt,
         #[cfg(debug_assertions)]
         virtual_remount_fallback: super::perf_warn::virtual_remount_fallback,
+        #[cfg(debug_assertions)]
+        scroll_spill: super::perf_warn::scroll_spill,
+        #[cfg(debug_assertions)]
+        virtual_list_feature_disabled: super::perf_warn::virtual_list_feature_disabled,
+        #[cfg(debug_assertions)]
+        retained_paint_caret_blink_fallback: super::perf_warn::retained_paint_caret_blink_fallback,
         #[cfg(debug_assertions)]
         poll_round_cap: super::perf_warn::poll_round_cap,
         #[cfg(debug_assertions)]

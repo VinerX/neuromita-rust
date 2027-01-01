@@ -5,6 +5,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[cfg(not(any(feature = "animated", test)))]
+#[path = "rgba.rs"]
+mod rgba;
+#[cfg(not(any(feature = "animated", test)))]
+pub use rgba::AnimatedRgba;
+#[cfg(not(any(feature = "animated", test)))]
+pub(crate) use rgba::{decode_animated_rgba_alive, keyed_id as animated_rgba_keyed_id};
+#[cfg(not(any(feature = "animated", test)))]
+pub(crate) enum StreamRgbaCursor {}
+
 const MIN_RATE: f32 = 0.01;
 const MAX_RATE: f32 = 64.0;
 
@@ -126,7 +136,7 @@ impl AnimationControl {
             feature = "png",
             all(
                 not(all(target_arch = "wasm32", target_os = "unknown")),
-                any(feature = "gif", feature = "webp")
+                any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))
             ),
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
         )
@@ -415,6 +425,15 @@ mod disabled {
         }
 
         #[inline]
+        pub(crate) fn next_frame_rgba(
+            &self,
+            _index: usize,
+            _cursor: &mut Option<crate::animated::StreamRgbaCursor>,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            match *self {}
+        }
+
+        #[inline]
         pub(crate) fn attach_source(&self, _source: &Arc<rune_core::live::Source>) {
             match *self {}
         }
@@ -452,7 +471,7 @@ mod disabled {
             feature = "png",
             all(
                 not(all(target_arch = "wasm32", target_os = "unknown")),
-                any(feature = "gif", feature = "webp")
+                any(feature = "gif", feature = "webp", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))
             ),
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
         )

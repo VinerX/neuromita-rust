@@ -23,6 +23,9 @@ use super::connection::{bounded_property_long_length, take_bounded_property_byte
 use super::cursor::plan_put_image_row_band;
 use super::dnd::MAX_DND_URI_LIST_BYTES;
 use super::event_loop::{restore_scratch, should_drain_ime};
+use super::input::{
+    root_xinput_event_mask, root_xinput_raw_event_mask, should_select_raw_device_events,
+};
 use super::events::{
     MAP_CLEAR_OCCLUSION_MASK, VISIBILITY_FULLY_OBSCURED, apply_configure_notify_state,
     apply_map_notify_state, apply_reparent_notify_state, apply_unmap_notify_state,
@@ -53,6 +56,7 @@ fn make_window_state(
         parent,
         inner_size: size,
         inner_position: pos,
+        initial_position: None,
         scale_factor: 1.0,
         title: String::new(),
         resizable: true,
@@ -72,6 +76,7 @@ fn make_window_state(
         cursor_visible: true,
         transient_cursor: None,
         cursor_grab: CursorGrabMode::None,
+        locked_cursor_pos: None,
     })
 }
 
@@ -581,4 +586,363 @@ fn visibility_notify_obscured_tracks_occlusion_separately_from_minimized_and_cle
     assert_eq!(hidden.load(Ordering::Acquire) & (HIDDEN_MASK | OCCLUDED_OBSCURED), 0);
     assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), Some(false));
     assert_eq!(hidden.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn root_xinput_event_mask_always_tracks_hierarchy_and_device_changes() {
+    use crate::event::DeviceEvents;
+    use rune_x11::xinput::XIEventMask;
+
+    let base = XIEventMask::HIERARCHY | XIEventMask::DEVICE_CHANGED;
+    assert_eq!(root_xinput_event_mask(), base);
+    assert_eq!(root_xinput_raw_event_mask(false), XIEventMask::default());
+    assert_eq!(
+        root_xinput_raw_event_mask(true),
+        XIEventMask::RAW_MOTION
+            | XIEventMask::RAW_BUTTON_PRESS
+            | XIEventMask::RAW_BUTTON_RELEASE
+            | XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE,
+    );
+
+    assert!(!should_select_raw_device_events(DeviceEvents::Never, false));
+    assert!(!should_select_raw_device_events(DeviceEvents::Never, true));
+    assert!(!should_select_raw_device_events(DeviceEvents::WhenFocused, false));
+    assert!(should_select_raw_device_events(DeviceEvents::WhenFocused, true));
+    assert!(should_select_raw_device_events(DeviceEvents::Always, false));
+    assert!(should_select_raw_device_events(DeviceEvents::Always, true));
+}
+
+#[test]
+fn x11_locked_cursor_pos_saves_restores_clamps_and_skips_unfocused() {
+    use super::window::step_locked_cursor_pos;
+
+    let size = PhysicalSize::new(480, 320);
+    let mut saved = None;
+
+    // Entering Locked records the queried position; re-applying Locked preserves it.
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::None, CursorGrabMode::Locked, Some((120, 80)), true, size),
+        None,
+    );
+    assert_eq!(saved, Some((120, 80)));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::Locked, Some((300, 200)), true, size),
+        None,
+    );
+    assert_eq!(saved, Some((120, 80)));
+
+    // Leaving Locked while focused restores the saved point, clamped to the current window size.
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::None, None, true, PhysicalSize::new(100, 60)),
+        Some((99, 59)),
+    );
+    assert_eq!(saved, None);
+
+    // Leaving Locked on blur clears the saved point without warping the cursor.
+    saved = Some((120, 80));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::None, None, false, size),
+        None,
+    );
+    assert_eq!(saved, None);
+
+    // Leaving Locked to Confined while focused restores; zero-sized window skips warping.
+    saved = Some((-5, 40));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::Confined, None, true, size),
+        Some((0, 40)),
+    );
+    saved = Some((10, 10));
+    assert_eq!(
+        step_locked_cursor_pos(&mut saved, CursorGrabMode::Locked, CursorGrabMode::None, None, true, PhysicalSize::new(0, 100)),
+        None,
+    );
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn x11_fullscreen_initial_position_and_normal_hints_target_requested_monitor() {
+    use rune_x11::properties::WmSizeHintsSpecification;
+
+    use super::hints::{build_normal_hints, fullscreen_target_move, initial_x11_position};
+    use crate::dpi::Position;
+    use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId};
+
+    let mon2 = MonitorHandle::new(MonitorInfo {
+        name: Some("DP-2".into()),
+        size: PhysicalSize::new(2560, 1440),
+        position: PhysicalPosition::new(1920, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::X11(2),
+        video_modes: vec![],
+    });
+    let fs_mon2 = Fullscreen::Borderless(Some(mon2));
+
+    // No position + explicit fullscreen monitor -> monitor origin.
+    assert_eq!(initial_x11_position(None, Some(&fs_mon2), 1.0), Some((1920, 0)));
+    // Position already on target monitor -> keep saved position.
+    assert_eq!(
+        initial_x11_position(Some(Position::Physical(PhysicalPosition::new(2100, 120))), Some(&fs_mon2), 1.0),
+        Some((2100, 120)),
+    );
+    // Stale position on monitor 1 + explicit monitor 2 -> monitor 2 origin.
+    assert_eq!(
+        initial_x11_position(Some(Position::Physical(PhysicalPosition::new(100, 100))), Some(&fs_mon2), 1.0),
+        Some((1920, 0)),
+    );
+    // Neither position nor explicit monitor -> WM chooses.
+    assert_eq!(initial_x11_position(None, Some(&Fullscreen::Borderless(None)), 1.0), None);
+
+    // Move only when the window's center is outside the target monitor.
+    assert_eq!(
+        fullscreen_target_move(Some(&fs_mon2), PhysicalPosition::new(100, 100), PhysicalSize::new(800, 600)),
+        Some((1920, 0)),
+    );
+    assert_eq!(
+        fullscreen_target_move(Some(&fs_mon2), PhysicalPosition::new(2000, 100), PhysicalSize::new(800, 600)),
+        None,
+    );
+
+    // `USPosition` is emitted before the window is mapped, and omitted once mapped.
+    let state = make_window_state(
+        1,
+        PhysicalSize::new(1280, 800),
+        PhysicalPosition::new(1920, 0),
+        Visibility::YesWait,
+        true,
+        Some(Some(Fullscreen::Borderless(None))),
+    );
+    {
+        let mut st = state.lock().unwrap();
+        st.initial_position = Some((1920, 0));
+        assert_eq!(
+            build_normal_hints(&st).position,
+            Some((WmSizeHintsSpecification::UserSpecified, 1920, 0)),
+        );
+        st.visibility = Visibility::Yes;
+        assert_eq!(build_normal_hints(&st).position, None);
+    }
+}
+
+#[test]
+fn x11_xi2_version_and_window_event_masks_fall_back_to_core_pointer() {
+    use rune_x11::xinput::XIEventMask;
+    use rune_x11::xproto::{EventMask, NotifyDetail, NotifyMode};
+
+    use super::connection::supported_xi2_version;
+    use super::input::{
+        CORE_POINTER_EVENT_MASK, ignores_core_focus, window_core_event_mask,
+        window_xinput_event_mask,
+    };
+
+    assert_eq!(supported_xi2_version(0, 0), None);
+    assert_eq!(supported_xi2_version(1, 3), None);
+    assert_eq!(supported_xi2_version(1, 5), None);
+    assert_eq!(supported_xi2_version(2, 0), Some((2, 0)));
+    assert_eq!(supported_xi2_version(2, 1), Some((2, 1)));
+    assert_eq!(supported_xi2_version(2, 2), Some((2, 2)));
+    assert_eq!(supported_xi2_version(2, 4), Some((2, 4)));
+
+    let xi2_core_mask = window_core_event_mask(true);
+    assert!(!xi2_core_mask.intersects(CORE_POINTER_EVENT_MASK));
+    assert!(xi2_core_mask.contains(EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::FOCUS_CHANGE));
+
+    let fallback_mask = window_core_event_mask(false);
+    assert!(fallback_mask.contains(xi2_core_mask));
+    assert!(fallback_mask.contains(
+        EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW,
+    ));
+
+    let base_xi = XIEventMask::BUTTON_PRESS
+        | XIEventMask::BUTTON_RELEASE
+        | XIEventMask::MOTION
+        | XIEventMask::ENTER
+        | XIEventMask::LEAVE
+        | XIEventMask::FOCUS_IN
+        | XIEventMask::FOCUS_OUT;
+    let touch_xi = XIEventMask::TOUCH_BEGIN | XIEventMask::TOUCH_UPDATE | XIEventMask::TOUCH_END;
+    assert_eq!(window_xinput_event_mask((2, 0)), base_xi);
+    assert_eq!(window_xinput_event_mask((2, 1)), base_xi);
+    assert_eq!(window_xinput_event_mask((2, 2)), base_xi | touch_xi);
+
+    assert!(ignores_core_focus(NotifyMode::GRAB, NotifyDetail::ANCESTOR));
+    assert!(ignores_core_focus(NotifyMode::UNGRAB, NotifyDetail::NONLINEAR));
+    assert!(ignores_core_focus(NotifyMode::NORMAL, NotifyDetail::POINTER));
+    assert!(!ignores_core_focus(NotifyMode::NORMAL, NotifyDetail::NONLINEAR));
+    assert!(!ignores_core_focus(NotifyMode::WHILE_GRABBED, NotifyDetail::ANCESTOR));
+}
+
+#[test]
+fn x11_core_pointer_fallback_translates_events_only_when_xi2_inactive() {
+    use std::time::Duration;
+
+    use rune_x11::xproto::{ButtonPressEvent, EnterNotifyEvent, KeyPressEvent, MotionNotifyEvent};
+
+    use crate::event::{
+        ElementState, MouseButton, MouseScrollDelta, MouseScrollSource, TouchPhase, WindowEvent,
+    };
+    use crate::unix::{EventSink, QueuedEvent};
+
+    use super::events::input::{
+        CORE_POINTER_DEVICE_ID, CorePointerMeta, push_core_pointer_event,
+    };
+    use super::make_window_id;
+
+    const WIN: u32 = 0x1234;
+    let wid = make_window_id(WIN);
+    let drain_window = |sink: &mut EventSink| -> Vec<WindowEvent> {
+        sink.drain()
+            .filter_map(|q| match q {
+                QueuedEvent::Window { window_id, event } => {
+                    assert_eq!(window_id, wid);
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let enter = XrbEvent::EnterNotify(EnterNotifyEvent {
+        event: WIN,
+        time: 10,
+        event_x: 40,
+        event_y: 50,
+        ..Default::default()
+    });
+    let motion = XrbEvent::MotionNotify(MotionNotifyEvent {
+        event: WIN,
+        time: 20,
+        event_x: -12,
+        event_y: 34,
+        ..Default::default()
+    });
+    let left_down = XrbEvent::ButtonPress(ButtonPressEvent {
+        event: WIN,
+        time: 30,
+        detail: 1,
+        ..Default::default()
+    });
+    let left_up = XrbEvent::ButtonRelease(ButtonPressEvent {
+        event: WIN,
+        time: 40,
+        detail: 1,
+        ..Default::default()
+    });
+    let leave = XrbEvent::LeaveNotify(EnterNotifyEvent {
+        event: WIN,
+        time: 50,
+        ..Default::default()
+    });
+
+    // When XI2 is active, core pointer events are suppressed to prevent double delivery.
+    let mut sink = EventSink::new();
+    for ev in [&enter, &motion, &left_down, &left_up, &leave] {
+        assert_eq!(push_core_pointer_event(ev, true, |_| true, &mut sink), None);
+    }
+    assert!(sink.is_empty());
+
+    // Non-pointer events are ignored; unknown windows still return their timestamp without events.
+    let key = XrbEvent::KeyPress(KeyPressEvent { event: WIN, time: 5, detail: 38, ..Default::default() });
+    assert_eq!(push_core_pointer_event(&key, false, |_| true, &mut sink), None);
+    assert_eq!(
+        push_core_pointer_event(&left_down, false, |_| false, &mut sink),
+        Some(CorePointerMeta { window: WIN, time: 30, record_press: false }),
+    );
+    assert!(sink.is_empty());
+
+    // Enter emits CursorEntered + CursorMoved so stationary clicks have a valid position.
+    assert_eq!(
+        push_core_pointer_event(&enter, false, |w| w == WIN, &mut sink),
+        Some(CorePointerMeta { window: WIN, time: 10, record_press: false }),
+    );
+    assert_eq!(
+        drain_window(&mut sink),
+        vec![
+            WindowEvent::CursorEntered { device_id: CORE_POINTER_DEVICE_ID },
+            WindowEvent::CursorMoved {
+                device_id: CORE_POINTER_DEVICE_ID,
+                position: PhysicalPosition::new(40.0, 50.0),
+                time: Some(Duration::from_millis(10)),
+            },
+        ],
+    );
+
+    // Motion preserves negative coordinates (e.g. dragging past the window origin).
+    push_core_pointer_event(&motion, false, |w| w == WIN, &mut sink);
+    assert_eq!(
+        drain_window(&mut sink),
+        vec![WindowEvent::CursorMoved {
+            device_id: CORE_POINTER_DEVICE_ID,
+            position: PhysicalPosition::new(-12.0, 34.0),
+            time: Some(Duration::from_millis(20)),
+        }],
+    );
+
+    // Button press records a press serial; release does not.
+    assert_eq!(
+        push_core_pointer_event(&left_down, false, |w| w == WIN, &mut sink),
+        Some(CorePointerMeta { window: WIN, time: 30, record_press: true }),
+    );
+    assert_eq!(
+        push_core_pointer_event(&left_up, false, |w| w == WIN, &mut sink),
+        Some(CorePointerMeta { window: WIN, time: 40, record_press: false }),
+    );
+    assert_eq!(
+        drain_window(&mut sink),
+        vec![
+            WindowEvent::MouseInput {
+                device_id: CORE_POINTER_DEVICE_ID,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                time: Some(Duration::from_millis(30)),
+            },
+            WindowEvent::MouseInput {
+                device_id: CORE_POINTER_DEVICE_ID,
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                time: Some(Duration::from_millis(40)),
+            },
+        ],
+    );
+
+    // Buttons 4..=7 translate to discrete wheel deltas on press only and do not record a press.
+    for (detail, dx, dy) in [(4u8, 0.0, 1.0), (5, 0.0, -1.0), (6, 1.0, 0.0), (7, -1.0, 0.0)] {
+        let down = XrbEvent::ButtonPress(ButtonPressEvent { event: WIN, time: 60, detail, ..Default::default() });
+        let up = XrbEvent::ButtonRelease(ButtonPressEvent { event: WIN, time: 61, detail, ..Default::default() });
+        assert_eq!(
+            push_core_pointer_event(&down, false, |w| w == WIN, &mut sink),
+            Some(CorePointerMeta { window: WIN, time: 60, record_press: false }),
+        );
+        assert_eq!(
+            push_core_pointer_event(&up, false, |w| w == WIN, &mut sink),
+            Some(CorePointerMeta { window: WIN, time: 61, record_press: false }),
+        );
+        assert_eq!(
+            drain_window(&mut sink),
+            vec![WindowEvent::MouseWheel {
+                device_id: CORE_POINTER_DEVICE_ID,
+                delta: MouseScrollDelta::LineDelta(dx, dy),
+                phase: TouchPhase::Moved,
+                source: MouseScrollSource::Wheel,
+                inverted: None,
+                momentum: None,
+                may_begin: None,
+                momentum_follows: None,
+                time: Some(Duration::from_millis(60)),
+            }],
+        );
+    }
+
+    // Leave emits CursorLeft.
+    push_core_pointer_event(&leave, false, |w| w == WIN, &mut sink);
+    assert_eq!(
+        drain_window(&mut sink),
+        vec![WindowEvent::CursorLeft { device_id: CORE_POINTER_DEVICE_ID }],
+    );
 }

@@ -14,8 +14,8 @@ pub(crate) use self::arrow::{arrow_span, arrow_span_inset};
 use self::arrow::{DEFAULT_ARROW_SIZE, build_arrow_el, read_cross_span};
 use super::overlay::{anchor_origin, anchor_trigger, content_key, scrim_key, trigger_key};
 use super::popover::{
-    PopupSurface, picked_matches_excluded, raised_with_shadows, resolve_popup_border,
-    resolve_popup_fill,
+    PopupSurface, is_outside_dismiss_button, picked_matches_excluded, raised_with_shadows,
+    resolve_popup_border, resolve_popup_fill,
 };
 use crate::{Acts, ControlSize, IconButton, IconButtonVariant, Kit, Placement};
 
@@ -76,6 +76,7 @@ pub struct Popover {
     focus_return_key: Option<String>,
     on_key: Option<KeyHandler>,
     modal_wheel_outside: bool,
+    modal_wheel_through: bool,
     non_blocking_dismiss: bool,
     exclude_anchor_press: bool,
     exclude_dismiss_keys: Vec<String>,
@@ -119,6 +120,7 @@ impl Popover {
             focus_return_key: None,
             on_key: None,
             modal_wheel_outside: false,
+            modal_wheel_through: false,
             non_blocking_dismiss: false,
             exclude_anchor_press: true,
             exclude_dismiss_keys: Vec::new(),
@@ -432,6 +434,19 @@ impl Popover {
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         self.modal_wheel_outside = enabled;
+        if enabled { self.modal_wheel_through = false; }
+        self
+    }
+
+    /// Lets a wheel or trackpad scroll (including momentum) outside the popover scroll what lies
+    /// beneath while the popover stays open (matching
+    /// [`El::modal_wheel_through`](rune::El::modal_wheel_through)).
+    ///
+    /// Off by default (`false`). Wheels inside the popover stay inside it, and outside presses
+    /// still dismiss it. Enabling this clears [`Self::modal_wheel_outside`] (and vice versa).
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        self.modal_wheel_through = enabled;
+        if enabled { self.modal_wheel_outside = false; }
         self
     }
 
@@ -440,7 +455,9 @@ impl Popover {
     /// (`El::on_any_press`), matching [`crate::PopupList::non_blocking_dismiss`]. Outside clicks
     /// both close the popover and pass straight through to the clicked target (and hover/wheel
     /// events pass through unimpeded), while leaving the returned surface's own `on_any_press`
-    /// slot free for callers. Presses on the popover's anchor/trigger are excluded by default
+    /// slot free for callers. Only primary, secondary, and middle presses dismiss; navigation and
+    /// auxiliary buttons (`Back`, `Forward`, `Other`) are ignored. Presses on the popover's
+    /// anchor/trigger are excluded by default
     /// ([`Self::exclude_anchor_press`]) so toggle buttons never double-toggle. Escape dismissal
     /// follows [`Self::close_on_escape`] or [`Kit::popover_escape`].
     ///
@@ -652,7 +669,9 @@ impl Popover {
         }
 
         if let Some(mut d) = dismiss {
-            if self.modal_wheel_outside {
+            if self.modal_wheel_through {
+                d = d.modal_wheel_through(true);
+            } else if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
             surface = match &resolved_anchor {
@@ -700,8 +719,10 @@ fn build_close_dismiss<S: 'static>(
             el().key("dismiss-observer")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .a11y_hidden()
-                .on_any_press(move |s: &mut S, _btn, p, tx| {
-                    if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+                .on_any_press(move |s: &mut S, btn, p, tx| {
+                    if is_outside_dismiss_button(btn)
+                        && (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                    {
                         on_close(s, tx);
                     } else {
                         tx.live_only();
@@ -712,8 +733,10 @@ fn build_close_dismiss<S: 'static>(
             el().key("dismiss-observer")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .a11y_hidden()
-                .on_any_press(move |_s: &mut S, _btn, p, tx| {
-                    if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+                .on_any_press(move |_s: &mut S, btn, p, tx| {
+                    if is_outside_dismiss_button(btn)
+                        && (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                    {
                         tx.live_only();
                         let excluded = Rc::clone(&excluded);
                         let on_close = Rc::clone(&on_close);

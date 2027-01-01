@@ -14,6 +14,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn close_requested_with_native_dialogs(&mut self, event_loop: &ActiveEventLoop, native_dialogs: bool) {
+        if self.retired_app_owner { return; }
         if crate::quit::cleanup::is_active()
             && (self.closed_for_quit_cleanup || self.app.keep_visible_during_quit_cleanup())
         {
@@ -199,8 +200,7 @@ impl Host {
         if exit_now || crate::quit::quitting() || crate::quit::cleanup::has_pending_quit() {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+            self.app.cancel_registered_sheets();
         }
         if exit_now {
             event_loop.exit();

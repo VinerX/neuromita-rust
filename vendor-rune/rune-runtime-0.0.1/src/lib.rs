@@ -5,6 +5,12 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)]
 pub mod a11y;
 pub mod runtime;
@@ -215,7 +221,7 @@ pub mod render {
     pub use rune_core::{Blend, BlendMode};
     pub use rune_render_core::*;
 
-    pub type SubtreeCapture = rune_render_core::SubtreeCapture<crate::text::FontSmoothing>;
+    pub type SubtreeCapture = rune_render_core::SubtreePaint<crate::text::FontSmoothing, PaintSurfaceDraw>;
 
     #[cfg(feature = "media")]
     pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
@@ -286,7 +292,7 @@ pub mod window {
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use rune_core::growth::StreamEdge;

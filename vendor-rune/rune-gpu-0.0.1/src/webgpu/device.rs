@@ -31,6 +31,7 @@ use super::bindings::{
 };
 use super::cache::{Atom, error_filter_atom, with_atom, with_cached_str};
 use super::resources::{QueueInner, WebGpuQueue};
+use super::staged_write::is_webkit_user_agent;
 use super::surface::WebGpuSurface;
 use super::{
     classify_adapter_device_type, features_from_webgpu_names, features_to_webgpu_names,
@@ -69,18 +70,30 @@ pub(crate) fn classify_gpu_error(err: &JsValue) -> Error {
     }
 }
 
-/// Discovers `navigator.gpu` in either a browser `Window` or a `WorkerGlobalScope`.
-fn discover_navigator_gpu() -> Option<Gpu> {
-    if let Some(window) = web_sys::window() {
-        if let Some(gpu) =
-            get_prop(window.as_ref(), Atom::Navigator).and_then(|n| get_prop(&n, Atom::Gpu))
-        {
-            return Some(gpu.unchecked_into());
-        }
+/// Discovers `navigator` in either a browser `Window` or a `WorkerGlobalScope`.
+fn discover_navigator() -> Option<JsValue> {
+    if let Some(window) = web_sys::window()
+        && let Some(nav) = get_prop(window.as_ref(), Atom::Navigator)
+    {
+        return Some(nav);
     }
     let global = js_sys::global();
-    let gpu = get_prop(global.as_ref(), Atom::Navigator).and_then(|n| get_prop(&n, Atom::Gpu))?;
-    Some(gpu.unchecked_into())
+    get_prop(global.as_ref(), Atom::Navigator)
+}
+
+/// Discovers `navigator.gpu` in either a browser `Window` or a `WorkerGlobalScope`.
+fn discover_navigator_gpu() -> Option<Gpu> {
+    let nav = discover_navigator()?;
+    Some(get_prop(&nav, Atom::Gpu)?.unchecked_into())
+}
+
+/// Builds a [`WebGpuQueue`], enabling staged `copyBufferToTexture` uploads on WebKit only.
+fn make_queue(raw_device: &GpuDevice, max_buffer_size: u64) -> WebGpuQueue {
+    let is_webkit = discover_navigator()
+        .and_then(|nav| get_string(&nav, Atom::UserAgent))
+        .is_some_and(|ua| is_webkit_user_agent(&ua));
+    let staging_device = is_webkit.then(|| raw_device.clone());
+    WebGpuQueue::new(QueueInner::new(raw_device.queue(), staging_device, max_buffer_size))
 }
 
 /// Direct WebGPU instance wrapping the browser's `navigator.gpu` entrypoint.
@@ -241,6 +254,25 @@ impl WebGpuAdapter {
         PresentationTimestamp::INVALID_TIMESTAMP
     }
     #[must_use] pub fn is_surface_supported(&self, _surface: &WebGpuSurface<'_>) -> bool { true }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
+    #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.raw.as_ref() }
+
+    /// Wraps an already-acquired browser `GPUAdapter` JS object without calling `requestAdapter`
+    /// (for example across an in-page `wasm32` dev-module swap). Returns `None` if `value` is not
+    /// an object.
+    #[must_use]
+    pub fn from_js_value(value: JsValue) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let raw: GpuAdapter = value.unchecked_into();
+        Some(Self {
+            features: read_feature_set(&raw.features()),
+            limits: read_supported_limits(&raw.limits()),
+            info: read_adapter_info(&raw),
+            raw,
+        })
+    }
 
     /// Requests a logical [`WebGpuDevice`] and [`WebGpuQueue`], rejecting unsupported required
     /// features or limits cleanly instead of silently downgrading required capabilities.
@@ -290,13 +322,14 @@ impl WebGpuAdapter {
             let raw_device: GpuDevice = dev_val.unchecked_into();
             let granted_features = read_feature_set(&raw_device.features());
             let granted_limits = read_supported_limits(&raw_device.limits());
-            let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+            let queue = make_queue(&raw_device, granted_limits.max_buffer_size);
             let device = WebGpuDevice::new(
                 raw_device,
                 queue.clone(),
                 granted_features,
                 granted_limits,
                 adapter_info,
+                true,
             );
             Ok((device, queue))
         }
@@ -312,6 +345,7 @@ pub(crate) struct DeviceInner {
     pub(crate) features: Features,
     pub(crate) limits: Limits,
     pub(crate) info: AdapterInfo,
+    owns_raw: bool,
     pub(crate) lost: Cell<bool>,
     pub(crate) error_gen: Cell<u64>,
     pub(crate) error_hub: Arc<ErrorHub>,
@@ -368,6 +402,7 @@ impl WebGpuDevice {
         features: Features,
         limits: Limits,
         info: AdapterInfo,
+        owns_raw: bool,
     ) -> Self {
         let inner = Rc::new(DeviceInner {
             identity: next_device_identity(),
@@ -376,6 +411,7 @@ impl WebGpuDevice {
             features,
             limits,
             info,
+            owns_raw,
             lost: Cell::new(false),
             error_gen: Cell::new(0),
             error_hub: ErrorHub::new(),
@@ -479,11 +515,78 @@ impl WebGpuDevice {
         }
     }
 
-    pub fn destroy(&self) {
-        self.inner.lost.set(true);
+    /// Wraps an already-acquired browser `GPUDevice` JS object and its `GPUQueue` without calling
+    /// `requestDevice` (for example across an in-page `wasm32` dev-module swap). Attaches a fresh
+    /// `uncapturederror` listener and `device.lost` watcher. Returns `None` if `value` is not an
+    /// object.
+    #[must_use]
+    pub fn from_js_value(value: JsValue, adapter_info: AdapterInfo) -> Option<(Self, WebGpuQueue)> {
+        if !value.is_object() {
+            return None;
+        }
+        let raw_device: GpuDevice = value.unchecked_into();
+        let granted_features = read_feature_set(&raw_device.features());
+        let granted_limits = read_supported_limits(&raw_device.limits());
+        let queue = make_queue(&raw_device, granted_limits.max_buffer_size);
+        let device = Self::new(
+            raw_device,
+            queue.clone(),
+            granted_features,
+            granted_limits,
+            adapter_info,
+            true,
+        );
+        Some((device, queue))
+    }
+
+    /// Adopts an externally owned browser `GPUDevice` and verifies that `queue` is that device's
+    /// `GPUQueue` (`device.queue === queue`).
+    ///
+    /// Unlike [`Self::from_js_value`], calling [`Self::destroy`] on the returned handle releases
+    /// Rune's caches without calling `GPUDevice.destroy()`, leaving device teardown with the
+    /// external owner. Returns `None` if either value is not a JS object or `queue` does not
+    /// belong to `device`.
+    #[must_use]
+    pub fn from_js_value_with_queue(
+        device: JsValue,
+        queue: &JsValue,
+        adapter_info: AdapterInfo,
+    ) -> Option<(Self, WebGpuQueue)> {
+        if !device.is_object() || !queue.is_object() {
+            return None;
+        }
+        let raw_device: GpuDevice = device.unchecked_into();
+        let dev_queue = raw_device.queue();
+        if AsRef::<JsValue>::as_ref(&dev_queue) != queue {
+            return None;
+        }
+        let granted_features = read_feature_set(&raw_device.features());
+        let granted_limits = read_supported_limits(&raw_device.limits());
+        let wrapped_queue = make_queue(&raw_device, granted_limits.max_buffer_size);
+        let wrapped_device = Self::new(
+            raw_device,
+            wrapped_queue.clone(),
+            granted_features,
+            granted_limits,
+            adapter_info,
+            false,
+        );
+        Some((wrapped_device, wrapped_queue))
+    }
+
+    /// Releases this handle's retained scratch pools and mipmap cache without destroying the
+    /// underlying browser `GPUDevice`, preparing it to be handed off to a replacement Wasm module.
+    pub fn release_caches(&self) {
         self.inner.queue.clear_retained_scratch_pool();
         self.mipmap_cache.destroy();
-        self.inner.raw.destroy();
+    }
+
+    pub fn destroy(&self) {
+        self.inner.lost.set(true);
+        self.release_caches();
+        if self.inner.owns_raw {
+            self.inner.raw.destroy();
+        }
     }
 
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { InternalCounters::default() }

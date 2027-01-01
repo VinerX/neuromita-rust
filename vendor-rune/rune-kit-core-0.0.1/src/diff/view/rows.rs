@@ -146,11 +146,12 @@ impl View {
         let base_gutter = opaque_over(l.gutter_fill(c.kind, lit), bg);
         let gutter_fill = if is_cursor { crate::over(l.hover, base_gutter) } else { base_gutter };
         let digits = st.digits(f);
-        let copy = match c.kind {
-            LineKind::Context => true,
-            LineKind::Added => st.copy_side() == Side::New,
-            LineKind::Removed => st.copy_side() == Side::Old,
-        };
+        let copy = st.selects_both_sides()
+            || match c.kind {
+                LineKind::Context => true,
+                LineKind::Added => st.copy_side() == Side::New,
+                LineKind::Removed => st.copy_side() == Side::Old,
+            };
         let hover_side = if c.kind == LineKind::Removed { Side::Old } else { Side::New };
         // The marker, numbers and "+" hold to the viewport's left edge while the code scrolls
         // sideways under them, on the gutter's own opaque fill.
@@ -159,11 +160,13 @@ impl View {
             .self_stretch()
             .items_stretch()
             .fill(gutter_fill)
-            .child(self.bar(c.kind, mk))
-            .child(self.number(st, i, f, c.old, Side::Old, c.kind, lit, is_cursor, digits).key("no"))
-            .child(self.number(st, i, f, c.new, Side::New, c.kind, lit, is_cursor, digits).key("nn"));
+            .child(self.bar(c.kind, mk));
+        if self.line_numbers == DiffNumbers::Both {
+            gutter = gutter.child(self.number(st, i, f, c.old, Side::Old, c.kind, lit, is_cursor, digits).key("no"));
+        }
+        gutter = gutter.child(self.number(st, i, f, c.new, Side::New, c.kind, lit, is_cursor, digits).key("nn"));
         if let Some(at) = self.unified_comment_target(f, c) {
-            gutter = gutter.child(self.plus(f, at, is_cursor).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
+            gutter = gutter.child(self.plus(f, at, is_cursor).absolute(self.gutter_w(st, f) - 10.0, l.plus_y()));
         }
         if !st.wraps() {
             gutter = gutter.sticky_left(0.0);
@@ -289,6 +292,7 @@ impl View {
             let other = if side == Side::Old { Side::New } else { Side::Old };
             unified.then(|| st.row_line(st.rows[i], other).map(|n| LineRef::new(other, n))).flatten()
         });
+        if !self.select_by_numbers { return c; }
         let Some(at) = at else { return c };
         self.bind.bind_number_drag(c.cursor(Cursor::Pointer), GutterDrag { file: f, at, side, unified, row_at: i as u32 })
     }
@@ -319,7 +323,7 @@ impl View {
         st: &DiffState,
         f: usize,
         c: &Cell<'_>,
-        copy: bool,
+        select: CodeSelect,
         side: Side,
         row_key: CompactDiffKey,
         highlights: Vec<TextHighlight>,
@@ -347,22 +351,36 @@ impl View {
         if !highlights.is_empty() {
             t = t.text_highlights(highlights);
         }
-        t = if st.wraps() { t.w_full() } else { t.nowrap() };
+        t = if st.wraps() {
+            let t = t.w_full().wrap_anywhere().word_break(self.word_break);
+            match self.wrap_indent {
+                Some(extra) => t.hanging_indent_leading_whitespace(extra),
+                None => t,
+            }
+        } else {
+            t.nowrap()
+        };
         if split_unwrapped {
             t = t.live_offset(st.split_scroll_x());
         }
-        if copy {
+        if select != CodeSelect::Off {
             t = t.selectable(true).trailing_space_on_double_click(self.trailing_space_on_double_click).selection_color(l.selection);
             t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
         }
         let mut box_el = col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1);
+        if select == CodeSelect::Isolated {
+            // Keep the inactive side out of the outer `rows` selection group while still letting
+            // a press on it start a new selection immediately without losing the current one on hover.
+            box_el = box_el.selection_group(true);
+        }
         if split_unwrapped {
             box_el = box_el.items_start().clip_soft(0.0);
         }
         if self.touch_select_code {
             box_el = self.bind.bind_code_tap(box_el, f, LineRef::new(src, n));
         }
-        let mut code = self.bind.bind_code_hover(box_el.child(t), side, row_key);
+        let switch_on_press = select != CodeSelect::Off && !st.selects_both_sides() && side != st.copy_side();
+        let mut code = self.bind.bind_code_hover(box_el.child(t), side, row_key, switch_on_press);
         if c.no_newline {
             let mut eof = text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0);
             if split_unwrapped {
@@ -375,18 +393,65 @@ impl View {
 
     pub(super) fn gutter_w(&self, st: &DiffState, f: usize) -> f32 {
         let n = self.look.number_w(st.digits(f));
-        BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
+        BAR + if st.mode() == DiffMode::Unified && self.line_numbers == DiffNumbers::Both { 2.0 * n } else { n }
     }
 }
+
+/// How a rendered code cell participates in read-only text selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CodeSelect {
+    /// Selectable inside the diff's shared `rows` selection group.
+    Active,
+    /// Selectable inside its own nested selection group so drags on the active side skip it,
+    /// while pressing it directly starts a selection that switches the active side.
+    Isolated,
+    /// Not selectable (used when clicking a line places the inline-edit caret).
+    Off,
+}
+
+/// Which line-number columns [`DiffView`] draws in [`DiffMode::Unified`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiffNumbers {
+    /// Both the old and new line-number columns (the default).
+    #[default]
+    Both,
+    /// Only the new line-number column. Removed lines draw an empty cell that still selects the
+    /// removed line when pressed.
+    New,
+}
+
 impl<S: 'static> DiffView<S> {
-    /// Exact annotation gutter width in points (`BAR + 2 * number_w` unified, `BAR + number_w` split).
+    /// Indents wrapped continuation lines to each line's own leading whitespace (after tab
+    /// expansion) plus `chars` extra columns (clamped to `u8::MAX`), with the total indent clamped
+    /// to half the line width. Off by default.
+    pub fn wrap_indent(mut self, chars: usize) -> Self {
+        self.wrap_indent = Some(chars.min(usize::from(u8::MAX)) as u8);
+        self
+    }
+
+    /// Sets the word-breaking mode for wrapped diff lines (default [`WordBreak::Normal`]),
+    /// forwarded to [`El::word_break`].
+    pub fn word_break(mut self, mode: WordBreak) -> Self {
+        self.word_break = mode;
+        self
+    }
+
+    /// Which line-number columns to draw in [`DiffMode::Unified`] ([`DiffNumbers::Both`] by
+    /// default). Has no effect in [`DiffMode::Split`].
+    pub fn line_numbers(mut self, numbers: DiffNumbers) -> Self {
+        self.line_numbers = numbers;
+        self
+    }
+
+    /// Exact annotation gutter width in points (`BAR + 2 * number_w` unified with
+    /// [`DiffNumbers::Both`], `BAR + number_w` in split mode or with [`DiffNumbers::New`]).
     pub fn annotation_gutter_w(&self, st: &DiffState, file: usize) -> f32 {
         let adv = self
             .look
             .resolved_code_font()
             .map_or_else(|| st.resolved_mono_advance(), crate::diff::state::mono_advance);
         let n = (st.digits(file) as f32 * adv + 16.0).ceil();
-        BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
+        BAR + if st.mode() == DiffMode::Unified && self.line_numbers == DiffNumbers::Both { 2.0 * n } else { n }
     }
     /// Clamps and sticks a full-width annotation to the viewport when unwrapped (`!st.wrap()`).
     pub fn sticky_annotation(st: &DiffState, el: El) -> El {

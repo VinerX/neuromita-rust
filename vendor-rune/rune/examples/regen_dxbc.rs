@@ -81,6 +81,9 @@ fn main() {
         let archive_wgsl = rune::render::pinned_spec_wgsl_blake3(archive_spec)
             .expect("shader.wgsl's PINNED_KIND");
         let (fs_pinned_len, _) = uber_arch.stage(&archive_wgsl, "fs");
+        if spec.kind == 0 {
+            let _ = uber_arch.stage(&archive_wgsl, "vs");
+        }
         let tag = spec.tag;
         pinned_wgsl.push(format!("\"{spec_wgsl}\""));
         pinned_names.push(tag.to_owned());
@@ -324,9 +327,10 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn extract_const_str<'a>(src: &'a str, name: &str) -> &'a str {
-    let needle = format!("const {name}: &str = \"");
+    let needle = format!("const {name}: &str =");
     src.split_once(&needle)
-        .and_then(|(_, rest)| rest.split_once('"'))
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
+        .and_then(|rest| rest.split_once('"'))
         .map(|(val, _)| val)
         .unwrap_or_else(|| panic!("missing const {name}: &str"))
 }

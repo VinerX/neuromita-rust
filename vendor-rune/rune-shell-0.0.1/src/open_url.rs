@@ -1,19 +1,21 @@
 //! Open a link in the system's default handler: [`Tx::open_url`](crate::Tx::open_url).
 //!
-//! Only `http:`, `https:` and `mailto:` links open, the same set the web build allows. Anything
+//! Only `http:`, `https:`, `mailto:`, `tel:` and `sms:` links open, the same set the web build allows. Anything
 //! else (`file:`, custom app schemes, `javascript:`) is refused with
 //! [`OpenUrlError::UnsupportedScheme`] before anything runs, as are empty links and links with
 //! spaces or control characters. The check runs when the handler calls `open_url`; the open
 //! itself happens once the handler's frame is done.
 //!
-//! macOS asks `NSWorkspace`, iOS asks `UIApplication`, Windows `ShellExecuteW`, Linux runs
-//! `xdg-open`, and Android sends `Intent.ACTION_VIEW`. Headless runs and tests never open
+//! macOS asks `NSWorkspace`, iOS asks `UIApplication`, Windows `ShellExecuteW`, Linux tries
+//! `org.freedesktop.portal.OpenURI` (with `dbus`) and falls back to `xdg-open`, and Android sends
+//! `Intent.ACTION_DIAL` (`tel:`), `Intent.ACTION_SENDTO` (`sms:`),
+//! or `Intent.ACTION_VIEW`. Headless runs and tests never open
 //! anything: they keep the requests for
 //! [`crate::Runtime::take_url_requests`].
 //!
 //! [`Tx::open_url_then`](crate::Tx::open_url_then) also hands the app what came of the open, on
 //! a later frame, for an inline error or a link to copy instead. Failure logs redact userinfo,
-//! non-root paths, query strings, fragments, and `mailto:` recipients by default; use
+//! non-root paths, query strings, fragments, and `mailto:`/`tel:`/`sms:` recipients by default; use
 //! [`Tx::open_url_redacted`](crate::Tx::open_url_redacted) or
 //! [`Tx::open_url_redacted_then`](crate::Tx::open_url_redacted_then) (and the `same_tab`
 //! variants) to omit the URL completely from failure logs and debug output.
@@ -25,8 +27,10 @@
 
 pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 #[doc(hidden)] pub use rune_el::open_url::{
-    Link, Opened, OpenedFn, check, check_href, check_image_url, format_failure_log,
+    Link, Opened, OpenedFn, check, check_href, check_http_url, check_image_url, format_failure_log,
 };
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub use rune_el::open_url::OpenUrlReply;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)] pub use rune_el::open_url::check_history_url;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
@@ -44,8 +48,19 @@ pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
         open(&link.url)
     };
     #[cfg(target_os = "ios")]
-    let opened = rune_host::platform::target_hooks::ios_open_url(&link.url, link.redact_logs);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    let opened = if link.in_app {
+        rune_host::platform::target_hooks::ios_open_in_app_browser(&link.url)
+    } else {
+        rune_host::platform::target_hooks::ios_open_url(&link.url, link.redact_logs)
+    };
+    #[cfg(target_os = "android")]
+    let opened = if link.in_app {
+        rune_host::platform::target_hooks::android_open_in_app_browser(&link.url)
+            .map_err(OpenUrlError::Failed)
+    } else {
+        open(&link.url)
+    };
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let opened = open(&link.url);
     if let Err(e) = &opened {
         eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
@@ -53,14 +68,24 @@ pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
     opened
 }
 
-/// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN` and logs failures.
+/// Opens `link` off the UI thread on Unix desktop with an optional Wayland
+/// `XDG_ACTIVATION_TOKEN`, logging failures and sending the outcome to `on_done`.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-#[doc(hidden)] pub fn open_system_with_token(link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
-    let opened = wayland::open_xdg(&link.url, token);
-    if let Err(e) = &opened {
+#[doc(hidden)] pub fn open_system_with_token(
+    link: &Link,
+    token: Option<&str>,
+    on_done: Option<OpenUrlReply>,
+) -> Result<(), OpenUrlError> {
+    let dispatched = wayland::open_xdg_async(
+        link.url.clone(),
+        link.redact_logs,
+        token.filter(|t| !t.is_empty()).map(str::to_owned),
+        on_done,
+    );
+    if let Err(e) = &dispatched {
         eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
     }
-    opened
+    dispatched
 }
 
 #[cfg(target_arch = "wasm32")]

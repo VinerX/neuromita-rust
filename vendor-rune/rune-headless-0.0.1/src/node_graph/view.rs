@@ -13,6 +13,7 @@ use super::edges::{
     EDGE_LABEL_MIN_SCALE, EdgeLabelCtx, default_headless_edge_label, push_edge_overlays,
 };
 use super::geometry::{ancestor_depth, rects_intersect};
+use super::labels::{NodeGraphLabel, NodeGraphLabelsFn, resolve_label};
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
 use super::navigation::{ArrowKeys, KeyTarget};
@@ -22,7 +23,7 @@ use super::ports::{
 use super::state::NodeGraphState;
 use super::types::{
     ConnectionRequest, DEFAULT_NUDGE_STEP, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId,
-    GridStyle, NodeGraphChange, NodeRenderCtx, PortSpec,
+    GridStyle, MarqueeAction, NodeGraphChange, NodeRenderCtx, PortSpec,
 };
 use crate::Lens;
 use crate::zoom_pan::{DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, WheelMode};
@@ -54,6 +55,7 @@ pub struct ErasedNodeGraph {
     lens: Lens<NodeGraphState>,
     key: String,
     label: Option<String>,
+    labels: Option<NodeGraphLabelsFn>,
     grid: GridStyle,
     look: NodeGraphLook,
     port_shape: PortShape,
@@ -62,12 +64,14 @@ pub struct ErasedNodeGraph {
     padding: f32,
     overscan: f32,
     read_only: bool,
+    show_ports: bool,
     show_edge_labels: bool,
     follow_focus: bool,
     arrow_keys: ArrowKeys,
     focusable_edges: bool,
     nudge_step: f32,
     wheel_mode: Option<WheelMode>,
+    marquee_action: MarqueeAction,
     node_view: Option<NodeViewFn>,
     edge_label_view: Option<EdgeLabelViewFn>,
     port_style_for: Option<PortStyleFn>,
@@ -82,18 +86,25 @@ pub struct ErasedNodeGraph {
 pub(super) struct SharedCtx {
     pub graph_key: String,
     pub lens: Lens<NodeGraphState>,
+    pub labels: Option<NodeGraphLabelsFn>,
     pub wheel_mode: Option<WheelMode>,
+    pub marquee_action: MarqueeAction,
     pub validator: Option<NodeGraphConnectionValidator>,
     pub reparent_validator: Option<NodeGraphReparentValidator>,
     pub on_change: Option<NodeGraphChangeHandler>,
     pub on_node_activate: Option<NodeGraphNodeActivateHandler>,
     pub read_only: bool,
+    pub show_ports: bool,
     pub follow_focus: bool,
     pub arrow_keys: ArrowKeys,
     pub nudge_step: f32,
 }
 
 impl SharedCtx {
+    pub(super) fn label_text(&self, label: NodeGraphLabel<'_>) -> String {
+        resolve_label(self.labels.as_ref(), label)
+    }
+
     pub(super) fn validate_extra(&self, state: StateRef<'_>, req: &ConnectionRequest) -> bool {
         self.validator.as_ref().is_none_or(|f| f(state, req))
     }
@@ -130,6 +141,7 @@ impl ErasedNodeGraph {
             lens,
             key: "node-graph".into(),
             label: None,
+            labels: None,
             grid: GridStyle::default(),
             look: NodeGraphLook::default(),
             port_shape: PortShape::Circle,
@@ -138,12 +150,14 @@ impl ErasedNodeGraph {
             padding: 32.0,
             overscan: 120.0,
             read_only: false,
+            show_ports: true,
             show_edge_labels: true,
             follow_focus: true,
             arrow_keys: ArrowKeys::Nudge,
             focusable_edges: false,
             nudge_step: DEFAULT_NUDGE_STEP,
             wheel_mode: None,
+            marquee_action: MarqueeAction::Select,
             node_view: None,
             edge_label_view: None,
             port_style_for: None,
@@ -165,6 +179,19 @@ impl ErasedNodeGraph {
     /// Accessible name for the node graph canvas region.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = crate::nonblank(label);
+        self
+    }
+
+    /// Overrides built-in accessible labels, descriptions, and live-region announcements
+    /// (`None` or blank falls back to English).
+    pub fn labels(mut self, f: impl Fn(NodeGraphLabel<'_>) -> Option<String> + 'static) -> Self {
+        self.labels = Some(Rc::new(f));
+        self
+    }
+
+    /// Installs a pre-wrapped optional label-override closure.
+    pub fn labels_rc(mut self, labels: Option<NodeGraphLabelsFn>) -> Self {
+        self.labels = labels;
         self
     }
 
@@ -265,6 +292,9 @@ impl ErasedNodeGraph {
         self
     }
 
+    /// Shows or hides port handles (default `true`); when `false`, edge markers trim at radius `0.0`.
+    pub fn show_ports(mut self, show: bool) -> Self { self.show_ports = show; self }
+
     /// Controls whether midpoint edge label pills are displayed (default `true`).
     pub fn show_edge_labels(mut self, show: bool) -> Self {
         self.show_edge_labels = show;
@@ -283,6 +313,13 @@ impl ErasedNodeGraph {
     /// [`NodeGraphState::wheel_mode`], which defaults to [`WheelMode::Pan`]).
     pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
         self.wheel_mode = Some(mode);
+        self
+    }
+
+    /// Sets whether a `Shift`+drag marquee selects nodes ([`MarqueeAction::Select`], default) or
+    /// zooms into the dragged rectangle ([`MarqueeAction::Zoom`]).
+    pub fn marquee_action(mut self, action: MarqueeAction) -> Self {
+        self.marquee_action = action;
         self
     }
 
@@ -468,6 +505,7 @@ impl ErasedNodeGraph {
         let (scale, [ox, oy]) =
             state.measure_viewport(viewport, self.padding, self.min_scale, self.max_scale);
         state.set_cached_port_style_for(self.port_style_for.clone());
+        state.set_cached_show_ports(self.show_ports);
         state.prepare_build(look, self.grid, self.overscan);
 
         let effective_wheel_mode = self.wheel_mode.unwrap_or_else(|| state.wheel_mode());
@@ -476,12 +514,15 @@ impl ErasedNodeGraph {
         let shared = Rc::new(SharedCtx {
             graph_key: self.key.clone(),
             lens: self.lens,
+            labels: self.labels,
             wheel_mode: self.wheel_mode,
+            marquee_action: self.marquee_action,
             validator: self.validator,
             reparent_validator: self.reparent_validator,
             on_change: self.on_change,
             on_node_activate: self.on_node_activate,
             read_only: self.read_only,
+            show_ports: self.show_ports,
             follow_focus: self.follow_focus,
             arrow_keys: self.arrow_keys,
             nudge_step: self.nudge_step,
@@ -502,7 +543,7 @@ impl ErasedNodeGraph {
             let selected = state.is_node_selected(&node.id);
             let dragging = state.is_node_actively_dragged(&node.id);
             let drop_target = state.phase().drop_target() == Some(&node.id);
-            let cull_rect = if node.ports.is_empty() {
+            let cull_rect = if !self.show_ports || node.ports.is_empty() {
                 eff_rect
             } else {
                 let pad = if has_per_port_styles {
@@ -597,18 +638,21 @@ impl ErasedNodeGraph {
         let grid_layer = canvas_live(state.grid_shape())
             .key([self.key.as_str(), ":grid"].concat())
             .absolute(0.0, 0.0)
+            .unmirrored()
             .size(vw, vh)
             .a11y_hidden();
 
         let edges_layer = canvas_live(state.edges_shape())
             .key([self.key.as_str(), ":edges"].concat())
             .absolute(0.0, 0.0)
+            .unmirrored()
             .size(vw, vh)
             .a11y_hidden();
 
         let world_layer = el()
             .key([self.key.as_str(), ":world"].concat())
             .absolute(ox, oy)
+            .unmirrored()
             .size(1.0, 1.0)
             .origin(0.0, 0.0)
             .scale(scale)
@@ -619,6 +663,7 @@ impl ErasedNodeGraph {
         let overlay_layer = canvas_live(state.overlay_shape())
             .key([self.key.as_str(), ":overlay"].concat())
             .absolute(0.0, 0.0)
+            .unmirrored()
             .size(vw, vh)
             .paint_order(200)
             .a11y_hidden();
@@ -629,6 +674,7 @@ impl ErasedNodeGraph {
             NodeGraphPhase::Connecting { .. }
             | NodeGraphPhase::KeyboardConnecting { .. }
             | NodeGraphPhase::Marquee { .. } => Cursor::Crosshair,
+            _ if state.box_zoom_mode() => Cursor::Crosshair,
             _ if state.hovered_edge().is_some() => Cursor::Pointer,
             _ => Cursor::Grab,
         };
@@ -642,17 +688,15 @@ impl ErasedNodeGraph {
 
         el().key(self.key.clone())
             .role("group")
-            .role_description("node graph")
-            .label(self.label.unwrap_or_else(|| "Node graph".into()))
-            .description(format!(
-                "{} nodes, {} edges. Drag to pan, Shift+drag to box select, {}, Delete to remove selection.",
-                state.nodes().len(),
-                state.edges().len(),
-                match effective_wheel_mode {
-                    WheelMode::Pan => "Ctrl/Cmd+scroll to zoom",
-                    WheelMode::Zoom => "Scroll to zoom, Shift/Ctrl/Cmd+scroll to pan",
-                }
-            ))
+            .role_description(shared.label_text(NodeGraphLabel::CanvasRole))
+            .label(self.label.unwrap_or_else(|| shared.label_text(NodeGraphLabel::Canvas)))
+            .description(shared.label_text(NodeGraphLabel::CanvasDescription {
+                nodes: state.nodes().len(),
+                edges: state.edges().len(),
+                marquee_action: self.marquee_action,
+                wheel_mode: effective_wheel_mode,
+                read_only: shared.read_only,
+            }))
             .multiselectable(true)
             .w_full()
             .grow(1.0)
@@ -669,10 +713,19 @@ impl ErasedNodeGraph {
                         Phase::Down => {
                             tx.focus(bg_drag.graph_key.clone(), false);
                             let world = graph.screen_to_world([d.start_x, d.start_y]);
+                            let box_zoom = graph.box_zoom_mode();
+                            let marquee = box_zoom || mods.shift;
+                            graph.active_marquee_action = if box_zoom {
+                                MarqueeAction::Zoom
+                            } else if marquee {
+                                bg_drag.marquee_action
+                            } else {
+                                MarqueeAction::Select
+                            };
                             NodeGraphEvent::BgDown {
                                 view: graph.camera().view(),
                                 world,
-                                marquee: mods.shift,
+                                marquee,
                                 additive: mods.cmd || mods.ctrl,
                             }
                         }

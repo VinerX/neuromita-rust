@@ -16,7 +16,7 @@ use super::tree::{
 
 #[doc(hidden)] pub mod contrast;
 
-pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 
 /// Runs the accessibility audit over `view` with `options`.
 #[doc(hidden)] pub fn audit(view: SemanticView<'_>, options: &A11yAuditOptions) -> Vec<A11yIssue> {
@@ -130,6 +130,7 @@ impl AuditCx<'_> {
         rule: A11yAuditRule,
         detail: String,
         in_secure: bool,
+        rt: Option<usize>,
     ) {
         if self.options.allows_key(key.as_deref()) {
             return;
@@ -139,7 +140,8 @@ impl AuditCx<'_> {
         } else {
             detail
         };
-        self.issues.push(A11yIssue { key, role, rule, detail });
+        let location = rt.and_then(|i| self.view.node_key_source(i));
+        self.issues.push(A11yIssue::from_parts(key, role, rule, detail, location));
     }
 
     fn composite_manages_items(&self, id: AkId, n: &AkNode) -> bool {
@@ -155,47 +157,56 @@ impl AuditCx<'_> {
     }
 
     fn subtree_has_active_descendant(&self, n: &AkNode) -> bool {
-        for &cid in n.children() {
-            if self.active_descendants.contains(&cid.0) {
-                return true;
-            }
-            if let Some(&child) = self.ak_map.get(&cid.0)
-                && matches!(child.role(), Role::GenericContainer | Role::Group | Role::RowGroup)
-                && self.subtree_has_active_descendant(child)
-            {
-                return true;
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut stack: Vec<&AkNode> = vec![n];
+        while let Some(cur) = stack.pop() {
+            for &cid in cur.children() {
+                if self.active_descendants.contains(&cid.0) {
+                    return true;
+                }
+                if let Some(&child) = self.ak_map.get(&cid.0)
+                    && matches!(child.role(), Role::GenericContainer | Role::Group | Role::RowGroup)
+                    && visited.insert(cid.0)
+                {
+                    stack.push(child);
+                }
             }
         }
         false
     }
 
-    fn walk_ak(&mut self, id: AkId, in_composite: bool, ancestor_secure: bool) {
-        let Some(&n) = self.ak_map.get(&id.0) else { return };
-        if n.role() == Role::TextRun
-            || matches!(n.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
-        {
-            return;
-        }
-        let rt_info = self.rt_index(id);
-        let rt_own = rt_info.and_then(|(i, sub)| (sub == 0).then_some(i));
-        let rt_host = rt_info.map(|(i, _)| i);
-        let in_secure = self.is_secure_node(rt_host, ancestor_secure);
-        let modal_inert = self.modal_active
-            && rt_host.is_some_and(|i| !self.view.modal_member(i));
-        let synthetic = id == ROOT || id == TOOLTIP || id == ANNOUNCER;
-        let child_in_composite = in_composite || self.composite_manages_items(id, n);
-
-        if !synthetic && !modal_inert && !n.is_hidden() {
-            self.check_ak_node(id, n, rt_own, in_composite, in_secure);
-            if self.options.is_enabled(A11yAuditRule::DuplicateSiblingName)
-                && is_sibling_dedup_container(n.role())
+    fn walk_ak(&mut self, root: AkId, in_composite: bool, ancestor_secure: bool) {
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut stack = vec![(root, in_composite, ancestor_secure)];
+        while let Some((id, in_composite, ancestor_secure)) = stack.pop() {
+            if !visited.insert(id.0) { continue; }
+            let Some(&n) = self.ak_map.get(&id.0) else { continue };
+            if n.role() == Role::TextRun
+                || matches!(n.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
             {
-                self.check_duplicate_siblings(n, child_in_composite, in_secure);
+                continue;
             }
-        }
+            let rt_info = self.rt_index(id);
+            let rt_own = rt_info.and_then(|(i, sub)| (sub == 0).then_some(i));
+            let rt_host = rt_info.map(|(i, _)| i);
+            let in_secure = self.is_secure_node(rt_host, ancestor_secure);
+            let modal_inert = self.modal_active
+                && rt_host.is_some_and(|i| !self.view.modal_member(i));
+            let synthetic = id == ROOT || id == TOOLTIP || id == ANNOUNCER;
+            let child_in_composite = in_composite || self.composite_manages_items(id, n);
 
-        for &child in n.children() {
-            self.walk_ak(child, child_in_composite, in_secure);
+            if !synthetic && !modal_inert && !n.is_hidden() {
+                self.check_ak_node(id, n, rt_own, in_composite, in_secure);
+                if self.options.is_enabled(A11yAuditRule::DuplicateSiblingName)
+                    && is_sibling_dedup_container(n.role())
+                {
+                    self.check_duplicate_siblings(n, child_in_composite, in_secure);
+                }
+            }
+
+            for &child in n.children().iter().rev() {
+                stack.push((child, child_in_composite, in_secure));
+            }
         }
     }
 
@@ -226,6 +237,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::UnnamedControl,
                     format!("{role_name} has no accessible name"),
                     in_secure,
+                    rt_own,
                 );
             }
         }
@@ -248,6 +260,7 @@ impl AuditCx<'_> {
                         A11yAuditRule::FocusRoleMismatch,
                         format!("focusable element has non-interactive role {role_name:?}"),
                         in_secure,
+                        rt_own,
                     );
                 }
             } else if !focusable && is_control_role(role) && !n.is_disabled() {
@@ -263,6 +276,7 @@ impl AuditCx<'_> {
                         A11yAuditRule::FocusRoleMismatch,
                         format!("interactive {role_name} is not focusable"),
                         in_secure,
+                        rt_own,
                     );
                 }
             }
@@ -305,6 +319,7 @@ impl AuditCx<'_> {
                                 "hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"
                             ),
                             in_secure,
+                            rt_own,
                         );
                     }
                 }
@@ -321,6 +336,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::UnnamedImage,
                     "image has no accessible name".into(),
                     in_secure,
+                    rt_own,
                 );
             }
         }
@@ -348,6 +364,7 @@ impl AuditCx<'_> {
                 A11yAuditRule::DanglingControls,
                 format!("controls target {target_key:?} is not mounted{state}"),
                 in_secure,
+                rt_own,
             );
         }
 
@@ -392,6 +409,7 @@ impl AuditCx<'_> {
                                 "label {explicit_label:?} does not contain visible text {vis:?}"
                             ),
                             in_secure,
+                            rt_own,
                         );
                     }
                 }
@@ -455,6 +473,7 @@ impl AuditCx<'_> {
                         roles::name(container.role())
                     ),
                     in_secure,
+                    rt_host,
                 );
             }
         }
@@ -480,9 +499,10 @@ impl AuditCx<'_> {
                 return;
             }
             let Some(r) = view.drawn_get(i) else { return };
-            let w = r[2] - r[0];
-            let h = r[3] - r[1];
-            if w > 0.0 && h > 0.0 && (w < min || h < min) {
+            let (rw, rh) = (r[2], r[3]);
+            let slop = n.handlers.get().and_then(|hs| hs.rare_get()).map_or([0.0; 4], |hr| hr.hit_slop);
+            let (w, h) = (rw + slop[1] + slop[3], rh + slop[0] + slop[2]);
+            if rw.is_finite() && rh.is_finite() && rw > 0.0 && rh > 0.0 && (w < min || h < min) {
                 let role_name = node_role(view, i)
                     .map_or_else(|| n.role().to_owned(), roles::name);
                 self.push_issue(
@@ -491,6 +511,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::SmallTarget,
                     format!("hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"),
                     view.node_is_secure(i),
+                    Some(i),
                 );
             }
         });
@@ -612,7 +633,8 @@ fn expand_hit_target_size(
     let visible_anc = |anc: usize| {
         in_tree_visible(view, anc) && (!modal_active || view.modal_member(anc))
     };
-    let (mut best_w, mut best_h) = (w, h);
+    let own_slop = rn.handlers.get().and_then(|hs| hs.rare_get()).map_or([0.0; 4], |hr| hr.hit_slop);
+    let (mut best_w, mut best_h) = (w + own_slop[1] + own_slop[3], h + own_slop[0] + own_slop[2]);
     let mut consider = |r: [f32; 4]| {
         let (aw, ah) = (r[2], r[3]);
         if !aw.is_finite() || !ah.is_finite() || aw <= 0.0 || ah <= 0.0 {

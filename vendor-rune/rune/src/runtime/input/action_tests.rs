@@ -304,7 +304,7 @@ fn async_clipboard_format_and_subtree_capture_replies_keep_input_and_commit_why_
 
     let mut q = ActionQueue::default();
     let fmts = Action::ClipboardFormats(1, vec!["text/plain".into()]);
-    let fmt_read = Action::ClipboardFormatRead(2, Some(b"ok".to_vec()));
+    let fmt_read = Action::ClipboardFormatRead(2, Ok(b"ok".to_vec()));
     let sub_cap = Action::SubtreeCapture(3, Err("cancelled".into()));
     assert_eq!(super::queue::handler_name(&fmts), "a `clipboard_formats` callback");
     assert_eq!(super::queue::handler_name(&fmt_read), "a `read_clipboard_format` callback");
@@ -952,11 +952,13 @@ fn continuous_actions_share_node_path_allocation() {
         .collect();
     assert_eq!(vq, [(rptr, 2..12)]);
 
+    let orig_drawn = rt.paint.drawn[ti];
     let (r1, r2) = ([12.0, 16.0, 80.0, 20.0], [24.0, 16.0, 80.0, 20.0]);
     for rect in [r1, r2] {
         rt.paint.drawn[ti] = rect;
         assert!(rt.core_mut().report_drawn());
     }
+    rt.paint.drawn[ti] = orig_drawn;
     let dq: Vec<_> = rt
         .frame
         .queue

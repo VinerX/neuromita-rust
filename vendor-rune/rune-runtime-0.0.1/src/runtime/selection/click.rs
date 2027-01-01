@@ -147,9 +147,17 @@ impl Hit {
 }
 
 #[doc(hidden)] pub fn hit(e: &crate::edit::TextEdit, l: TextFlow<'_>, x: f32, y: f32, s: f32, single: bool) -> Hit {
-    let h = (l.height() - 1e-3).max(0.0);
-    let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
-    let at = l.hit(x * s, ys);
+    let height = l.height();
+    let h = (height - 1e-3).max(0.0);
+    let y_px = y * s;
+    let ys = if single || x < 0.0 { y_px.clamp(0.0, h) } else { y_px.max(0.0) };
+    let mut at = l.hit(x * s, ys);
+    if !single && y_px > height {
+        let (index, side) = l.line_edge_with_affinity(at.index, at.side, true);
+        at.index = index;
+        at.side = side;
+        at.before = None;
+    }
     Hit::from_display(e, at.index, at.side, at.before)
 }
 
@@ -442,9 +450,7 @@ impl RuntimeCore {
         let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let flow = laid.view();
         let s = self.env.scale;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
-        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        let (rect, ux, uy, z) = self.input_box_and_point(i, x, y);
         let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
@@ -521,7 +527,7 @@ impl RuntimeCore {
     }
 
     fn record_input_clicks(&mut self, ji: usize, (x, y): (f32, f32), shift: bool, touch: bool) -> u8 {
-        let now = self.now_clock();
+        let now = self.input_clock();
         let path = self.tree.node(ji).path.clone();
         if shift {
             self.edit.input_click.presses.clear();

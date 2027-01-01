@@ -216,6 +216,7 @@ pub(crate) struct CachedMeasureConfig {
     lazy_pua_reg_epoch: u64,
     allows_system_fonts: bool,
     has_embedded_inter: bool,
+    unicode_line_breaks: bool,
     hash: u64,
 }
 
@@ -230,11 +231,13 @@ impl TextSystem {
         let lazy_pua_reg_epoch = self.font_state.lazy_pua_reg_epoch;
         let allows_system_fonts = self.allows_system_fonts();
         let has_embedded_inter = self.font_state.has_embedded_inter;
+        let unicode_line_breaks = crate::engine::break_table::unicode_line_breaks();
         if let Some(cached) = self.measure_config.get()
             && cached.invalidation_epoch == invalidation_epoch
             && cached.lazy_pua_reg_epoch == lazy_pua_reg_epoch
             && cached.allows_system_fonts == allows_system_fonts
             && cached.has_embedded_inter == has_embedded_inter
+            && cached.unicode_line_breaks == unicode_line_breaks
         {
             return cached.hash;
         }
@@ -243,6 +246,7 @@ impl TextSystem {
             lazy_pua_reg_epoch,
             allows_system_fonts,
             has_embedded_inter,
+            unicode_line_breaks,
         )
     }
 
@@ -254,17 +258,21 @@ impl TextSystem {
         lazy_pua_reg_epoch: u64,
         allows_system_fonts: bool,
         has_embedded_inter: bool,
+        unicode_line_breaks: bool,
     ) -> u64 {
         let mut h = KeyHasher::default();
         self.font_state.families.0.hash(&mut h);
         self.font_state.families.1.hash(&mut h);
         self.font_state.preferred_emoji.hash(&mut h);
+        self.font_state.text_emoji_fallback.hash(&mut h);
         self.font_state.script_fallbacks.hash(&mut h);
         self.font_state.family_features_hash.hash(&mut h);
         self.font_state.language.hash(&mut h);
         self.font_state.faces_taken.hash(&mut h);
         has_embedded_inter.hash(&mut h);
+        self.per_glyph_letter_spacing().hash(&mut h);
         allows_system_fonts.hash(&mut h);
+        unicode_line_breaks.hash(&mut h);
         lazy_pua_reg_epoch.hash(&mut h);
         self.font_state.on_demand_reg_epoch.hash(&mut h);
         self.font_state.on_demand_fallback_epoch.hash(&mut h);
@@ -276,6 +284,7 @@ impl TextSystem {
             lazy_pua_reg_epoch,
             allows_system_fonts,
             has_embedded_inter,
+            unicode_line_breaks,
             hash,
         }));
         hash
@@ -328,9 +337,12 @@ fn encode_options(options: RichLayoutOptions) -> u32 {
         crate::TextDir::ByteOrder => 6,
     };
     let wrap_bit = u32::from(options.is_wrap_anywhere());
+    let wts_bit = u32::from(options.is_wrap_trailing_spaces());
     let tab_bits = u32::from(options.mono_tab_columns_value().get());
     let lh_bits = u32::from(options.line_height_mode_value() as u8);
-    align_bits | (wrap_bit << 3) | (dir_bits << 4) | (tab_bits << 8) | (lh_bits << 16)
+    let wb_bits = u32::from(options.word_break_value() as u8);
+    let (trim, edge) = (options.text_box_trim_value(), options.text_box_edge_value()); let trim_bits = if trim == crate::TextBoxTrim::None { 0 } else { u32::from(trim as u8) | (u32::from(edge.over as u8) << 2) | (u32::from(edge.under as u8) << 4) };
+    align_bits | (wrap_bit << 3) | (dir_bits << 4) | (wts_bit << 7) | (tab_bits << 8) | (lh_bits << 16) | (wb_bits << 20) | (trim_bits << 24)
 }
 
 #[inline]
@@ -753,6 +765,7 @@ pub(super) fn get_or_measure_with_scope(
     options: RichLayoutOptions,
     compute: impl FnOnce(&mut TextSystem) -> ((f32, f32), bool),
 ) -> (f32, f32) {
+    if !options.has_default_font_extras() { let (out, mutated) = compute(t); if mutated { *scope = scope_of(t); } return out; }
     let max_width_bits = normalize_max_width(max_width);
     let meta = MeasureKey {
         kind,

@@ -106,13 +106,43 @@ impl LiveWake {
     h ^ (h >> 32)
 }
 
+/// Fixed-box (zero-layout) `LiveText` mutations recorded by the latest `latch_live` pass so
+/// `try_skip_idle_build` can splice replacement glyph instances in place without `build()`.
+#[derive(Default)]
+#[doc(hidden)] pub struct LiveTextLatch {
+    /// True when every visual mutation in the latest `latch_live` was a fixed-box, non-reflowing
+    /// `LiveText` update on a present node without inline boxes.
+    #[doc(hidden)] pub only: bool,
+    /// True during `step_motion` when `frame_step` permits in-place `LiveText` splicing.
+    #[doc(hidden)] pub candidate: bool,
+    /// Distinct `(node_idx, node_id)` entries mutated by fixed-box `LiveText`, sorted by `NodeId`.
+    #[doc(hidden)] pub nodes: Vec<(usize, NodeId)>,
+}
+
+impl LiveTextLatch {
+    #[inline]
+    #[doc(hidden)] pub fn clear(&mut self) {
+        self.only = false;
+        self.candidate = false;
+        self.nodes.clear();
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn rest(&mut self) {
+        self.clear();
+        crate::runtime::rest::shrink_vec(&mut self.nodes, 8);
+    }
+}
+
 /// A window's live wake: the state above and the shared [`crate::live::Wake`] publishers notify.
 #[doc(hidden)] pub struct LiveLane {
     #[doc(hidden)] pub wake: Arc<crate::live::Wake>,
     #[doc(hidden)] pub state: LiveWake,
+    #[doc(hidden)] pub text_latch: LiveTextLatch,
     dirty_ranges: [NodeId; MAX_DIRTY_RANGE_NODES],
     dirty_range_len: u8,
     dirty_range_overflow: bool,
+    draws_while_covered: bool,
     range_hash_delta: u64,
 }
 
@@ -121,9 +151,11 @@ impl LiveLane {
         Self {
             wake: crate::live::Wake::new(waker),
             state: LiveWake::Idle,
+            text_latch: LiveTextLatch::default(),
             dirty_ranges: [NodeId(0); MAX_DIRTY_RANGE_NODES],
             dirty_range_len: 0,
             dirty_range_overflow: false,
+            draws_while_covered: false,
             range_hash_delta: 0,
         }
     }
@@ -187,6 +219,14 @@ impl LiveLane {
     }
 
     #[doc(hidden)] pub fn visible(&self) -> bool { !matches!(self.state, LiveWake::Hidden { .. }) }
+
+    #[inline]
+    #[doc(hidden)] pub fn draws_while_covered(&self) -> bool { self.draws_while_covered }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_draws_while_covered(&mut self, draws: bool) {
+        self.draws_while_covered = draws;
+    }
 
     #[doc(hidden)] pub fn dirty(&self) -> bool { self.state.dirty() }
 
@@ -316,8 +356,9 @@ impl timer_wake::FrameState {
                         }
                     }
                 }
-                if collapse {
+                if collapse && !node.collapsing() {
                     node.set_collapsing(true);
+                    node.epoch = crate::runtime::paint::state::next_epoch();
                 }
             }
         }
@@ -390,6 +431,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn set_live_visible(&mut self, app: &mut dyn AppDriver, visible: bool) {
         let changed = visible != self.frame.live.visible();
+        self.frame.live.set_draws_while_covered(false);
         self.frame.live.set_visible(visible);
         if visible {
             self.host.covered_a11y.reset();
@@ -427,6 +469,21 @@ impl RuntimeCore {
     }
     #[inline]
     #[doc(hidden)] pub fn live_visible(&self) -> bool { self.frame.live.visible() }
+    /// Records whether the host still draws settled frames after state changes while
+    /// `!live_visible()` (Windows `CoveredDraw` for a shown, unminimized window covered only by
+    /// other windows). Cleared automatically by [`Self::set_live_visible`].
+    #[inline]
+    #[doc(hidden)] pub fn set_draws_while_covered(&mut self, draws: bool) {
+        self.frame.live.set_draws_while_covered(draws);
+    }
+    /// Whether a state change should drop retained image handles immediately without waiting for
+    /// a view rebuild. True while `!live_visible()` unless the host still draws settled covered
+    /// frames, where the upcoming rebuild drops removed images and keeps still-displayed
+    /// `ImageCache` entries alive.
+    #[inline]
+    #[doc(hidden)] pub fn drops_images_on_state_change(&self) -> bool {
+        !self.frame.live.visible() && !self.frame.live.draws_while_covered()
+    }
     #[inline]
     pub fn live_pending(&self) -> bool {
         self.frame.live.pending()

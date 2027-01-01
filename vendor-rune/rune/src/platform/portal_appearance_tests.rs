@@ -449,6 +449,18 @@ fn portal_cursor_blink_and_fallback_precedence() {
     assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
     assert!(!slot.record_fallback_time(800));
     assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+
+    // Timeout (cursor-blink-timeout, seconds): fallback applies until portal answers; 0 is ignored.
+    assert!(!slot.has_portal_timeout());
+    assert_eq!(slot.resolved_timeout_secs(), None);
+    assert!(!slot.record_fallback_timeout(0));
+    assert!(slot.record_fallback_timeout(10));
+    assert_eq!(slot.resolved_timeout_secs(), Some(10));
+    assert!(slot.record_portal_timeout(25));
+    assert!(slot.has_portal_timeout());
+    assert_eq!(slot.resolved_timeout_secs(), Some(25));
+    assert!(!slot.record_fallback_timeout(5));
+    assert_eq!(slot.resolved_timeout_secs(), Some(25));
 }
 
 #[test]
@@ -496,6 +508,7 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
         (GNOME_INTERFACE_NAMESPACE, CLOCK_FORMAT_KEY, PortalKey::ClockFormat),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, PortalKey::CursorBlinkTime),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIMEOUT_KEY, PortalKey::CursorBlinkTimeout),
         (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, PortalKey::OverlayScrolling),
         (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY, PortalKey::DoubleClick),
         (WM_NAMESPACE, BUTTON_LAYOUT_KEY, PortalKey::ButtonLayout),
@@ -510,24 +523,12 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
 }
 
 #[test]
-fn portal_reduced_transparency_follows_spec_and_overrides_fallback() {
+fn portal_reduced_transparency_follows_spec_and_defaults_false_when_unanswered() {
     let slot = AtomicU8::new(0);
-    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
     assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
 
-    // Fallback applies while portal has not answered.
-    assert!(record_fallback_reduced_transparency(&slot, true));
-    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
-    assert!(resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
-    assert!(!record_fallback_reduced_transparency(&slot, true));
-
-    // Portal 0 (no preference) overrides fallback and becomes authoritative.
-    assert!(record_reduced_transparency(&slot, 0));
-    assert!(has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
-    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
-
-    // Late fallback cannot overwrite an authoritative portal answer.
-    assert!(!record_fallback_reduced_transparency(&slot, true));
+    // Portal 0 (no preference) keeps reduced transparency off without redraw.
+    assert!(!record_reduced_transparency(&slot, 0));
     assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
 
     // Portal 1 enables reduced transparency; repeat is a no-op; unknown disables.

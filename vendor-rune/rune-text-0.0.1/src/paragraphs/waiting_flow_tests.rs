@@ -395,3 +395,56 @@ fn waiting_fractional_scale_vertical_parity() {
         assert!((ws.0 - ds.0).abs() <= 1e-3 && (ws.1 - ds.1).abs() <= 1e-3, "{label}: line_span {ws:?} vs {ds:?}");
     }
 }
+
+/// A fixed-pitch face whose ligature merges two characters into one cell must shape matching
+/// lines eagerly instead of estimating one cell per character while waiting.
+#[test]
+fn lines_whose_characters_merge_into_one_cell_do_not_wait_on_their_count() {
+    use crate::layout::tabular::tests::{build_single_ligature_gsub, gid_of, patch_sfnt_table};
+    let eq = gid_of(PLEX, '=');
+    let x = gid_of(PLEX, 'X');
+    let font = patch_sfnt_table(PLEX, *b"GSUB", &build_single_ligature_gsub(&[eq, eq], x));
+    let style = TextStyle { family: rune_core::tok::Family::Named("IBM Plex Mono"), ..TextStyle::new(14.0, 400.0) };
+    for (line, max_width) in [
+        ("====", 480.0),
+        ("==== ==== ==== ==== ====", 100.0),
+        ("\t==== ==== ==== ====", 100.0),
+    ] {
+        let (doc, _) = build_doc(1_500, "\n", |_| line.into());
+        let mut ts = TextSystem::new_local(&[INTER, font], ("Inter", "IBM Plex Mono"));
+        let first = expect_pl(
+            ts.layout_text_owned(&editor_input(&doc, style), true, 1.0, Some(max_width), Alignment::Start, None),
+            line,
+        );
+        let (width, height) = (first.width, first.height);
+        let filled = finish_fill(&mut ts, first);
+        assert_eq!((width, height), (filled.width, filled.height), "{line:?}");
+    }
+}
+
+#[test]
+fn selection_end_does_not_depend_on_start_across_budget_boundary() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(13.0, 400.0).lh(17.5);
+    let scale = 1.333_f32;
+    let (doc, ranges) = build_doc(300, "\n", |i| format!("{:<63}", format!("x=>x {i:03} and x->x")));
+    let pl = expect_pl(
+        ts.layout_text_owned(&editor_input(&doc, style), true, scale, Some(1084.0 * scale), Alignment::Start, None),
+        "selection-end-budget",
+    );
+    let last = 200;
+    assert!(!pl.piece_at(ranges[last].0).shaped, "target row must remain deferred");
+    let drained = finish_fill(&mut ts, Rc::clone(&pl));
+    let end = ranges[last].1 + 1;
+    let edge = |flow: TextFlow<'_>, first: usize| {
+        let boxes = flow.range_boxes_with_lines(ranges[first].0, end, false);
+        let (bb, _, line) = boxes.last().expect("trailing selection box");
+        assert_eq!(*line, last);
+        bb.x1
+    };
+    let expected = edge(TextFlow::Paragraphs(&drained), last - 63);
+    let flow = TextFlow::Paragraphs(&pl);
+    for first in [last, last - 62, last - 63, 0] {
+        assert_eq!(edge(flow, first), expected, "trailing edge shifted for first={first}");
+    }
+}

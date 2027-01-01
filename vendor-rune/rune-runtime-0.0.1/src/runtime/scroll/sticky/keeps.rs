@@ -27,9 +27,26 @@ use super::*;
     /// An app's explicit `Tx::keep_on_screen`, rather than `El::scroll_anchor`'s automatic
     /// capture or a fold's own anchor (`Request::FoldAnchor`).
     pub explicit: bool,
+    /// Viewport's window-space top when an explicit `Tx::keep_on_screen` was captured, or `None`
+    /// for viewport-relative anchors (`El::scroll_anchor` and `Request::FoldAnchor`).
+    pub viewport_was: Option<f32>,
 }
 
 impl Keep {
+    /// Target top below the viewport's top (in unscaled viewport points). Explicit
+    /// `Tx::keep_on_screen` anchors compensate for shifts in the viewport's own window-space top,
+    /// clamping to the viewport's new top when a downward shift would cover the old position.
+    #[inline]
+    fn target_y(&self, viewport_y: f32, scale: f32) -> f32 {
+        let Some(vp_was) = self.viewport_was else { return self.was };
+        let shift = (viewport_y - vp_was) / scale.max(1e-4);
+        if !shift.is_finite() || shift.abs() < 1e-4 {
+            return self.was;
+        }
+        let want = self.was - shift;
+        if shift > 0.0 && want < 0.0 { 0.0 } else { want }
+    }
+
     fn promote_fallback(&mut self, pos: usize) {
         let fb = self.fallbacks.swap_remove(pos);
         self.path = fb.path;
@@ -68,10 +85,14 @@ impl Keep {
     pub highlight: Option<String>,
     pub viewport: String,
     pub center: bool,
+    /// Explicit alignment from `Tx::scroll_key_glide`, overriding `center` when set.
+    pub align: Option<crate::ScrollAlign>,
     /// Keep a `stick_bottom` viewport detached even when landing clamps to its bottom.
     pub detach: bool,
     /// Whether this reveal lands at the bottom of a `stick_bottom` viewport.
     pub at_end: bool,
+    /// Whether this reveal came from focus navigation (aligns oversized targets to nearest edge).
+    pub focus: bool,
 }
 
 enum ResolvedKeep {
@@ -114,8 +135,14 @@ fn sync_touch_keep_shift(
 pub(crate) fn keep_y_at(paint: &crate::runtime::paint::state::PaintState, env_scale: f32, i: usize, s: usize) -> f32 {
     let scale = paint.drawn_scale.get(s).copied().unwrap_or(1.0).max(1e-4);
     let yi = crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, i, paint.drawn[i])[1];
-    let ys = crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, s, paint.drawn[s])[1];
+    let ys = viewport_y_at(paint, env_scale, s);
     (yi - ys) / scale
+}
+
+/// Viewport `s`'s drawn top in window coordinates.
+#[inline]
+fn viewport_y_at(paint: &crate::runtime::paint::state::PaintState, env_scale: f32, s: usize) -> f32 {
+    crate::runtime::elements::spatial_offset_xywh_from(paint, env_scale, s, paint.drawn[s])[1]
 }
 
 /// Minimum vertical keep displacement (in viewport points) treated as real motion.
@@ -186,6 +213,7 @@ impl RuntimeCore {
             hold,
             fallbacks,
             explicit: false,
+            viewport_was: None,
         }
     }
 
@@ -218,6 +246,7 @@ impl RuntimeCore {
             let Some(s) = self.viewport_of(i) else { continue };
             let mut keep = self.build_keep(i, s, Vec::new());
             keep.explicit = true;
+            keep.viewport_was = Some(viewport_y_at(&self.paint, self.env.scale, s));
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
         }
     }
@@ -249,6 +278,7 @@ impl RuntimeCore {
             }
             let mut keep = self.build_keep_shifted(i, s, old_s, Vec::new());
             keep.explicit = true;
+            keep.viewport_was = Some(viewport_y_at(&self.paint, self.env.scale, old_s));
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
         }
     }
@@ -291,6 +321,9 @@ impl RuntimeCore {
     /// the commit, clamped to the content, re-pinning a `stick_bottom` end, and remounting any
     /// virtual rows the jump brings into view.
     #[doc(hidden)] pub fn apply_keeps(&mut self, app: &mut dyn AppDriver) {
+        if !self.scroll.requests.holds.is_empty() {
+            self.apply_scroll_holds(app);
+        }
         if !self.scroll.requests.has_keeps() { return; }
         let mut keeps = self.scroll.requests.take_keeps();
         for pass in 0..4 {
@@ -374,14 +407,19 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn follow_keeps_cold(&mut self) -> bool {
+        let mut moved = self.follow_scroll_holds();
+        if !self.scroll.requests.has_keeps() && self.scroll.requests.reveals.is_empty() {
+            return moved;
+        }
         self.end_takes_over();
         let deadband = keep_deadband_pt(self.env.scale);
-        let mut moved = false;
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.node(s).path == k.viewport) else { continue };
-            if self.paint.drawn_scale_at(s) <= 1e-4 { continue; }
-            let delta = keep_y_at(&self.paint, self.env.scale, i, s) - k.was;
+            let scale = self.paint.drawn_scale_at(s);
+            if scale <= 1e-4 { continue; }
+            let target = k.target_y(viewport_y_at(&self.paint, self.env.scale, s), scale);
+            let delta = keep_y_at(&self.paint, self.env.scale, i, s) - target;
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
             let hold_clamped = delta < 0.0
                 && k.hold.as_ref().is_some_and(|h| {
@@ -470,7 +508,7 @@ impl RuntimeCore {
             };
             let scale = self.paint.drawn_scale_at(s);
             if scale <= 1e-4 { continue; }
-            let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
+            let cover = if matches!(r.align, Some(crate::ScrollAlign::Start(_) | crate::ScrollAlign::End(_))) { 0.0 } else { let Some(c) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue }; c };
             let scale_f64 = f64::from(scale);
             let cover = cover / scale_f64;
             let (top_inset, vis_h) = self.visible_viewport_band(f64::from(ds[1]), f64::from(ds[3]));
@@ -479,18 +517,29 @@ impl RuntimeCore {
             let rel_top = f64::from((drawn_top - ds[1]) / scale) - (top_inset + vis_cover);
             let height = f64::from(drawn_h / scale) + vis_cover;
             let viewport = vis_h / scale_f64;
-            let margin = f64::from(self.tree.node(s).scroll_edges.margin);
+            let margin = self.apply_focus_ring_margin(
+                super::super::edge::reveal_margins_y(self.tree.node(s)),
+                Some(i),
+                s,
+                false,
+                viewport - height,
+                r.focus,
+            );
             let stick = self.tree.node(s).scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
             let snap_active = self.snap_axis_active(s, false);
             let sid = self.tree.node(s).id;
-            let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, super::super::snap::clamp_max(st.max))) else { continue };
+            let Some((cur, base, max)) = self.scroll.scrolls.get(&sid).map(|st| {
+                let max = super::super::snap::clamp_max(st.max);
+                let base = if r.focus { super::super::reveal::focus::glide_base_y(st, max) } else { st.offset };
+                (st.offset, base, max)
+            }) else { continue };
             let top = cur + rel_top;
-            let raw_to = scroll_offset::clamp_axis_offset(reveal::place(r.center, cur, top, height, viewport, margin), max);
+            let raw_to = scroll_offset::clamp_axis_offset(scroll_offset::place_reveal(r.align, r.center, r.focus, base, top, height, viewport, margin), max);
             let (to, snap_hit) = if snap_active {
-                let eff_margin = margin.min(((viewport - height) / 2.0).max(0.0));
-                let vis_lo = top + height + eff_margin - viewport;
-                let vis_hi = top - eff_margin;
+                let (ms, me) = super::super::edge::clamp_reveal_margins(margin, height, viewport);
+                let vis_lo = top + height + me - viewport;
+                let vis_hi = top - ms;
                 self.resolve_snap_reveal_hit(s, false, raw_to, (vis_lo, vis_hi), max)
             } else {
                 (raw_to, None)
@@ -507,7 +556,7 @@ impl RuntimeCore {
                         GlideTo::OffsetDetached(_) => GlideTo::OffsetDetached(to),
                         GlideTo::Offset(_) | GlideTo::Snap(_) | GlideTo::Bottom => if r.detach { GlideTo::OffsetDetached(to) } else { GlideTo::Offset(to) },
                     };
-                    st.mode = st.mode.to_glide_with(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim, direct);
+                    scroll_offset::retarget_glide_y(st, aim, to, v, direct);
                 }
                 continue;
             }
@@ -531,7 +580,8 @@ impl RuntimeCore {
             let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
             let Some(s) = vertical_viewport_tree(&self.tree, i) else { return requests::Shown::Loose };
             if !self.scroll.scrolls.get(&self.tree.node(s).id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
-            requests::Shown::Pinned(keep_y_at(&self.paint, self.env.scale, i, s))
+            let target = k.target_y(viewport_y_at(&self.paint, self.env.scale, s), self.paint.drawn_scale_at(s));
+            requests::Shown::Pinned(keep_y_at(&self.paint, self.env.scale, i, s) + (k.was - target))
         } });
         moved
     }
@@ -564,7 +614,7 @@ impl RuntimeCore {
     /// Colour, hover or decorative motion must not extend the anchor's lifetime.
     #[inline]
     #[doc(hidden)] pub fn finish_keeps(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if !self.scroll.requests.has_keeps() && self.scroll.requests.reveals.is_empty() {
             return;
         }
         self.finish_keeps_cold();

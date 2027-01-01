@@ -364,6 +364,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
                         || l.drop_shadow.is_some()
+                        || l.render_effect.is_some()
                         || l.fade_stops.is_some()
                         || !l.parent.is_none_or(|p| {
                             p < i && layers.planner.dispositions[p] == Disposition::Inline
@@ -530,6 +531,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             || !core.pending_shaders.is_empty()
             || !core.pending_motion_blurs.is_empty()
             || !core.pending_drop_shadows.is_empty()
+            || !core.pending_render_effects.is_empty()
             || !core.pending_masks.is_sorted_by_key(|m| m.layer_instance)
             || !core
                 .pending_scroll_fade_blurs
@@ -554,14 +556,15 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let any_plus_lighter = layers.plan.iter().any(|l| l.blend == Blend::PlusLighter);
         let [vw_bits, vh_bits] = [(viewport.0 as f32).to_bits(), (viewport.1 as f32).to_bits()];
         let srgb_bits = (self.srgb_blend as u8 as f32).to_bits();
+        let dither_bits = (self.dither_mask() as f32).to_bits();
         let stops_valid = |t: &Target, stops: Option<[f32; 2]>| match stops {
             None => t.composite_globals_state == CompositeGlobalsState::Main,
             Some(s) => {
                 t.composite_globals_state == CompositeGlobalsState::Custom
                     && t.composite_globals.as_ref().is_some_and(|(_, c)| {
                         *c != [u32::MAX; 8]
-                            && [c[0], c[1], c[4], c[6], c[7]]
-                                == [vw_bits, vh_bits, srgb_bits, s[0].to_bits(), s[1].to_bits()]
+                            && [c[0], c[1], c[3], c[4], c[6], c[7]]
+                                == [vw_bits, vh_bits, dither_bits, srgb_bits, s[0].to_bits(), s[1].to_bits()]
                     })
             }
         };
@@ -576,6 +579,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             if l.shader.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.render_effect.is_some()
                 || (l.mask.is_some() && l.scroll_fade_blur.is_some())
             {
                 return false;
@@ -583,6 +587,8 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             let disp = layers.planner.dispositions[i];
             match disp {
                 Disposition::Skip | Disposition::Inline => continue,
+                Disposition::InlineErase if layers.blend_pipelines.iter().any(|&(f, m, _)| f == self.layer_format() && m == BlendMode::DstOut) => continue,
+                Disposition::InlineErase => return false,
                 Disposition::InlineCutout(slot) => {
                     let Some(cutout_cache) = layers.cutout.as_ref() else {
                         return false;

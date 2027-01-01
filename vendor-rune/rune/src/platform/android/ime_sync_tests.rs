@@ -6,9 +6,9 @@ use crate::{Cx, El, Env, Runtime, TextStyle, TouchPhase, col, text_input};
 
 use super::editor::{self, EditorConfig};
 #[cfg(target_os = "android")]
-use super::host::{PendingImeState, PendingImeSync};
+use super::host::{PendingImeState, PendingImeSync, encode_ime_dismiss_command};
 #[cfg(not(target_os = "android"))]
-use super::host_ime::{PendingImeState, PendingImeSync};
+use super::host_ime::{PendingImeState, PendingImeSync, encode_ime_dismiss_command};
 use super::ime_window::{ImeEdit, ImeWindow, SelectionState, WindowSync, apply_ime_edit};
 use super::machine::{self, Effect, Event, State};
 
@@ -102,6 +102,15 @@ impl SyncHost {
     }
 
     fn tap(&mut self, id: u64, x: f32, y: f32, t: f64) -> (Vec<Effect>, WindowSync) {
+        // Advance the runtime clock to `t` so separate taps spaced by >= 1s are not paired as
+        // double/triple clicks by `record_input_clicks` (which reads `now_clock()`).
+        for _ in 0..64 {
+            let gap = t - self.rt.core().clock;
+            if gap <= 1e-6 {
+                break;
+            }
+            self.rt.frame(gap.min(0.1));
+        }
         self.rt.touch(id, TouchPhase::Started, x, y, t);
         self.rt.frame(0.016);
         self.rt.touch(id, TouchPhase::Ended, x, y, t + 0.04);
@@ -389,4 +398,42 @@ fn set_selection_echo_preserves_active_preedit_and_real_move_finishes_it() {
             composing_end: -1
         }),
     );
+}
+
+#[test]
+fn encode_ime_dismiss_command_maps_phases_and_suppresses_redundant_dismiss_now() {
+    use crate::runtime::InteractiveKeyboardCommand;
+    assert_eq!(encode_ime_dismiss_command(None, false, 2.0), None);
+    assert_eq!(encode_ime_dismiss_command(None, true, 2.0), Some((4, 0)));
+    assert_eq!(
+        encode_ime_dismiss_command(Some(InteractiveKeyboardCommand::Update { inset: 120.5 }), false, 2.0),
+        Some((0, 241)),
+    );
+    assert_eq!(
+        encode_ime_dismiss_command(Some(InteractiveKeyboardCommand::Update { inset: f32::NAN }), false, 2.0),
+        Some((0, 0)),
+    );
+    assert_eq!(
+        encode_ime_dismiss_command(
+            Some(InteractiveKeyboardCommand::Finish { dismiss: true, duration_secs: 0.15 }),
+            true,
+            2.0,
+        ),
+        Some((1, 150)),
+    );
+    assert_eq!(
+        encode_ime_dismiss_command(
+            Some(InteractiveKeyboardCommand::Finish { dismiss: false, duration_secs: 0.2 }),
+            false,
+            2.0,
+        ),
+        Some((2, 200)),
+    );
+
+    let ctrl_src = include_str!("../../../android/src/main/java/dev/rune/RuneImeDismissController.kt");
+    assert!(ctrl_src.contains("controlWindowInsetsAnimation("));
+    assert!(ctrl_src.contains("WindowInsets.Type.ime()"));
+    let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+    assert!(view_src.contains("fun controlImeDismiss(phase: Int, value: Int)"));
+    assert!(view_src.contains("if (Build.VERSION.SDK_INT < 30) return"));
 }

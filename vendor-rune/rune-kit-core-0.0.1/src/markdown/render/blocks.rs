@@ -2,6 +2,7 @@
 //! leaf block dispatch.
 
 mod copy;
+mod details;
 mod estimate;
 mod list_chunks;
 mod stack;
@@ -47,7 +48,7 @@ impl Renderer<'_> {
         dirs: &bidi::Dirs,
         copy_src: Option<Rc<CopySourceOwner>>,
     ) -> El {
-        if top_level && self.windowed && blocks.len() > WINDOW_BLOCKS_MIN {
+        if top_level && ((self.windowed && blocks.len() > WINDOW_BLOCKS_MIN) || self.on_visible_blocks.is_some()) {
             return self.windowed_top_level_blocks(blocks, pre, chunks, maps, starts, keys, copy_src);
         }
         if top_level
@@ -101,7 +102,7 @@ impl Renderer<'_> {
     pub(super) fn append_unattached_trailing(&self, done: El, done_blocks: &[Block]) -> El {
         let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take() else { return done };
         let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
-        let cap = done_blocks.last().is_some_and(|b| is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
+        let cap = done_blocks.last().is_some_and(|b| caps_top_level_block(b, self.s));
         done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s, cap, done_blocks.last().is_some_and(is_prose_block)).mt(mt))
     }
 
@@ -183,17 +184,33 @@ impl Renderer<'_> {
         r
     }
 
-    fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: &mut Option<f32>) -> El {
+    fn list_marker(&self, number: Option<u64>, indent: f32, space: &mut Option<f32>) -> El {
         let s = &self.s;
         let body = s.list_body();
-        if start.is_none() && s.list_outside {
-            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(s.muted))
+        let color = if number.is_some() { s.list_number_color } else { s.list_bullet_color }.unwrap_or(s.muted);
+        let depth = (self.flow.get().lists as usize).saturating_sub(1).min(2);
+        let shape = s.list_marker_shapes[depth];
+        if number.is_none() && s.list_outside {
+            let glyph = el().outside_list_disc(body);
+            let glyph = match shape {
+                ListMarker::Disc => glyph.fill(color),
+                ListMarker::Circle => glyph.border(1.0, color),
+                ListMarker::Square => glyph.radius(0.0).fill(color),
+            };
+            el().w(indent).h(body.line_px()).child(glyph)
         } else {
-            let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
+            let words = number.map_or_else(
+                || match shape {
+                    ListMarker::Disc => "•",
+                    ListMarker::Circle => "◦",
+                    ListMarker::Square => "▪",
+                }.into(),
+                |num| format!("{num}."),
+            );
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
-            let font = if start.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
-            let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
+            let font = if number.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
+            let marker = text(words).font(font).color(color).exact_lines().w(indent);
             if s.list_outside {
                 let sp = *space.get_or_insert_with(|| s.list_marker_space());
                 marker.align(Align::End).pr(sp)
@@ -208,14 +225,22 @@ impl Renderer<'_> {
         if open_tail && (self.streaming || self.settled_greedy_tail) && !matches!(b, Block::Para(_)) {
             super::inline::clear_streamed_greedy_doc(self.doc_id);
         }
-        // The width a code block or equation actually gets: the text width, less the prose
-        // measure where a block is capped by it (top-level under `prose_center`, or inside a
-        // top-level quote or list, which `prose_width` always caps).
-        let cap_w = if top_level && !is_prose_block(b) { s.prose_width } else { s.prose_cap() };
-        let cap_w = cap_w.filter(|_| s.prose_center || !top_level);
-        let eff_w = match (s.text_width, cap_w) {
-            (Some(w), Some(pw)) => Some(w.min(pw)),
-            (w, pw) => w.or(pw),
+        // The width a code block, diagram or equation actually gets: the text width, less the
+        // prose measure where a block is capped by it (or from the centred measure's start edge to
+        // the column's end for a nested wide block under `prose_center_wide_blocks`).
+        let eff_w = if !top_level && s.wide_blocks_active() && is_wide_nested_block(b) {
+            s.text_width.map(|w| s.nested_wide_column_width(w))
+        } else {
+            let cap_w = if (top_level || s.wide_blocks_active()) && !is_prose_block(b) {
+                s.prose_width
+            } else {
+                s.prose_cap()
+            };
+            let cap_w = cap_w.filter(|_| !top_level || caps_top_level_block(b, s));
+            match (s.text_width, cap_w) {
+                (Some(w), Some(pw)) => Some(w.min(pw)),
+                (w, pw) => w.or(pw),
+            }
         };
         if let (Block::Para(inl), BlockMap::DeepTail { lines, map: tail_map }) = (b, map) {
             return self.deep_tail(inl, *lines as usize, tail_map);
@@ -411,7 +436,14 @@ impl Renderer<'_> {
                 };
                 bidi::directed(self.table(t, pre, head_maps, row_maps, top_level), pre.map_or_else(|| bidi::table_dir(t), |pb| pb.dir))
             }
-            Block::Image { src, alt, title } => self.image(src, alt, title),
+            Block::Image { src, alt, title } => {
+                let img = self.image(src, alt, title);
+                if top_level && s.prose_center && s.prose_center_wide_blocks && s.prose_width.is_some() {
+                    img.self_center()
+                } else {
+                    img
+                }
+            }
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
             Block::Rule => el().role("separator").w_full().h(0.5).fill(s.rule),
             Block::List { .. } | Block::Quote(_) => unreachable!(),
@@ -435,11 +467,112 @@ pub(super) fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
+/// Whether a top-level block `b` is capped at `s.prose_width`.
+pub(super) fn caps_top_level_block(b: &Block, s: &MarkdownStyle) -> bool {
+    is_prose_block(b) || (s.prose_center && !s.prose_center_wide_blocks && !matches!(b, Block::Table(_)))
+}
+
+/// Whether a block inside a list or quote runs past `prose_width` to the end of the column under
+/// `prose_center_wide_blocks`.
+#[inline]
+pub(super) fn is_wide_nested_block(b: &Block) -> bool {
+    matches!(b, Block::Image { .. } | Block::Table(_) | Block::Mermaid(_))
+}
+
+/// Whether `root` contains any image, table or diagram, using `pre` in `O(1)` when available and
+/// an explicit stack otherwise.
+fn contains_wide_nested_block(root: &Block, pre: Option<&memo::PreBlock>) -> bool {
+    if let Some(p) = pre {
+        return p.has_table() || (p.flags & (memo::HAS_IMAGE | memo::HAS_MERMAID)) != 0;
+    }
+    let mut stack = vec![root];
+    while let Some(b) = stack.pop() {
+        if is_wide_nested_block(b) {
+            return true;
+        }
+        match b {
+            Block::Quote(inner) => stack.extend(inner.iter()),
+            Block::List { items, .. } => {
+                for item in items {
+                    stack.extend(item.iter());
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// How a rendered block is constrained against [`MarkdownStyle::prose_width`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::markdown) enum ProseCap {
+    /// No extra width cap.
+    None,
+    /// Top-level block capped at `prose_width` (and centred under `prose_center`). When `text` is
+    /// true, `prose_text_width` narrows it further from the start edge.
+    Top { text: bool },
+    /// Top-level list or quote under `prose_center_wide_blocks` holding an image, table or
+    /// diagram: starts at the centred `prose_width`'s start edge and runs to the column's end,
+    /// while its nested text and code cap themselves.
+    TopOpenEnd,
+    /// Nested leaf block inside a list or quote under `prose_center_wide_blocks`, capped at
+    /// `f32::from_bits(bits)` from its own indent.
+    Nested(u32),
+}
+
+/// Width constraint for `b` at `top_level` (or nested at accumulated `inset`).
+pub(super) fn block_cap(
+    b: &Block,
+    pre: Option<&memo::PreBlock>,
+    s: &MarkdownStyle,
+    top_level: bool,
+    inset: f32,
+) -> ProseCap {
+    if top_level {
+        if !caps_top_level_block(b, s) {
+            return ProseCap::None;
+        }
+        if s.wide_blocks_active() && matches!(b, Block::List { .. } | Block::Quote(_)) {
+            return if contains_wide_nested_block(b, pre) {
+                ProseCap::TopOpenEnd
+            } else {
+                ProseCap::Top { text: false }
+            };
+        }
+        return ProseCap::Top { text: is_prose_block(b) };
+    }
+    if !s.wide_blocks_active() || is_wide_nested_block(b) || matches!(b, Block::List { .. } | Block::Quote(_)) {
+        return ProseCap::None;
+    }
+    let base = if is_prose_block(b) { s.prose_cap() } else { s.prose_width };
+    match base {
+        Some(w) => ProseCap::Nested((w - inset).max(0.0).to_bits()),
+        None => ProseCap::None,
+    }
+}
+
 impl MarkdownStyle {
     /// The width prose wraps at: `prose_width`, or under `prose_center` a narrower `prose_text_width`.
     pub(in crate::markdown) fn prose_cap(&self) -> Option<f32> {
         let text = self.prose_text_width.filter(|_| self.prose_center);
         self.prose_width.map(|w| text.map_or(w, |t| t.min(w)))
+    }
+
+    /// Whether [`Self::prose_center_wide_blocks`] is active (requires `prose_center` and `prose_width`).
+    #[inline]
+    pub(in crate::markdown) fn wide_blocks_active(&self) -> bool {
+        self.prose_center && self.prose_center_wide_blocks && self.prose_width.is_some()
+    }
+
+    /// Width from a nested container's start edge to the end of its available span inside a
+    /// `col_w` column: under `prose_center_wide_blocks`, from the centred `prose_width`'s start
+    /// edge to the column's end; otherwise capped at [`Self::prose_cap`].
+    #[inline]
+    pub(in crate::markdown) fn nested_wide_column_width(&self, col_w: f32) -> f32 {
+        match self.prose_width.filter(|_| self.prose_center && self.prose_center_wide_blocks) {
+            Some(pw) => col_w - ((col_w - pw) * 0.5).max(0.0),
+            None => self.prose_cap().map_or(col_w, |pw| pw.min(col_w)),
+        }
     }
 }
 
@@ -453,6 +586,44 @@ pub(super) fn cap_prose_width(el: El, s: &MarkdownStyle, capped: bool, prose: bo
     match s.prose_cap().filter(|t| prose && *t < w) {
         Some(t) => col().w_full().max_w(w).self_center().child(el.max_w(t)),
         None => el.max_w(w).self_center(),
+    }
+}
+
+/// Clips a paragraph or heading containing inline math horizontally to its own box while leaving
+/// vertical bounds open for ascenders, descenders, and raster bleed, so an oversized single-bitmap
+/// formula cannot paint past the enclosing column or message bubble.
+#[inline]
+pub(super) fn clip_inline_math(b: &Block, el: El) -> El {
+    let has_math = match b {
+        Block::Para(inl) | Block::Heading(_, inl) => inl.spans.iter().any(|&(_, _, st)| st == Style::Math),
+        _ => false,
+    };
+    if has_math { col().w_full().min_w(0.0).clip_x().child(el) } else { el }
+}
+
+/// Applies `cap` to a rendered block `drawn`.
+pub(super) fn apply_prose_cap(
+    drawn: El,
+    s: &MarkdownStyle,
+    cap: ProseCap,
+    dir: Option<rune::Direction>,
+) -> El {
+    match cap {
+        ProseCap::None => drawn,
+        ProseCap::Top { text } => cap_prose_width(drawn, s, true, text),
+        ProseCap::TopOpenEnd => {
+            let Some(w) = s.prose_width else { return drawn };
+            // Keep the block as child `#0` inside `row_reverse` so `#0/` wrapper stripping in
+            // `source_copy` and windowed copy still resolves list and quote items. Pairing
+            // `flex: 1 1 w` with a `flex: 1 1 0` spacer gives the spacer `max(0, (col - w) / 2)`
+            // on the start edge and lets the block fill to the end edge (including in RTL).
+            let r = rune::row_reverse()
+                .w_full()
+                .child(col().grow(1.0).flex_basis(w).min_w(0.0).child(drawn))
+                .child(el().grow(1.0).min_w(0.0).a11y_hidden());
+            bidi::directed(r, dir)
+        }
+        ProseCap::Nested(bits) => drawn.max_w(f32::from_bits(bits)),
     }
 }
 

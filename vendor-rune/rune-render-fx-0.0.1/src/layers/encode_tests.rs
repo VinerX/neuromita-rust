@@ -28,7 +28,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>, clip: [f32; 4]) -> La
         motion_blur_reach: [0.0; 2],
         scroll_fade_blur: None,
         drop_shadow: None,
-        drop_shadow_reach: [0.0; 4],
+        drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         fade_stops: None,
         support: 0.0,
         cache: None,
@@ -39,7 +39,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>, clip: [f32; 4]) -> La
         hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 

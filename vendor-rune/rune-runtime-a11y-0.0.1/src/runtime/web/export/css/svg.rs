@@ -181,6 +181,13 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 defs.push_str("\" r=\"");
                 write_num(&mut defs, r);
                 defs.push('"');
+                if let Some([fx, fy]) = g.focal() {
+                    defs.push_str(" fx=\"");
+                    write_num(&mut defs, fx);
+                    defs.push_str("\" fy=\"");
+                    write_num(&mut defs, fy);
+                    defs.push('"');
+                }
                 if rotation.abs() > 1e-6 || (rx - ry).abs() > 1e-4 {
                     defs.push_str(" gradientTransform=\"translate(");
                     write_num(&mut defs, cx);
@@ -223,6 +230,7 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
         *fill = Some((c, aa));
         push_contour(fill_buf, pts);
     };
+    let mut open_groups = 0usize;
     for op in &shape.ops {
         match op {
             Op::Fill { points: pts, color: c, anti_alias: aa } => push_fill(&mut body, &mut fill, &mut fill_buf, *c, *aa, pts),
@@ -266,6 +274,22 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
                 push_stroke(&mut body, &[*a, *b], false, *width, *cap, None, *c);
             }
             Op::Hidden => {}
+            Op::FillLayer { .. } | Op::Image(..) | Op::PushClipRect(_) | Op::PopClipRect => {}
+            Op::BeginGroup { opacity } | Op::BeginLayer { opacity, .. } => {
+                flush(&mut body, &mut fill, &mut fill_buf);
+                body.push_str("<g opacity=\"");
+                let o = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
+                write_num(&mut body, o);
+                body.push_str("\">");
+                open_groups += 1;
+            }
+            Op::EndGroup => {
+                flush(&mut body, &mut fill, &mut fill_buf);
+                if open_groups > 0 {
+                    body.push_str("</g>");
+                    open_groups -= 1;
+                }
+            }
             Op::StrokeStyled(styled) => {
                 flush(&mut body, &mut fill, &mut fill_buf);
                 push_stroke(&mut body, &styled.points, styled.closed, styled.width, styled.style.cap(), Some(&styled.style), styled.color);
@@ -318,6 +342,9 @@ fn write_stops(defs: &mut String, stops: &[(f32, Color)]) {
         }
     }
     flush(&mut body, &mut fill, &mut fill_buf);
+    for _ in 0..open_groups {
+        body.push_str("</g>");
+    }
     if !defs.is_empty() {
         out.push_str("<defs>");
         out.push_str(&defs);

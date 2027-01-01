@@ -79,8 +79,11 @@ pub(super) fn new_swapchain_texture(
             sample_count: 1,
             dimension: TextureDimension::D2,
             usage,
+            subsampled: false,
             view_formats,
             view_components: vk::ComponentMapping::default(),
+            view_aspect: None,
+            ycbcr: None,
             subresource_states: Mutex::new(vec![state_for_layout(init_layout)]),
             transient_valid_aspects: None,
             last_used_serial: AtomicU64::new(0),
@@ -153,9 +156,14 @@ pub(super) fn cached_view(
         return TextureView::from_raw(raw, surface_texture.texture.clone());
     }
 
-    // Create and validate outside all surface mutexes; never cache invalid/failed views.
+    // Create and validate outside all surface mutexes; never cache invalid/failed/null views.
     let created = surface_texture.texture.create_view(&desc);
-    let Some(created_owner) = created.raw.as_ref().map(|v| Arc::clone(&v.inner)) else {
+    let Some(created_owner) = created
+        .raw
+        .as_ref()
+        .filter(|v| v.raw() != vk::ImageView::null())
+        .map(|v| Arc::clone(&v.inner))
+    else {
         return created;
     };
     if !frame_live.load(Ordering::Acquire) {

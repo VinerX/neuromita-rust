@@ -551,3 +551,305 @@ fn feed_plays_16khz_mono_64ms_packets_without_gaps_and_truncates_partial_stereo_
     assert_eq!(stereo.samples, 4);
     assert_eq!(stereo.chunks[0].samples, vec![0.25, -0.25, 0.5, -0.5]);
 }
+
+fn sine_pcm(frames: usize, channels: usize, sample_rate: f64, hz: f64, amp: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(frames * channels);
+    for f in 0..frames {
+        let s = (2.0 * std::f64::consts::PI * hz * f as f64 / sample_rate).sin() as f32 * amp;
+        for _ in 0..channels {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn measure_zero_crossing_hz(samples: &[f32], channels: usize, ch: usize, sample_rate: f64) -> f64 {
+    let frames = samples.len() / channels;
+    if frames < 2 {
+        return 0.0;
+    }
+    let mut crossings = 0usize;
+    let mut prev = samples[ch];
+    for f in 1..frames {
+        let cur = samples[f * channels + ch];
+        if (prev < 0.0 && cur >= 0.0) || (prev >= 0.0 && cur < 0.0) {
+            crossings += 1;
+        }
+        prev = cur;
+    }
+    (crossings as f64 * 0.5) * sample_rate / (frames - 1) as f64
+}
+
+#[test]
+fn audible_rate_bounds_accept_normal_speeds_and_reject_extremes() {
+    for ok in [MIN_AUDIBLE_RATE, 0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, MAX_AUDIBLE_RATE] {
+        assert!(is_audible_rate(ok), "expected audible rate {ok}");
+    }
+    for bad in [
+        0.0,
+        -1.0,
+        0.01,
+        MIN_AUDIBLE_RATE * 0.5,
+        MAX_AUDIBLE_RATE + 0.01,
+        8.0,
+        64.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(!is_audible_rate(bad), "expected muted rate {bad}");
+    }
+    assert!(is_unity_rate(1.0));
+    assert!(is_unity_rate(1.0 + 1e-7));
+    assert!(!is_unity_rate(1.01));
+    assert!(!is_unity_rate(0.5));
+}
+
+#[test]
+fn fill_at_rate_preserves_pitch_and_advances_cursor_by_speed() {
+    let sr = 48_000.0;
+    let channels = 1;
+    let block_frames = 960; // 20 ms output block
+    let blocks = 25; // 0.5 s wall-clock output
+    for speed in [0.5_f64, 1.5, 2.0] {
+        let mut feed = Feed::new();
+        let mut playout = Playout::new(channels, sr);
+        // Push 2.0 s of 440 Hz sine in 1024-frame packets (covers 0.5 s * 2.0x + grain lookahead).
+        let total = 96_000usize;
+        let src = sine_pcm(total, channels, sr, 440.0, 0.5);
+        for (i, chunk) in src.chunks(1_024).enumerate() {
+            let pts = (i * 1_024) as f64 / sr;
+            feed.push_pcm(pts, chunk.to_vec(), channels, sr, 0.0).expect("pushed");
+        }
+        let mut rendered = Vec::with_capacity(block_frames * blocks);
+        let mut block = vec![0.0_f32; block_frames];
+        for b in 0..blocks {
+            let want = (b * block_frames) as f64 * speed / sr;
+            let off = feed.fill_at_rate(&mut playout, &mut block, channels, sr, want, want, speed);
+            if b == 0 {
+                assert_eq!(off, None, "speed={speed}");
+            } else {
+                let off = off.expect("continuous playout within SLOP");
+                assert!(off.abs() < 1e-9, "speed={speed} b={b} off={off}");
+            }
+            rendered.extend_from_slice(&block);
+        }
+        let expected_cursor = (block_frames * blocks) as f64 * speed / sr;
+        let cursor = feed.cursor.expect("cursor set");
+        assert!((cursor - expected_cursor).abs() < 1e-9, "speed={speed} cursor={cursor}");
+
+        // Skip initial 8 ms fade-in + first grain and verify pitch stays near 440 Hz.
+        let steady = &rendered[2_400..];
+        let rms = (steady.iter().map(|&s| s * s).sum::<f32>() / steady.len() as f32).sqrt();
+        assert!(rms > 0.25, "speed={speed} output too quiet: rms={rms}");
+        let hz = measure_zero_crossing_hz(steady, channels, 0, sr);
+        assert!(
+            (hz - 440.0).abs() < 25.0,
+            "speed={speed} expected ~440 Hz pitch-preserved, got {hz:.1} Hz"
+        );
+    }
+}
+
+#[test]
+fn fill_at_rate_preserves_dc_level_and_scales_slop_drift_and_read_ahead() {
+    let sr = 1_000.0;
+    let channels = 2;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(channels, sr);
+    // 1.5 s of stereo DC (+0.6, -0.4): full at 1x (AHEAD = 1.0 s), not yet full at 2x (2.0 s).
+    let mut pcm = Vec::with_capacity(1_500 * channels);
+    for _ in 0..1_500 {
+        pcm.push(0.6);
+        pcm.push(-0.4);
+    }
+    feed.push_pcm(0.0, pcm, channels, sr, 0.0).expect("pushed");
+    assert!(feed.is_full(channels, sr));
+    assert!(playout.stretch.is_none(), "1x playout must not allocate time stretcher");
+
+    let mut out = vec![0.0_f32; 100 * channels]; // 100 ms wall-clock = 200 ms media at 2x
+    assert_eq!(feed.fill_at_rate(&mut playout, &mut out, channels, sr, 0.0, 0.0, 2.0), None);
+    assert!(playout.stretch.is_some());
+    assert!(!feed.is_full(channels, sr), "2x should keep 2.0 media seconds ahead");
+    // After the 8-frame fade-in, periodic Hann COLA keeps both stereo channels flat.
+    let ramp = ramp_frames(sr);
+    for f in ramp..100 {
+        assert!((out[f * 2] - 0.6).abs() < 1e-4, "f={f} L={}", out[f * 2]);
+        assert!((out[f * 2 + 1] - (-0.4)).abs() < 1e-4, "f={f} R={}", out[f * 2 + 1]);
+    }
+
+    // Cursor is at 0.200 s. A 60 ms media offset at 2x is only 30 ms wall-clock (< SLOP = 40 ms).
+    let off = feed
+        .fill_at_rate(&mut playout, &mut out, channels, sr, 0.140, 0.140, 2.0)
+        .expect("30 ms wall-clock offset stays within SLOP");
+    assert!((off - 0.030).abs() < 1e-9, "off={off}");
+
+    // Cursor is now 0.400 s. A 100 ms media offset at 2x is 50 ms wall-clock (> SLOP): jumps.
+    assert_eq!(feed.fill_at_rate(&mut playout, &mut out, channels, sr, 0.500, 0.500, 2.0), None);
+    assert!((feed.cursor.expect("cursor") - 0.700).abs() < 1e-9);
+
+    // Switching back to 1.0x resets the stretcher and crossfades smoothly without a step click.
+    let prev = [out[198], out[199]];
+    let off_1x = feed
+        .fill_at_rate(&mut playout, &mut out, channels, sr, 0.700, 0.700, 1.0)
+        .expect("seamless 2x -> 1x");
+    assert!(off_1x.abs() < 1e-9);
+    assert!(!playout.is_stretched());
+    assert!(max_channel_step(&out, channels, &prev) < 1e-3);
+}
+
+#[test]
+fn fill_at_rate_stays_silent_before_gap_and_fades_out_at_eof_or_inaudible_rate() {
+    let sr = 1_000.0;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(1, sr);
+    feed.push_pcm(0.100, dc_pcm(100, 1, 0.5), 1, sr, 0.0).expect("pushed");
+
+    // At 2x, 0.000..0.100 media seconds takes 50 output frames of silence, then audio begins.
+    let mut out = vec![0.0_f32; 200];
+    assert_eq!(feed.fill_at_rate(&mut playout, &mut out, 1, sr, 0.0, 0.0, 2.0), None);
+    assert!(out[..50].iter().all(|&s| s == 0.0), "expected silence before chunk start");
+    assert!(out[60..90].iter().all(|&s| s > 0.2), "expected audible stretched PCM");
+    assert!(out[160..].iter().all(|&s| s == 0.0), "expected clean silence after EOF fade-out");
+
+    // Inaudible rate (e.g. 16x or NaN) outputs silence and returns None.
+    let mut muted = vec![1.0_f32; 32];
+    assert_eq!(feed.fill_at_rate(&mut playout, &mut muted, 1, sr, 0.1, 0.1, 16.0), None);
+    assert!(muted.iter().all(|&s| s == 0.0));
+    assert_eq!(feed.fill_at_rate(&mut playout, &mut muted, 1, sr, 0.1, 0.1, f64::NAN), None);
+    assert!(muted.iter().all(|&s| s == 0.0));
+}
+
+#[test]
+fn loop_seam_with_aac_overrun_drops_overlapped_priming_and_plays_continuously() {
+    let sr = 48_000.0;
+    let packet = 1024usize;
+    let packet_secs = packet as f64 / sr;
+    let pass1_prev_pts = 140.0 * packet_secs; // 2.986667..3.008
+    let pass1_last_pts = 141.0 * packet_secs; // 3.008..3.029333
+    let epoch = 3.0;
+
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(1, sr);
+    feed.push_pcm(pass1_prev_pts, dc_pcm(packet, 1, 0.25), 1, sr, 0.0).expect("pass1 prev");
+    let pass1_end =
+        feed.push_pcm(pass1_last_pts, dc_pcm(packet, 1, 0.25), 1, sr, 0.0).expect("pass1 last");
+
+    // Pass 2 starts at epoch = 3.0 while skip_before stays at pass1_end (3.029333 s).
+    // Its first 1024-sample AAC priming packet ends at 3.021333 s and is dropped on push.
+    assert_eq!(feed.push_pcm(epoch, dc_pcm(packet, 1, 0.0), 1, sr, pass1_end), None);
+    // Its second packet (3.021333..3.042667 s) overlaps pass1_end for the first 384 frames.
+    let mut pass2_first = vec![0.9_f32; 384];
+    pass2_first.resize(packet, 0.75);
+    let pass2_first_end = feed
+        .push_pcm(epoch + packet_secs, pass2_first, 1, sr, pass1_end)
+        .expect("pass2 straddling packet");
+    feed.push_pcm(epoch + 2.0 * packet_secs, dc_pcm(packet, 1, 0.75), 1, sr, pass1_end)
+        .expect("pass2 second");
+
+    // Warm up through pass1_prev so the initial de-click fade-in completes before the seam.
+    let mut warm = vec![0.0_f32; packet];
+    assert_eq!(feed.fill(&mut playout, &mut warm, 1, sr, pass1_prev_pts, pass1_prev_pts), None);
+
+    // Render across the 3.029333 s seam: 1024 frames from pass 1, then 640 frames from pass 2.
+    let mut seam = vec![0.0_f32; packet + (packet - 384)];
+    let off = feed
+        .fill(&mut playout, &mut seam, 1, sr, pass1_last_pts, pass1_last_pts)
+        .expect("continuous across seam");
+    assert!(off.abs() < 1e-9, "off={off}");
+    assert!(seam[..packet].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+    assert!(seam[packet..].iter().all(|&s| (s - 0.75).abs() < 1e-6));
+
+    // Next write stays locked to the clock with zero drift.
+    let mut after = vec![0.0_f32; packet];
+    let off_after = feed
+        .fill(&mut playout, &mut after, 1, sr, pass2_first_end, pass2_first_end)
+        .expect("continuous after seam");
+    assert!(off_after.abs() < 1e-9, "off_after={off_after}");
+    assert!(after.iter().all(|&s| (s - 0.75).abs() < 1e-6));
+
+    // Pruning past pass1_end drops both pass 1 chunks and keeps both pass 2 chunks.
+    feed.discard_before(3.03, 1, sr);
+    assert_eq!(feed.chunks.len(), 2);
+
+    // Non-1x playout (read_window) also crosses the overlapping seam without dropping to silence.
+    let mut fast_feed = Feed::new();
+    let mut fast_playout = Playout::new(1, sr);
+    fast_feed.push_pcm(pass1_prev_pts, dc_pcm(packet, 1, 0.5), 1, sr, 0.0).expect("p1 prev");
+    let end = fast_feed.push_pcm(pass1_last_pts, dc_pcm(packet, 1, 0.5), 1, sr, 0.0).expect("p1 last");
+    assert_eq!(fast_feed.push_pcm(epoch, dc_pcm(packet, 1, 0.0), 1, sr, end), None);
+    for i in 1..=6 {
+        fast_feed
+            .push_pcm(epoch + i as f64 * packet_secs, dc_pcm(packet, 1, 0.5), 1, sr, end)
+            .expect("p2 chunk");
+    }
+    let mut fast_out = vec![0.0_f32; 2_048];
+    assert_eq!(
+        fast_feed.fill_at_rate(&mut fast_playout, &mut fast_out, 1, sr, pass1_prev_pts, pass1_prev_pts, 2.0),
+        None
+    );
+    let ramp = ramp_frames(sr);
+    assert!(fast_out[ramp..].iter().all(|&s| (s - 0.5).abs() < 1e-3));
+}
+
+#[test]
+fn writable_frames_holds_back_silence_above_low_water_until_audio_arrives() {
+    let sr = 48_000.0;
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(1, sr);
+    let low_water = (sr * LOW_WATER_SECS).round() as u32; // 1920 frames (40 ms)
+
+    // Before the first write (cursor == None), return full `free`.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 480);
+
+    // Push 2.990..3.008 s (864 frames) and drain 2.990..3.005 s (720 frames), leaving 144 frames.
+    feed.push_pcm(2.990, dc_pcm(864, 1, 0.5), 1, sr, 0.0).expect("tail");
+    let mut warm = vec![0.0_f32; 720];
+    assert_eq!(feed.fill(&mut playout, &mut warm, 1, sr, 2.990, 2.900), None);
+
+    // With 90 ms of padding, write only the remaining 144 real frames instead of 480 with silence.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 144);
+    let mut tail = vec![0.0_f32; 144];
+    assert!(feed.fill(&mut playout, &mut tail, 1, sr, 3.005, 2.915).is_some());
+    assert!(tail.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+
+    // Queue is now dry at 3.008 s: defer silence while padding stays >= low_water (40 ms).
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 3_840, 960), 0);
+    assert_eq!(feed.writable_frames(1, sr, 1.0, low_water, 2_880), 0);
+    assert_eq!(feed.writable_frames(1, sr, 2.0, 3_840, 960), 0);
+
+    // Once padding dips below low_water, write only enough silence to refill to low_water.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, low_water - 240, 3_120), 240);
+    // Tiny buffers smaller than low_water still clamp cleanly to `free`.
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 480, 480), 480);
+
+    // When the next loop's audio arrives before padding hits low_water, playout stays continuous
+    // with zero silence and no fade-in ramp.
+    feed.push_pcm(3.008, dc_pcm(2_400, 1, 0.5), 1, sr, 3.008).expect("next loop");
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 2_400, 2_400), 2_400);
+    let mut next = vec![0.0_f32; 480];
+    let off = feed.fill(&mut playout, &mut next, 1, sr, 3.008, 2.958).expect("in sync");
+    assert!(off.abs() < 1e-9);
+    assert!(next.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+
+    // An internal gap before a later buffered chunk is not stalled.
+    feed.cursor = Some(3.058);
+    feed.push_pcm(3.100, dc_pcm(480, 1, 0.5), 1, sr, 0.0).expect("after gap");
+    assert_eq!(feed.writable_frames(1, sr, 1.0, 4_320, 480), 480);
+    assert_eq!(feed.writable_frames(1, sr, 1.5, 4_320, 480), 480);
+}
+
+#[test]
+fn discard_staged_removes_only_next_loop_tail_and_keeps_current_pass() {
+    let sr = 1_000.0;
+    let mut feed = Feed::new();
+    let p1_end = feed.push_pcm(2.908, dc_pcm(100, 2, 0.25), 2, sr, 0.0).expect("p1");
+    feed.push_pcm(3.000, dc_pcm(100, 2, 0.75), 2, sr, p1_end).expect("p2 a");
+    feed.push_pcm(3.100, dc_pcm(100, 2, 0.75), 2, sr, p1_end).expect("p2 b");
+    assert_eq!(feed.chunks.len(), 3);
+    assert_eq!(feed.samples, 600);
+
+    feed.discard_staged(Some(p1_end), 3.000, 2, sr);
+    assert_eq!(feed.chunks.len(), 1);
+    assert_eq!(feed.samples, 200);
+    assert!((feed.chunks[0].pts - 2.908).abs() < 1e-9);
+}

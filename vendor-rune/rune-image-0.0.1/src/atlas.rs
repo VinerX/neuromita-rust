@@ -13,6 +13,7 @@ use crate::slots::{Slot, SlotExposure, Slots};
 mod allocate;
 mod blocks;
 mod budget;
+mod capture;
 mod dirty;
 mod hold;
 mod index;
@@ -488,7 +489,7 @@ impl ImageAtlas {
                     let base_size = decoded.size()?;
                     let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                     let mut pre = pre_uploaded;
-                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                    if self.defer_standalone_upload(pixels, generation, Some(&decoded), &mut pre) {
                         return None;
                     }
                     self.place_standalone_image(
@@ -511,7 +512,7 @@ impl ImageAtlas {
                     let base_size = handle.meta.size;
                     let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
                     let mut pre = pre_uploaded;
-                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                    if self.defer_standalone_upload(pixels, generation, None, &mut pre) {
                         return None;
                     }
                     self.place_standalone_image(

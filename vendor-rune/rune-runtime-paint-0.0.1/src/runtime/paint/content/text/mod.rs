@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
+pub(crate) mod caret_shape;
 #[doc(hidden)] pub mod deco;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod field;
@@ -118,7 +119,11 @@ impl PaintLeafTextInner for RuntimeCore {
             if spec.wrap && n.in_flow() && n.input.is_none() && raw_ins.map(f32::to_bits) == [0u32; 4] && cover.is_none()
                 && b.raw_size != [nw, nh]
                 && let Some(p) = n.parent()
-                && self.tree.node(p).vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
+                && self.tree.node(p).vis.clip.is_some()
+                && (self.scene.store().is_reflowing(node_id, prop::FRAME)
+                    || (n.in_row() == RowLayout::Horizontal
+                        && n.animated_changes()
+                        && self.scene.store().is_animating(node_id, prop::FRAME)))
                 && !self.motion.reflow_widths.contains_key(&node_id)
             {
                 // Parley aligned the lines at the target width. Translate
@@ -162,16 +167,34 @@ impl PaintLeafTextInner for RuntimeCore {
             });
             (ins, x0, x1, y0, y1, origin, still_origin)
         };
+        #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+        if opening.is_some()
+            && !self.paint.is_masked_snapshot_pass()
+            && let Some(k) = self.paint.keep.get_mut()
+            && k.recording
+            && !k.in_lifted
+            && let Some(rec) = k.recs.get_mut(i)
+        {
+            rec.set_keep(false);
+        }
         let any_rigid_gliding = rigid_gliding[0] || rigid_gliding[1];
         let aligning = opening.as_ref().is_some_and(|o| o.gain[0] != 0.0);
-        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding || aligning);
+        // Honor `El::pixel_snap(false)` on this leaf or an ancestor so text an app moves frame by
+        // frame at sub-pixel offsets glides through the sub-pixel text path instead of stepping
+        // whole device pixels (#11913).
+        let snap_off = !snaps && {
+            let n = self.tree.node(i);
+            n.vis_flags.no_pixel_snap()
+                || n.parent().is_some_and(|p| self.paint.inh_scratch.get(p).is_some_and(|h| h.snap_off()))
+        };
+        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || any_rigid_gliding || aligning || snap_off);
         let (glide, off) = if can_subpx_glide {
             // Resolve the moving alignment together with the box. Quantizing
             // its contribution into every resting pen would make the line wobble.
             // The fractional resting bearing belongs to the font, not the spring.
             let x = if opening.is_some() { origin[0] - exact_off[0] } else { r[0] };
-            let ox = if gliding || rigid_gliding[0] || aligning { x - x.round() } else { 0.0 };
-            let oy = if gliding || rigid_gliding[1] { r[1] - r[1].round() } else { 0.0 };
+            let ox = if gliding || rigid_gliding[0] || aligning || snap_off { x - x.round() } else { 0.0 };
+            let oy = if gliding || rigid_gliding[1] || snap_off { r[1] - r[1].round() } else { 0.0 };
             let eps = if !has_grad && !has_path && self.text.draws_outline_glides() {
                 1.0 / 256.0
             } else {
@@ -280,6 +303,13 @@ impl PaintLeafTextInner for RuntimeCore {
                     self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
                 }
             }
+            let calibrate = {
+                let n = self.tree.node(i);
+                n.input.is_none() && n.calibrate_baseline()
+            };
+            if calibrate {
+                self.text.set_calibrate_baseline(true);
+            }
             let deco = self.prepare_text_decorations(&leaf, &link_fx, opening.is_some());
             if let Some(base) = deco && opening.is_none() {
                 self.paint_text_decorations(&mut leaf, base, None);
@@ -289,6 +319,7 @@ impl PaintLeafTextInner for RuntimeCore {
                 super::SelRanges::Unsorted(r) => self.paint_selectable_text(&mut leaf, r, mark_ranges),
                 super::SelRanges::Sorted(r) => self.paint_selectable_text_sorted(&mut leaf, r, mark_ranges),
             }
+            caret_shape::paint_block_caret_underlay(self, &mut leaf);
             self.paint_text_glyphs(&leaf, &link_fx, opening.as_mut(), glyph_count);
             if let (Some(base), Some(open)) = (deco, &opening) {
                 // Only the glyph pass knows each word's ink. Keep the foreground
@@ -304,6 +335,7 @@ impl PaintLeafTextInner for RuntimeCore {
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }
+        self.text.set_calibrate_baseline(false);
         self.text.set_glyph_effect(None);
         self.text.set_emit(crate::text::outline::Emit::Atlas);
         Some(text_start)
@@ -380,6 +412,7 @@ fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
         && rare.inline_boxes.is_empty()
         && rare.inline_anchors.is_empty()
         && rare.trailing_last_line.is_none()
+        && rare.ellipsis_el.is_none()
         && rare.line_widgets.is_empty()
         && rare.case_ranges.is_empty()
         && rare.concealed.is_empty()

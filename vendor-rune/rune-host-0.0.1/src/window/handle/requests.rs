@@ -310,6 +310,15 @@ impl WindowHandle {
                 if self.should_queue_click_through_off_thread() {
                     return self.queue_click_through(click_through);
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let res = self.apply_click_through_to_window(&window, click_through);
+                    if res.is_ok() && self.native.panel.load(Ordering::Acquire) {
+                        let _sent = self.try_send(move |slot| WakeEvent::ClickThrough(slot, click_through));
+                    }
+                    return res;
+                }
+                #[cfg(not(target_os = "macos"))]
                 return self.apply_click_through_to_window(&window, click_through);
             }
             self.queue_click_through(click_through)
@@ -385,6 +394,23 @@ impl WindowHandle {
     pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
         let place = crate::windows::PlaceRequest::new(display, placement);
         self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
+    }
+    /// Enters (`true`) or exits (`false`) borderless full screen on the window's current display.
+    /// Retained across native window recreation. Adopted macOS panels ignore it.
+    pub fn set_full_screen(&self, full_screen: bool) {
+        let target = if full_screen {
+            crate::window::wake::FullScreenTarget::Enter(None)
+        } else {
+            crate::window::wake::FullScreenTarget::Exit
+        };
+        self.send(move |slot| WakeEvent::FullScreen(slot, target));
+    }
+    /// Enters borderless full screen on `display`. If `display` is disconnected or unknown when
+    /// applied, falls back to the primary or compositor-chosen display (matching
+    /// [`DisplayTarget`](crate::DisplayTarget)). Retained across native window recreation.
+    pub fn set_full_screen_on(&self, display: crate::DisplayTarget) {
+        let target = crate::window::wake::FullScreenTarget::Enter(Some(Box::new(display)));
+        self.send(move |slot| WakeEvent::FullScreen(slot, target));
     }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),
@@ -466,23 +492,45 @@ impl WindowHandle {
     /// Show/recreate, or hide while keeping state. A launcher takes keys and reveals cached
     /// pixels; an ordinary window shows without requesting focus.
     pub fn set_visible(&self, visible: bool) {
+        self.record_queued_visibility(visible);
         let request = if visible { WindowRequest::Show } else { WindowRequest::Hide };
         self.send(move |slot| WakeEvent::Window(slot, request));
     }
     pub fn show(&self) { self.set_visible(true); }
     pub fn hide(&self) { self.set_visible(false); }
+    /// Releases the initial presentation hold configured by
+    /// [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present),
+    /// revealing the window and scheduling a redraw with the latest application state.
+    ///
+    /// Safe to call from any thread, before the event loop starts, or from `on_created`.
+    /// No-op when no hold is active, the window was already released or hidden, or on platforms
+    /// without deferred first presentation (web, iOS, Android).
+    pub fn release_first_present(&self) { self.send(WakeEvent::ReleaseFirstPresent); }
     /// [`hide`](Self::hide), with the native window off the screen before this returns, so a
     /// screen grab made next in the same handler doesn't see it. Call it on the UI thread.
     ///
     /// On Windows the window hides with DWM's fade turned off (`DWMWA_TRANSITIONS_FORCEDISABLED`
     /// around `ShowWindow(SW_HIDE)`) and this returns after `DwmFlush`, once DWM has composed a
-    /// frame without it; it blocks for up to one refresh. Elsewhere it is [`hide`](Self::hide).
-    /// Either way the window's host still takes the hide on its next turn (keys released, frames
-    /// stopped), as with [`hide`](Self::hide).
+    /// frame without it; it blocks for up to one refresh. On macOS (when called on the UI thread)
+    /// the window (or its adopting `NSPanel`) detaches from any AppKit parent window and calls
+    /// `orderOut:` before returning. Elsewhere (or off the UI thread on macOS) it is
+    /// [`hide`](Self::hide). Either way the window's host still takes the hide on its next turn
+    /// (keys released, frames stopped), as with [`hide`](Self::hide), and earlier queued
+    /// [`show`](Self::show) calls are fenced so they cannot re-show it.
     pub fn hide_now(&self) {
         #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
-        self.hide();
+        let synced = self.window().ok().is_some_and(|window| crate::platform::win32::hide_now(&window));
+        #[cfg(target_os = "macos")]
+        let synced = crate::platform::macos::is_main_thread()
+            && self.window().ok().is_some_and(|window| crate::platform::macos::transient::hide_now(&window));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let synced = false;
+        if synced {
+            self.record_sync_hide();
+            self.send(|slot| WakeEvent::Window(slot, WindowRequest::Hide));
+        } else {
+            self.hide();
+        }
     }
     /// Focus/activate an already-visible window, restoring it if minimized.
     /// On Wayland this requests attention; use [`activate`](Self::activate) for compositor-authorized focus.
@@ -491,12 +539,16 @@ impl WindowHandle {
     /// A default close destroys its host; use App::keep_running to reopen.
     /// Windows added with `App::window` always reopen. Requests made before the loop runs
     /// apply once the window's host starts.
-    pub fn open(&self) { self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None))); }
+    pub fn open(&self) {
+        self.record_queued_open();
+        self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None)));
+    }
     /// Show, restore and focus the window with an activation token another process forwarded
     /// (`XDG_ACTIVATION_TOKEN` on Wayland, `DESKTOP_STARTUP_ID` on X11), so the compositor
     /// lets it take focus (see [`AppHandle::activate`](crate::AppHandle::activate)).
     /// An empty token or a platform without activation tokens behaves like [`open`](Self::open).
     pub fn activate(&self, token: impl Into<String>) {
+        self.record_queued_open();
         let token = Some(token.into()).filter(|t| !t.is_empty());
         self.send(move |slot| WakeEvent::Window(slot, WindowRequest::Open(token)));
     }
@@ -551,6 +603,92 @@ impl WindowHandle {
             let window = self.window()?;
             let handle = window.display_handle().map_err(|e| e.to_string())?;
             Ok(f(handle))
+        }
+    }
+}
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+thread_local! {
+    static BOUND_CAPTURE: RefCell<Option<Vec<(BoundSink, usize, WakeEvent)>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn should_capture_bound(event: &WakeEvent) -> bool {
+    matches!(
+        event,
+        WakeEvent::Window(_, _)
+            | WakeEvent::Focus(_)
+            | WakeEvent::ReleaseFirstPresent(_)
+            | WakeEvent::Position(_, _)
+            | WakeEvent::LogicalPosition(_, _)
+            | WakeEvent::OuterFrame(_, _, _)
+            | WakeEvent::Place(_, _)
+            | WakeEvent::Frame(_, _)
+    )
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(super) fn send_bound(sink: &BoundSink, slot: usize, event: WakeEvent) -> bool {
+    if should_capture_bound(&event) {
+        let mut pending = Some(event);
+        let captured = BOUND_CAPTURE
+            .try_with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(queue) = guard.as_mut()
+                    && let Some(ev) = pending.take()
+                {
+                    queue.push((sink.clone(), slot, ev));
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+        if captured {
+            return true;
+        }
+        return pending.is_none_or(|ev| sink.try_send(ev));
+    }
+    sink.try_send(event)
+}
+
+/// Captures `WindowHandle` visibility, focus, and placement requests sent on the current thread
+/// so a synchronous turn (such as `Windows::reopen`) can apply them before inspecting live window
+/// state. Any events not taken via [`Self::take`] are forwarded to their original sinks on drop.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)]
+pub struct BoundRequestCapture {
+    prev: Option<Vec<(BoundSink, usize, WakeEvent)>>,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl BoundRequestCapture {
+    #[doc(hidden)]
+    pub fn start() -> Self {
+        let prev = BOUND_CAPTURE.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self { prev }
+    }
+
+    #[doc(hidden)]
+    pub fn take(&self) -> Vec<(BoundSink, usize, WakeEvent)> {
+        BOUND_CAPTURE.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl Drop for BoundRequestCapture {
+    fn drop(&mut self) {
+        let remaining = BOUND_CAPTURE
+            .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.prev.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for (sink, slot, event) in remaining {
+            send_bound(&sink, slot, event);
         }
     }
 }

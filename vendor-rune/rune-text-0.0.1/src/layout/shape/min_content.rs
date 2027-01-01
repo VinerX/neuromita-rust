@@ -553,6 +553,7 @@ impl TextSystem {
             || spec.blocks.iter().any(|&b| b != Block::Paragraph)
             || spec.redacted
             || spec.total_fit
+            || spec.wrap_trailing_spaces
             || spec.style.size <= 0.0
             || !(scale.is_finite() && scale > 0.0)
             || spec.content.len() < MIN_INCR_TEXT_BYTES
@@ -585,6 +586,7 @@ impl TextSystem {
                 span_boxes: &[],
                 inline_boxes: &[],
                 pretty: false,
+                balance: false,
                 dir: TextDir::Fixed(flow),
                 ..*spec
             };
@@ -594,7 +596,7 @@ impl TextSystem {
         };
         let (has_indented_blocks, fit, pretty) =
             Self::layout_mode_flags(spec, Some(0.0), Alignment::Start);
-        if has_indented_blocks || fit || pretty {
+        if has_indented_blocks || fit || pretty || spec.balance || spec.text_box_trim != crate::TextBoxTrim::None {
             return None;
         }
         self.follow_global_epochs();

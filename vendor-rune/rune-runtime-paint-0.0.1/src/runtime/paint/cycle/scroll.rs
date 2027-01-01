@@ -208,7 +208,7 @@ fn node_pointer_interactive(m: &Node) -> bool {
         || m.help.is_some()
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
         || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit())
-        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
 }
 
 impl ScrollSlot {
@@ -295,7 +295,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 || vn.vis.clip.is_some_and(|f| f != [0.0; 4])
                 || !vn.vis.cutouts.is_empty() || vn.vis.effect.is_some()
                 || vn.vis.backdrop_blur > 0.0 || vn.vis_flags.cache()
-                || vn.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some())
+                || vn.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some() || c.render_effect.is_some())
             {
                 continue;
             }

@@ -7,6 +7,7 @@ use rune::{BoolHandler, Cursor, El, KeyHandler, LiveRegion, TxHandler, el, text}
 
 use super::geometry::rects_intersect;
 use super::groups::build_node_index;
+use super::labels::NodeGraphLabel;
 use super::look::NodeGraphLook;
 use super::navigation::KeyTarget;
 use super::state::NodeGraphState;
@@ -44,6 +45,7 @@ fn edge_accessible_name(
     state: &NodeGraphState,
     node_index: &HashMap<&GraphNodeId, usize>,
     edge: &GraphEdge,
+    shared: &SharedCtx,
 ) -> String {
     if let Some(label) = edge.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return label.to_owned();
@@ -61,7 +63,7 @@ fn edge_accessible_name(
         .map(|n| n.title.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| edge.to.node.as_str());
-    format!("From {from_name} to {to_name}")
+    shared.label_text(NodeGraphLabel::Edge { from: from_name, to: to_name })
 }
 
 /// Minimal headless fallback pill painted solely from [`NodeGraphLook`].
@@ -101,9 +103,11 @@ fn wire_edge_select_button(
     let key_id = edge_id;
     let mut btn = base
         .role("button")
-        .role_description("connection")
+        .role_description(shared.label_text(NodeGraphLabel::EdgeRole))
         .label(name)
-        .description("Press Enter or Space to select, Delete to remove.")
+        .description(shared.label_text(NodeGraphLabel::EdgeDescription {
+            read_only: shared.read_only,
+        }))
         .focusable(true)
         .focus_selected(selected)
         .press_on_return()
@@ -115,7 +119,10 @@ fn wire_edge_select_button(
                     .select_edge(&press_id, false)
                     .then(|| graph.selection_change())
             };
-            tx.announce(format!("Selected {press_name}"), LiveRegion::Polite);
+            tx.announce(
+                press_ctx.label_text(NodeGraphLabel::AnnounceEdgeSelected { edge: &press_name }),
+                LiveRegion::Polite,
+            );
             if let Some(ch) = change {
                 press_ctx.emit(&mut s, vec![ch], tx);
             }
@@ -178,6 +185,7 @@ pub(super) fn push_edge_overlays<'a>(
             let base = render_label(edge, EdgeLabelCtx { selected, interactive, scale })
                 .key(edge_label_el_key(&shared.graph_key, &edge.id))
                 .absolute(pill_rect[0], pill_rect[1])
+                .unmirrored()
                 .size(pill_w, pill_h)
                 .paint_order(5);
             if let Some(cb) = on_press {
@@ -186,10 +194,10 @@ pub(super) fn push_edge_overlays<'a>(
                 let press_ctx = shared.clone();
                 let key_ctx = shared.clone();
                 let key_id = edge.id.clone();
-                let accessible_name = edge_accessible_name(state, name_index, edge);
+                let accessible_name = edge_accessible_name(state, name_index, edge, shared);
                 let mut pill = base
                     .role("button")
-                    .role_description("edge label")
+                    .role_description(shared.label_text(NodeGraphLabel::EdgeLabelRole))
                     .label(accessible_name)
                     .focusable(true)
                     .focus_selected(selected)
@@ -224,7 +232,7 @@ pub(super) fn push_edge_overlays<'a>(
                 }
                 out.push(pill.focus_ring(look.focus_ring_width, 1.0, look.focus_ring));
             } else if make_edge_stop {
-                let accessible_name = edge_accessible_name(state, name_index, edge);
+                let accessible_name = edge_accessible_name(state, name_index, edge, shared);
                 out.push(wire_edge_select_button(
                     base,
                     edge.id.clone(),
@@ -247,10 +255,11 @@ pub(super) fn push_edge_overlays<'a>(
             let base = el()
                 .key(edge_el_key(&shared.graph_key, &edge.id))
                 .absolute(stop_rect[0], stop_rect[1])
+                .unmirrored()
                 .size(EDGE_STOP_SIZE, EDGE_STOP_SIZE)
                 .radius(EDGE_STOP_SIZE * 0.5)
                 .paint_order(4);
-            let accessible_name = edge_accessible_name(state, name_index, edge);
+            let accessible_name = edge_accessible_name(state, name_index, edge, shared);
             out.push(wire_edge_select_button(
                 base,
                 edge.id.clone(),

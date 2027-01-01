@@ -195,6 +195,9 @@ fn a_drop_zone_over_other_elements_leaves_their_menus_and_help() {
     rt.secondary_up(10.0, 10.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.menus, 1, "the row's context menu");
+    // Leave and re-enter so the secondary press's tooltip suppression (#11151) clears.
+    rt.observe_pointer(200.0, 200.0);
+    rt.frame(1.0 / 60.0);
     rt.observe_pointer(10.0, 10.0);
     rt.frame(2.0 / 60.0);
     rt.frame(rt.help_delay);
@@ -848,4 +851,141 @@ fn within_observers_wake_frames_only_when_needed_and_count_as_drop_targets() {
     rt.update(|s, _| s.within_only = true);
     rt.frame(9.0 / 60.0);
     assert!(rt.core().has_drop_targets());
+}
+
+#[test]
+fn file_drag_hover_updates_on_wheel_and_programmatic_scroll_with_still_pointer() {
+    #[derive(Default)]
+    struct S {
+        stateful: bool,
+        hovered: Vec<(usize, bool)>,
+        dropped: Option<usize>,
+    }
+    fn list(s: &S, _: &mut Cx<S>) -> El {
+        let rows = (0..40).map(|i| {
+            let row = el()
+                .key(format!("r{i}"))
+                .w_full()
+                .h(40.0)
+                .on_drop_hover(move |s: &mut S, over, _| s.hovered.push((i, over)))
+                .on_drop_files(move |s: &mut S, _, _| s.dropped = Some(i));
+            if s.stateful {
+                row.accepts_drag(|_: &S, paths| !paths.is_empty())
+                    .drop_feedback(move |_: &S, _| {
+                        if i == 5 { crate::DropFeedback::none() } else { crate::DropFeedback::copy() }
+                    })
+            } else {
+                row
+            }
+        });
+        col()
+            .key("scroll")
+            .size(220.0, 240.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(col().key("list").w_full().children(rows))
+    }
+    fn settle(rt: &mut Runtime<S>) {
+        for _ in 0..60 {
+            if !rt.frame(1.0 / 60.0) { break; }
+        }
+    }
+
+    for stateful in [false, true] {
+        let mut rt = Runtime::new(S { stateful, ..Default::default() }, list, (220.0, 240.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        // Rows are 40 pt tall; y = 100 sits at the center of r2 (80..120).
+        rt.drag_files(files(&["a.txt"]), Some((100.0, 100.0)));
+        settle(&mut rt);
+        assert_eq!(rt.drop_hovered().as_deref(), Some("r2"), "stateful={stateful}");
+        assert_eq!(rt.drop_feedback(), Some(&crate::DropFeedback::copy()), "stateful={stateful}");
+
+        // Wheel-scroll 120 pt down without moving the drag -> r5 (200..240).
+        rt.wheel(100.0, 100.0, -120.0);
+        settle(&mut rt);
+        assert_eq!(rt.drop_hovered().as_deref(), Some("r5"), "stateful={stateful}");
+        assert!(rt.state.hovered.contains(&(2, false)), "stateful={stateful}");
+        assert_eq!(rt.state.hovered.last(), Some(&(5, true)), "stateful={stateful}");
+        if stateful {
+            assert_eq!(rt.drop_feedback(), Some(&crate::DropFeedback::none()));
+        }
+        let after_wheel_len = rt.state.hovered.len();
+        assert!(!rt.frame(1.0 / 60.0), "should settle idle after wheel scroll (stateful={stateful})");
+        assert_eq!(rt.state.hovered.len(), after_wheel_len);
+
+        // Programmatic scroll to 240 pt with the drag still -> r8 (320..360).
+        rt.update(|_, tx| tx.scroll_to_y("scroll", 240.0));
+        settle(&mut rt);
+        assert_eq!(rt.drop_hovered().as_deref(), Some("r8"), "stateful={stateful}");
+        assert!(rt.state.hovered.contains(&(5, false)), "stateful={stateful}");
+        assert_eq!(rt.state.hovered.last(), Some(&(8, true)), "stateful={stateful}");
+        assert_eq!(rt.drop_feedback(), Some(&crate::DropFeedback::copy()), "stateful={stateful}");
+        assert!(!rt.frame(1.0 / 60.0), "should settle idle after programmatic scroll (stateful={stateful})");
+
+        // Dropping without moving lands on the same row that is hovered.
+        rt.drop_files(files(&["a.txt"]), Some((100.0, 100.0)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.dropped, Some(8), "stateful={stateful}");
+    }
+}
+
+#[test]
+fn file_drag_move_updates_local_point_on_scroll_within_same_target() {
+    #[derive(Default)]
+    struct S { ys: Vec<f32> }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("scroll")
+            .size(220.0, 240.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(
+                el().key("zone")
+                    .size(220.0, 800.0)
+                    .on_drop_files(|_: &mut S, _, _| {})
+                    .on_drop_move(|s: &mut S, p, _| s.ys.push(p.y)),
+            )
+    }
+    let mut rt = Runtime::new(S::default(), view, (220.0, 240.0), Env::new(true, 1.0));
+    for _ in 0..60 { if !rt.frame(1.0 / 60.0) { break; } }
+
+    rt.drag_files(files(&["a.txt"]), Some((100.0, 100.0)));
+    for _ in 0..60 { if !rt.frame(1.0 / 60.0) { break; } }
+    let y0 = *rt.state.ys.last().expect("initial on_drop_move");
+    assert!((y0 - 100.0).abs() <= 1e-3, "expected local y ~100, got {y0}");
+
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 150.0));
+    for _ in 0..60 { if !rt.frame(1.0 / 60.0) { break; } }
+    let y1 = *rt.state.ys.last().expect("scrolled on_drop_move");
+    assert!((y1 - 250.0).abs() <= 1e-3, "expected local y ~250, got {y1}");
+    assert!(!rt.frame(1.0 / 60.0), "should settle idle after scroll");
+}
+
+#[test]
+fn drag_hover_short_circuits_and_drop_keeps_pre_leave_accepts_drag_verdict() {
+    use std::{cell::Cell, rc::Rc};
+    struct S { allow: bool, checks: Rc<Cell<usize>>, dropped: Vec<String>, rejected: Vec<String> }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let checks = s.checks.clone();
+        el().key("zone").size(200.0, 200.0)
+            .accepts_drag(|s: &S, _| s.allow)
+            .accepts_files(move |p| { checks.set(checks.get() + 1); p.extension().is_some_and(|e| e == "png") })
+            .on_drop_hover(|s: &mut S, over, _| if !over { s.allow = false; })
+            .on_drop_files(|s: &mut S, fs, _| s.dropped = names(fs))
+            .on_drop_rejected(|s: &mut S, fs, _| s.rejected = names(fs))
+    }
+    let checks = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(S { allow: true, checks: checks.clone(), dropped: vec![], rejected: vec![] }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let batch: Vec<PathBuf> = (0..50).map(|i| PathBuf::from(if i == 0 { "keep.png".into() } else { format!("skip-{i}.txt") })).collect();
+    rt.drag_files(batch.clone(), Some((50.0, 50.0)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(checks.get(), 1, "hover should stop at the first accepted path");
+    rt.drag_files_to(Some((60.0, 60.0)));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(checks.get(), 2, "subsequent hover move should also short-circuit");
+    rt.drop_files(batch, Some((60.0, 60.0)));
+    rt.frame(3.0 / 60.0);
+    assert!(!rt.state.allow, "on_drop_hover(false) ran during drop");
+    assert_eq!(rt.state.dropped, ["keep.png"]);
+    assert_eq!(rt.state.rejected.len(), 49);
 }

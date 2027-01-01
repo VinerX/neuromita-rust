@@ -210,7 +210,7 @@ impl Browser {
         let on_frame_encoded = pending.on_frame_encoded.take();
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
         for font in std::mem::take(&mut pending.on_demand_fonts) {
-            crate::text::register_lazy_font_with(font);
+            full_faces::register_lazy_font_with(font);
         }
         let on_demand_proxy = self.proxy.clone();
         full_faces::install_on_demand(!self.document, Some(window_key.clone()), move || {
@@ -470,6 +470,10 @@ impl Browser {
                 preserve_host_focus: self.preserve_host_focus,
             },
         );
+        app.rt_mut().apply_web_trackpad_bounce(
+            !self.embedded && !fit_height && !document,
+            input.is_mac,
+        );
         let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
         let nv_proxy = self.proxy.clone();
         native_views.set_wake(std::rc::Rc::new(move || {
@@ -515,6 +519,7 @@ impl Browser {
         in_canvas.manager.set_wall_start(now);
         in_canvas.set_cpu_render_tier(draw.cpu_render_tier());
         app.rt_mut().set_gpu_resources_hosted(true);
+        self.islands.primary_window_key = Some(window_key.clone());
         let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(
             Some(self.shared.id()),
@@ -570,6 +575,7 @@ impl Browser {
             cursor,
             lifecycle,
             quit_consent: Default::default(),
+            doc_scope: Default::default(),
             _network,
             #[cfg(debug_assertions)]
             _dev_state,

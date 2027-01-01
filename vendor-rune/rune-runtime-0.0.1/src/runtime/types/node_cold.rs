@@ -81,6 +81,7 @@ impl NodeCold {
     #[doc(hidden)] pub input: Option<Box<InputSpec>>,
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub ride_bottom: Option<crate::el::RowBottom>,
     #[doc(hidden)] pub live: Vec<crate::live::Bound>,
     /// Bitmask of `live_w_frac` / `live_h_frac` tracks kept readable after `retire_removed_nodes`
@@ -102,10 +103,14 @@ impl NodeCold {
     #[doc(hidden)] pub transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     #[doc(hidden)] pub transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     #[doc(hidden)] pub enter_in_instant: bool,
+    /// `El::opacity_in_unprompted`: animate `opacity_motion` in a `Commit::Unprompted` commit.
+    #[doc(hidden)] pub opacity_in_unprompted: bool,
     /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
     #[doc(hidden)] pub modal_exempt: bool,
+    /// `El::contents`: drop this element's own layout box (CSS `display: contents`).
+    #[doc(hidden)] pub contents: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     #[doc(hidden)] pub matched: Option<(Rc<str>, Option<Spring>)>,
     #[doc(hidden)] pub matched_motion: Option<Box<rune_motion::Anim>>,
@@ -121,8 +126,16 @@ impl NodeCold {
     /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
     /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
     #[doc(hidden)] pub stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// `El::maintain_visible_content_position` configuration.
+    #[doc(hidden)] pub maintain_visible: Option<crate::el::MaintainVisibleContentPosition>,
     /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
+    /// `El::scroll_physics`: per-viewport touch and phased-trackpad physics override.
+    #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
+    /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
+    #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
+    /// `El::focus_reveal`: per-viewport focus-reveal scrolling override.
+    #[doc(hidden)] pub focus_reveal: Option<crate::el::FocusReveal>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     #[doc(hidden)] pub sticky: Option<Box<crate::el::Sticky>>,
     #[doc(hidden)] pub growth: Option<Box<GrowthSpec>>,
@@ -151,12 +164,18 @@ impl NodeCold {
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
+    /// `El::private_input` no-personalized-learning hint (default `false`).
+    #[doc(hidden)] pub private_input: bool,
     /// Overflow layout spring when `Node::motion_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    /// Resolved inherited `El::font_synthesis` policy (default `FontSynthesis::ALL`).
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
+    /// Resolved inherited `El::calibrate_baseline` flag (default `false`).
+    #[doc(hidden)] pub calibrate_baseline: bool,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     #[doc(hidden)] pub scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -355,6 +374,7 @@ impl crate::cold::Empty for NodeRare {
         input: None,
         trace_name: None,
         trace_namespace: None,
+        text_wrap: None,
         ride_bottom: None,
         live: Vec::new(),
         retired_size_frac: 0,
@@ -370,8 +390,10 @@ impl crate::cold::Empty for NodeRare {
         transition_motion: None,
         transition_opacity_motion: None,
         enter_in_instant: false,
+        opacity_in_unprompted: false,
         mount_whole: false,
         modal_exempt: false,
+        contents: false,
         matched: None,
         matched_motion: None,
         above: None,
@@ -395,7 +417,11 @@ impl crate::cold::Empty for NodeRare {
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,
+        maintain_visible: None,
         scroll_snap: None,
+        scroll_physics: None,
+        key_scroll: None,
+        focus_reveal: None,
         sticky: None,
         growth: None,
         glide: None,
@@ -412,9 +438,12 @@ impl crate::cold::Empty for NodeRare {
         data: Vec::new(),
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,
+        private_input: false,
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,
+        font_synthesis: crate::text::FontSynthesis::ALL,
+        calibrate_baseline: false,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -532,6 +561,7 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.decoration_double_underlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_overlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_lines))
+                .saturating_add(vec_cap_bytes(&inp.decoration_span_boxes))
                 .saturating_add(vec_cap_bytes(&inp.highlights))
                 .saturating_add(vec_cap_bytes(&inp.line_fills))
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))

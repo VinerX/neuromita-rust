@@ -12,6 +12,8 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod sized_by_style_tests;
 pub(crate) mod cull;
 #[cfg(test)]
 mod cull_tests;
@@ -23,11 +25,15 @@ mod prev;
 mod query;
 mod slot;
 mod splice;
+#[cfg(test)]
+mod splice_tests;
 mod tables;
 mod trim;
 #[cfg_attr(not(any(feature = "css-grid", test)), allow(dead_code))]
 pub(crate) mod uniform;
 
+#[doc(hidden)]
+pub use lifecycle::RehydrateSlot;
 #[doc(hidden)]
 pub use prev::PrevBoxesCursor;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};

@@ -211,6 +211,20 @@ unsafe extern "C" { fn CGDisplayBounds(display: u32) -> NSRect; }
     (size.width.is_finite() && size.height.is_finite()).then_some((size.width as f32, size.height as f32))
 }
 
+/// The window's current logical content size (in AppKit points) and backing scale factor, sampled
+/// together from the same `NSWindow` (or adopting `NSPanel`) so callers never pair a physical size
+/// from one display scale with a stale scale factor from another.
+#[doc(hidden)] pub fn current_content_metrics(window: &winit::window::Window) -> Option<((f64, f64), f64)> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let ns = rune_ns_window(window)?;
+    let size = ns.content_rect_for_frame_rect(ns.frame()).size;
+    let scale = ns.backing_scale_factor();
+    (size.width.is_finite() && size.height.is_finite() && scale.is_finite() && scale > 0.0)
+        .then_some(((size.width.max(0.0), size.height.max(0.0)), scale))
+}
+
 /// Moves a window's outer frame to `rect` (top-down global points) without drawing: the
 /// caller draws its content at the new size in the same frame.
 #[doc(hidden)] pub fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) {
@@ -408,16 +422,28 @@ fn display_auxiliary_area(id: u32, read: fn(&NSScreen) -> Option<NSRect>) -> Opt
     pt: NSPoint,
     policy: crate::PointerEdgePolicy,
 ) -> NSRect {
+    follow_rect_in_appkit_screen_with_insets(screen_frame, size, offset, pt, policy, [0.0; 4])
+}
+
+#[doc(hidden)] pub fn follow_rect_in_appkit_screen_with_insets(
+    screen_frame: NSRect,
+    size: NSSize,
+    offset: (f32, f32),
+    pt: NSPoint,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> NSRect {
     let local = (
         (pt.x - screen_frame.origin.x) as f32,
         (screen_frame.origin.y + screen_frame.size.height - pt.y) as f32,
     );
-    let (lx, ly) = crate::overlay::options::place_at_pointer(
+    let (lx, ly) = crate::overlay::options::place_at_pointer_with_insets(
         (size.width as f32, size.height as f32),
         offset,
         Some(local),
         (screen_frame.size.width as f32, screen_frame.size.height as f32),
         policy,
+        insets,
     );
     NSRect::new(
         NSPoint::new(
@@ -476,6 +502,13 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>, prefer_previou
     Some((frame.size.width as f32, frame.size.height as f32))
 }
 
+#[doc(hidden)] pub fn overlay_screen_scale_on(options: &OverlayOptions, previous: Option<u32>) -> Option<f32> {
+    let prefer_previous = !options.follow_pointer
+        && options.placement.is_some_and(|p| p.pointer_offset().is_some());
+    let scale = target_screen(options, previous, prefer_previous)?.backing_scale_factor() as f32;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
 #[doc(hidden)] pub fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>) -> Option<NSRect> {
     overlay_rect_on_sized(at, options, previous, crate::ContentSizing::Fixed, crate::PointerEdgePolicy::Clamp).map(|(r, _)| r)
 }
@@ -512,13 +545,14 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>, prefer_previou
         }
         _ => None,
     };
-    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer_with_policy(
+    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer_with_policy_and_insets(
         at,
         options.placement,
         (frame.size.width as f32, frame.size.height as f32),
         sizing,
         pointer,
         policy,
+        options.pointer_insets,
     );
     Some((NSRect::new(NSPoint::new(frame.origin.x + x as f64, frame.origin.y + frame.size.height - (y + h) as f64), NSSize::new(w as f64, h as f64)), sid))
 }

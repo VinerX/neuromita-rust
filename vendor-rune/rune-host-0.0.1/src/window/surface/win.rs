@@ -203,11 +203,11 @@ fn platform_monitor_id(_monitor: Option<&winit::monitor::MonitorHandle>) -> Opti
 #[cfg(target_os = "macos")]
 impl Drop for Win {
     fn drop(&mut self) {
-        // Cancel any active AppKit user-attention request (e.g. a critical Dock bounce) and any
-        // pending off-thread Metal completion wake, and invalidate the surface generation before
-        // native views/observers and the surface drop.
+        // Cancel active user attention and pending Metal completion wakes, and detach from any
+        // AppKit parent window before native views/observers and the surface drop.
         self.native.attention.cancel();
         self.native.slot_wake.detach_surface(self.surface.as_ref());
+        crate::platform::macos::transient::detach(&self.window);
     }
 }
 
@@ -508,9 +508,9 @@ impl Win {
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
         #[cfg(target_os = "windows")]
         self.wait_present_worker();
-        let (Some(surface), Some(gpu)) = (&self.surface, gpu) else {
-            return true;
-        };
+        #[cfg(target_os = "macos")]
+        if self.native.hidden_drawable == super::HiddenDrawable::Shrunk { return true; }
+        let (Some(surface), Some(gpu)) = (&self.surface, gpu) else { return true; };
         let configured = super::configure(surface, gpu, &self.config);
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; only a failed configure drops the swap chain.

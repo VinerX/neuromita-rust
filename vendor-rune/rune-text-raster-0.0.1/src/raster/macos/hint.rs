@@ -74,10 +74,21 @@ fn eval(m: HintMetrics, scale: f64, d: f64, x_target: f64, cap_target: f64) -> H
 
 /// The transform for radius `d` at `ppem`, or None when the size or the metrics don't take it.
 pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
-    if !eligible(ppem) || m.x_height == m.cap_height {
+    if !eligible(ppem)
+        || !d.is_finite()
+        || !(m.upem.is_finite() && m.upem > 0.0)
+        || !m.x_height.is_finite()
+        || !m.cap_height.is_finite()
+        || !m.max_y.is_finite()
+        || !m.stem_height.is_finite()
+        || m.x_height == m.cap_height
+    {
         return None;
     }
     let scale = ppem / m.upem;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
     // Targets are chosen at a reference radius that doesn't depend on the ink.
     let reference = (ppem * 0.015125).min(0.3);
     let r = |v: f64| (v + 0.5).trunc();
@@ -85,6 +96,9 @@ pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
     let mut ct = r(m.cap_height.mul_add(scale, 2.0 * reference));
     let plain_x = r(m.x_height * scale);
     let plain_cap = r(m.cap_height * scale);
+    if !(xt.is_finite() && ct.is_finite() && plain_x.is_finite() && plain_cap.is_finite()) {
+        return None;
+    }
     if plain_x != xt {
         let cost = |x, c| {
             [reference, 0.0].iter().map(|&d| {
@@ -98,29 +112,59 @@ pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
         }
     }
     let t = eval(m, scale, d, xt, ct);
+    if !t.values.iter().all(|&v| v.is_finite() && (v as f32).is_finite()) {
+        return None;
+    }
     if m.x_height / m.cap_height > 0.85 && t.values[9] < 0.33 { None } else { Some(t) }
 }
 
-/// Metrics for a TrueType (`glyf`) face from its 'o' and 'X' outlines (at `coords`), `head`
-/// and the known descriptor stemH. Other formats return None, so they aren't hinted, and so do
-/// faces whose `post` table doesn't name the glyphs 'o' and 'X': CoreGraphics finds them by name,
-/// not through `cmap`, and draws a face without them (a subset with `post` format 3, PingFang)
-/// unhinted.
-struct MaxYPen(f64);
+struct MaxYPen {
+    max_y: f64,
+    non_finite: bool,
+}
+
+impl MaxYPen {
+    #[inline]
+    fn push_y(&mut self, y: f32) {
+        let y = y as f64;
+        if y.is_finite() {
+            self.max_y = self.max_y.max(y);
+        } else {
+            self.non_finite = true;
+        }
+    }
+}
 
 impl OutlineSink for MaxYPen {
-    fn move_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
-    fn line_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
-    fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.0 = self.0.max(cy0 as f64).max(y as f64); }
+    fn move_to(&mut self, _x: f32, y: f32) { self.push_y(y); }
+    fn line_to(&mut self, _x: f32, y: f32) { self.push_y(y); }
+    fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) {
+        self.push_y(cy0);
+        self.push_y(y);
+    }
     fn curve_to(&mut self, _c0x: f32, c0y: f32, _c1x: f32, c1y: f32, _x: f32, y: f32) {
-        self.0 = self.0.max(c0y as f64).max(c1y as f64).max(y as f64);
+        self.push_y(c0y);
+        self.push_y(c1y);
+        self.push_y(y);
     }
     fn close(&mut self) {}
 }
 
+/// Metrics for a TrueType (`glyf`) face from its `'o'` and `'X'` outlines (at `coords`), `head`,
+/// and the known descriptor stemH. Other formats return `None`, so they aren't hinted.
+///
+/// CoreGraphics looks `'o'` and `'X'` up by `post` glyph name (not `cmap`) and falls back to
+/// glyph 0 (`.notdef`) when a name is absent, so a face that names only one of them (such as an
+/// icon font with `'o'` and no `'X'`) is still hinted against glyph 0's top. When neither is
+/// named (for example a `post` format 3 subset or PingFang), both resolve to glyph 0 and
+/// [`autohint`] returns `None` because `x_height == cap_height`. Returns `None` if a measured
+/// glyph has no outline or non-finite coordinates.
 pub fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetrics> {
     font.table_data(tags::GLYF)?;
     let head = font.head().ok()?;
+    if head.units_per_em == 0 {
+        return None;
+    }
     let upem = head.units_per_em as f64;
     let max_y = head.y_max as f64;
     let mut stack_loc = [F2Dot14::ZERO; 16];
@@ -135,14 +179,16 @@ pub fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetric
         &heap_loc
     };
     let mut scratch = GlyphScratch::new();
-    let mut top = |name: (u16, &[u8])| {
-        let id = post_glyph(font, name)?;
-        let mut pen = MaxYPen(f64::NEG_INFINITY);
+    let mut top = |id: u16| {
+        let mut pen = MaxYPen { max_y: f64::NEG_INFINITY, non_finite: false };
         font.outline_glyph(GlyphId::new(id), location, &mut scratch, &mut pen).ok()?;
-        Some(pen.0)
+        (!pen.non_finite && pen.max_y.is_finite()).then_some(pen.max_y)
     };
-    let x_height = top(O)?;
-    let cap_height = top(X)?;
+    // CoreGraphics resolves missing `post` glyph names to glyph 0 (`.notdef`).
+    let o_id = post_glyph(font, O).unwrap_or(0);
+    let x_id = post_glyph(font, X).unwrap_or(0);
+    let x_height = top(o_id)?;
+    let cap_height = if x_id == o_id { x_height } else { top(x_id)? };
     Some(HintMetrics { upem, x_height, cap_height, max_y, stem_height: descriptor_stem_height(font) })
 }
 
@@ -189,8 +235,8 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
 }
 
 /// The stemH CoreGraphics' font descriptor reports, which moves the hinter's lowest band. It
-/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
-/// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
+/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values measured against
+/// CoreGraphics; other TrueType faces, Inter among them, report 0.
 fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
     let Ok(name) = font.name() else {
         return 0.0;
@@ -198,13 +244,83 @@ fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
     let Some(ps) = name.localized_strings(name_id::POSTSCRIPT_NAME).next() else {
         return 0.0;
     };
-    // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular. iOS's
-    // file names the same design `.SFUI-...`; its stemH is unmeasured, so it reports 0 here.
+    // macOS 15.3 reported 79 for `.SFNS*` (SFNS.ttf), whereas macOS 27 draws San Francisco as
+    // stemH 0 (matching `.SFUI-*` on iOS and ordinary TrueType faces; macOS 26 is unmeasured and
+    // follows the 0 default). Helvetica Regular still reports 85.
     if ps.chars().take(5).eq(".SFNS".chars()) {
-        79.0
+        sfns_stem_height(macos_major_version())
     } else if ps.chars().eq("Helvetica".chars()) {
         85.0
     } else {
         0.0
+    }
+}
+
+#[inline]
+fn sfns_stem_height(macos_major: Option<u32>) -> f64 {
+    if macos_major.is_some_and(|major| major <= 15) { 79.0 } else { 0.0 }
+}
+
+#[inline]
+fn macos_major_version() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        procwatch::os_version().and_then(procwatch::OsVersion::major)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sfns_stem_height_keeps_legacy_value_only_through_macos_15() {
+        assert_eq!(sfns_stem_height(Some(14)), 79.0);
+        assert_eq!(sfns_stem_height(Some(15)), 79.0);
+        assert_eq!(sfns_stem_height(Some(26)), 0.0);
+        assert_eq!(sfns_stem_height(Some(27)), 0.0);
+        assert_eq!(sfns_stem_height(None), 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn san_francisco_and_helvetica_stem_heights_and_15px_cap_snap() {
+        use rune_font::Tag;
+
+        if let Ok(data) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+            let font = FontRef::from_index(&data, 0).expect("SFNS face");
+            let mut coords = Vec::new();
+            font.normalize_coords(
+                &[(Tag::new(*b"opsz"), 17.0), (Tag::new(*b"wght"), 400.0)],
+                &mut coords,
+            )
+            .expect("normalize SFNS coords");
+            let raw: Vec<i16> = coords.iter().map(|c| c.to_raw()).collect();
+            let m = truetype_metrics(&font, &raw).expect("SFNS hint metrics");
+            let major = macos_major_version();
+            assert_eq!(m.stem_height, sfns_stem_height(major));
+            if major.is_some_and(|v| v >= 26) {
+                assert_eq!(m.stem_height, 0.0);
+            }
+
+            // At 15 px (dark ink), stemH 0 leaves San Francisco's cap height unsnapped while
+            // legacy stemH 79 snaps it to a whole pixel.
+            let r = super::super::radius_for_bucket(15.0, 0);
+            let t0 = autohint(HintMetrics { stem_height: 0.0, ..m }, 15.0, r).expect("hint 0");
+            let t79 = autohint(HintMetrics { stem_height: 79.0, ..m }, 15.0, r).expect("hint 79");
+            assert_eq!(t0.values[6], t0.values[7], "expected unsnapped cap height with stemH 0");
+            assert_eq!(t0.values[10], 1.0);
+            assert_ne!(t79.values[6], t79.values[7], "expected snapped cap height with stemH 79");
+        }
+
+        if let Ok(data) = std::fs::read("/System/Library/Fonts/Helvetica.ttc") {
+            let font = FontRef::from_index(&data, 0).expect("Helvetica face");
+            let m = truetype_metrics(&font, &[]).expect("Helvetica hint metrics");
+            assert_eq!(m.stem_height, 85.0);
+        }
     }
 }

@@ -149,12 +149,19 @@ impl AnyHost for Host {
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
+    fn has_pending_window_txs(&self) -> bool { !self.app.rt().host.pending_window_txs.is_empty() }
+    fn take_pending_window_txs(&mut self) -> Vec<crate::el::WindowTxRequest> {
+        std::mem::take(&mut self.app.rt_mut().host.pending_window_txs)
+    }
+    fn apply_window_tx(&mut self, event_loop: &ActiveEventLoop, f: Box<dyn FnOnce(&mut crate::Tx)>) {
+        self.in_turn(|h| h.apply_window_tx_in_turn(event_loop, f));
+    }
     fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
     fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
         self.app.rt_mut().host.pending_focus_window.take()
     }
     fn focus(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        if !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
+        if self.retired_app_owner || !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
         Host::focus(self, event_loop);
         true
     }
@@ -165,17 +172,32 @@ impl AnyHost for Host {
     fn close_after_quit_consent(&mut self, event_loop: &ActiveEventLoop) {
         self.in_turn(|h| h.close(event_loop));
     }
-    fn key(&self) -> Option<&str> { Some(self.native_handle.key()) }
+    fn is_retired_owner(&self) -> bool { self.retired_app_owner }
+    fn reap_if_orphaned_owner(&mut self) -> bool {
+        if self.retired_app_owner && !self.life.finished() && !self.app.has_live_shared_peers() {
+            self.finish_host();
+            true
+        } else {
+            false
+        }
+    }
+    fn key(&self) -> Option<&str> {
+        (!self.retired_app_owner).then(|| self.native_handle.key())
+    }
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate {
         let shown = self.shown_win();
         let minimized = shown.is_some_and(Win::is_minimized_native);
         crate::platform::reopen::Candidate {
-            reopenable: !self.life.finished() && !self.macos_window.nonactivating_panel && !self.no_activate(),
+            reopenable: !self.life.finished() && !self.retired_app_owner && !self.macos_window.nonactivating_panel && !self.no_activate(),
             visible: shown.is_some() && !minimized,
             minimized,
             hidden_at: self.life.hidden_at(),
             main: self.keeps_loop,
         }
+    }
+    #[cfg(target_os = "macos")]
+    fn is_on_active_space(&self) -> bool {
+        self.shown_win().is_some_and(|w| crate::platform::reopen::is_on_active_space(&w.window))
     }
 
     fn wake_deadline(&self) -> Option<Instant> {
@@ -216,7 +238,7 @@ impl AnyHost for Host {
         #[cfg(target_os = "macos")]
         let unphased_scroll_due = win.and_then(|w| w.native.pacing.as_ref()).and_then(|p| p.unphased_scroll_hold_deadline(now));
         #[cfg(target_os = "macos")]
-        let gesturing = self.app.rt().wheel_gesture_active() || unphased_scroll_due.is_some();
+        let gesturing = self.app.rt().wheel_gesture_active() || unphased_scroll_due.is_some() || win.is_some_and(|w| w.native.momentum_pace.has_pending());
         #[cfg(not(target_os = "macos"))]
         let (unphased_scroll_due, gesturing): (Option<Instant>, bool) = (None, false);
         let settled_idle = self.idle && !gesturing && !self.has_trace_frames();
@@ -238,6 +260,7 @@ impl AnyHost for Host {
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
             .chain(self.minimized_gpu.deadline())
+            .chain(self.hidden_surface.deadline())
             .chain(self.retire.deadline())
             .chain(self.hidden_drawable_drain_deadline())
             .chain(self.frame_hold.deadline())
@@ -268,7 +291,16 @@ impl AnyHost for Host {
     fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
-        if let Some(w) = self.shown_win() { w.hide(); }
+        if let Some(w) = self.shown_win() {
+            self.native_handle.capture_vanish_snapshot(|| {
+                crate::window::handle::frame::VanishSnapshot {
+                    placement: crate::window::placement::sample_window_placement(w),
+                    #[cfg(target_os = "macos")]
+                    restorable_state: crate::platform::macos::restorable_state::capture(&w.window),
+                }
+            });
+            w.hide();
+        }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -311,7 +343,7 @@ impl AnyHost for Host {
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn wants_display_watch(&self) -> bool {
         #[cfg(target_os = "macos")]
-        { !self.life.finished() && self.app.watches_placement() }
+        { !self.life.finished() && !self.retired_app_owner && self.app.watches_placement() }
         #[cfg(not(target_os = "macos"))]
         { false }
     }
@@ -320,12 +352,18 @@ impl AnyHost for Host {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
     fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status, watch_gen)) }
+    fn wants_input_source_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_input_source_watch() }
+    fn input_source_changed(&mut self, event_loop: &ActiveEventLoop, source: &crate::InputSource, watch_gen: u64) { self.in_turn(|h| h.input_source_changed_in_turn(event_loop, source, watch_gen)) }
     fn wants_clock_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_clock_watch() }
     fn invalidate_dormant_clock_memos(&mut self) { if !self.life.finished() { self.app.rt_mut().invalidate_dormant_clock_memos(); } }
     fn clock_change(&mut self, event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) { self.in_turn(|h| h.clock_change_in_turn(event_loop, kind)) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    fn apply_app_icon(&mut self) {
+        if let Some(w) = &self.win { crate::platform::app_icon::apply_to_window(&w.window); }
+    }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     fn on_material_policy_changed(&mut self) { self.in_turn(Self::on_material_policy_changed_in_turn) }
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) { self.in_turn(|h| h.new_events_in_turn(event_loop, cause)) }
@@ -333,8 +371,30 @@ impl AnyHost for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.resumed_in_turn(event_loop)) }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) { self.in_turn(|h| h.user_event_in_turn(event_loop, event)) }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) { self.in_turn(|h| h.window_event_in_turn(event_loop, id, event)) }
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.life.finished() || !self.life.shown() || !self.life.uncovered() {
+            return None;
+        }
+        let w = self.win.as_ref()?;
+        if w.minimized() {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = w
+            .native
+            .pacing
+            .as_ref()
+            .map(|p| p.effective_period_at(now))
+            .or_else(|| crate::frame::work_interval::period_from_hz(w.cached_display_hz()));
+        Some(crate::frame::work_interval::frame_budget(period, None, now))
+    }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
-        if !self.app.rt().wants_raw_pointer_motion() { return; }
+        if self.retired_app_owner || !self.app.rt().wants_raw_pointer_motion() { return; }
+        #[cfg(target_os = "macos")]
+        if let Some(budget) = self.work_interval_budget() {
+            crate::frame::work_interval::begin_turn(budget);
+        }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
     fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> {

@@ -17,11 +17,17 @@ macro_rules! if_x11 {
     }};
 }
 
-pub use super::x11_dnd::X11PromisedDragGuard;
+pub use super::x11_dnd::{
+    X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferEvent, X11DndReadError,
+    X11PromisedDragGuard,
+};
 #[allow(unused_imports)]
 pub(crate) use super::x11_dnd::{
-    PositionDecision, X11DndFeedbackState, decode_xdnd_position_root, lookup_x11_promised_drag,
-    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root,
+    ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer, PositionDecision, X11_DND_MAX_MIME_LEN,
+    X11_DND_MAX_OFFER_MIMES, X11_DND_MAX_PREVIEW_BYTES, X11_DND_PREVIEW_IDLE_TIMEOUT,
+    X11DndFeedbackState, X11DndOfferChannel, X11IncrReceiver,
+    X11IncrStep, decode_xdnd_position_root, lookup_x11_promised_drag, matches_x11_offer_notify,
+    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root, x11_dnd_long_length,
 };
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "x11"))]
@@ -190,6 +196,58 @@ fn as_x11_window(window: &Window) -> Option<&X11Window> {
     window.inner.as_x11()
 }
 
+/// Input device kind of the latest press event observed on an X11 window.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum X11PressKind {
+    Pointer,
+    Touch,
+    Keyboard,
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")),
+            feature = "x11",
+        ),
+    )),
+    allow(dead_code)
+)]
+pub(crate) const fn pack_x11_press_serial(serial: u32, kind: X11PressKind) -> u64 {
+    let tag = match kind {
+        X11PressKind::Pointer => 0u64,
+        X11PressKind::Touch => 1u64,
+        X11PressKind::Keyboard => 2u64,
+    };
+    ((serial as u64) << 2) | tag
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")),
+            feature = "x11",
+        ),
+    )),
+    allow(dead_code)
+)]
+pub(crate) const fn unpack_x11_press_serial(packed: u64) -> Option<(u32, X11PressKind)> {
+    let serial = (packed >> 2) as u32;
+    if serial == 0 {
+        return None;
+    }
+    let kind = match packed & 0b11 {
+        0 => X11PressKind::Pointer,
+        1 => X11PressKind::Touch,
+        2 => X11PressKind::Keyboard,
+        _ => return None,
+    };
+    Some((serial, kind))
+}
 /// X11-specific methods on [`Window`].
 pub trait WindowExtX11 {
     fn x11_window_id(&self) -> Option<XWindow>;
@@ -197,6 +255,11 @@ pub trait WindowExtX11 {
     fn x11_screen_id(&self) -> Option<usize>;
     fn x11_connection_handle(&self) -> Option<X11ConnectionHandle>;
     fn x11_ungrab_pointer(&self);
+    /// Returns the latest non-zero monotonic `(serial, kind)` for a pointer, touch, or key press
+    /// delivered to this X11 window, or `None` if no press has been observed yet.
+    fn x11_last_press_serial(&self) -> Option<(u32, X11PressKind)> {
+        None
+    }
     fn set_x11_aspect_ratio(&self, ratio: Option<(i32, i32)>);
     fn set_x11_transient_for(&self, parent_xid: XWindow, modal: bool) -> Result<(), bool>;
     fn set_x11_skip_taskbar(&self, skip: Option<bool>, level: Option<WindowLevel>, before_remap: bool);
@@ -219,12 +282,26 @@ pub trait WindowExtX11 {
     /// Updates the hovered XDND acceptance only when the window's position generation still
     /// matches `generation`, preventing stale feedback from an earlier `XdndPosition`.
     fn set_x11_dnd_feedback_for_gen(&self, accepted: bool, generation: u64);
+    /// Updates the hovered XDND acceptance and chosen action (`None` rejects) only when the
+    /// window's position generation still matches `generation`.
+    fn set_x11_dnd_feedback_action_for_gen(&self, action: Option<X11DndAction>, generation: u64);
     /// Returns the window's monotonic X11 XDND position/session feedback generation.
     fn x11_dnd_feedback_gen(&self) -> u64;
     /// Returns the latched root-window coordinates `(x, y)` of an active promised `XdndPosition`.
     fn x11_dnd_hover_root_position(&self) -> Option<(i32, i32)>;
     /// Returns the latched root-window coordinates `(x, y)` of an accepted promised XDND drop.
     fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)>;
+    /// Configures whether this window inspects local-file (`text/uri-list`) and/or arbitrary
+    /// external MIME-offer XDND drags.
+    fn set_x11_dnd_offer_interest(&self, files: bool, mimes: bool);
+    /// Drains queued [`X11DndOfferEvent`]s for this window.
+    fn take_x11_dnd_offer_events(&self) -> Vec<X11DndOfferEvent>;
+    /// Starts a bounded, `INCR`-capable `XdndSelection` read for `mime` on the open drop offer.
+    fn request_x11_dnd_offer_read(&self, read_id: u64, mime: &str, max_bytes: usize);
+    /// Cancels any in-flight `XdndSelection` MIME-offer read on this window.
+    fn cancel_x11_dnd_offer_read(&self);
+    /// Finishes (with `Some(action)`) or rejects (`None`) the open XDND MIME-offer drop.
+    fn finish_x11_dnd_offer(&self, action: Option<X11DndAction>);
 }
 
 impl WindowExtX11 for Window {
@@ -247,6 +324,16 @@ impl WindowExtX11 for Window {
     }
     fn x11_ungrab_pointer(&self) {
         if_x11!(if let Some(w) = as_x11_window(self) { x11_ops::ungrab_pointer(&w.inner); }, else ())
+    }
+    fn x11_last_press_serial(&self) -> Option<(u32, X11PressKind)> {
+        if_x11!(
+            as_x11_window(self).and_then(|w| {
+                unpack_x11_press_serial(
+                    w.inner.last_press_serial.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            }),
+            else None
+        )
     }
     fn set_x11_aspect_ratio(&self, ratio: Option<(i32, i32)>) {
         if_x11!(if let Some(w) = as_x11_window(self) { x11_ops::set_aspect_ratio(&w.inner, ratio); }, else { let _ = ratio; })
@@ -320,6 +407,9 @@ impl WindowExtX11 for Window {
     fn set_x11_dnd_feedback_for_gen(&self, accepted: bool, generation: u64) {
         if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback(accepted, Some(generation)); }, else { let _ = (accepted, generation); })
     }
+    fn set_x11_dnd_feedback_action_for_gen(&self, action: Option<X11DndAction>, generation: u64) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback_action(action, Some(generation)); }, else { let _ = (action, generation); })
+    }
     fn x11_dnd_feedback_gen(&self) -> u64 {
         if_x11!(as_x11_window(self).map_or(0, |w| w.inner.dnd_feedback_gen()), else 0)
     }
@@ -328,6 +418,21 @@ impl WindowExtX11 for Window {
     }
     fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)> {
         if_x11!(as_x11_window(self).and_then(|w| w.inner.dnd_drop_root_position()), else None)
+    }
+    fn set_x11_dnd_offer_interest(&self, files: bool, mimes: bool) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_offer_interest(files, mimes); }, else { let _ = (files, mimes); })
+    }
+    fn take_x11_dnd_offer_events(&self) -> Vec<X11DndOfferEvent> {
+        if_x11!(as_x11_window(self).map_or_else(Vec::new, |w| w.inner.take_dnd_offer_events()), else Vec::new())
+    }
+    fn request_x11_dnd_offer_read(&self, read_id: u64, mime: &str, max_bytes: usize) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.request_dnd_offer_read(read_id, mime, max_bytes); }, else { let _ = (read_id, mime, max_bytes); })
+    }
+    fn cancel_x11_dnd_offer_read(&self) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.cancel_dnd_offer_read(); }, else ())
+    }
+    fn finish_x11_dnd_offer(&self, action: Option<X11DndAction>) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.finish_dnd_offer(action); }, else { let _ = action; })
     }
 }
 

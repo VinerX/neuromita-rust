@@ -4946,3 +4946,150 @@ test('addFontFace deduplicates identical faces per FontFaceSet while allowing di
         else delete globalThis.FontFace;
     }
 });
+
+test('addFontFaceUrl registers deduplicated url() FontFace and notifies watchDocumentFonts on load', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        const added = new Set();
+        const listeners = new Set();
+        let shouldFail = false;
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() {
+                if (shouldFail) return Promise.reject(new Error('network error'));
+                return Promise.resolve(this).then((face) => {
+                    for (const fn of [...listeners]) fn({ fontfaces: [face] });
+                    return face;
+                });
+            }
+        }
+        const mockFonts = {
+            status: 'loaded',
+            add(face) { added.add(face); },
+            has(face) { return added.has(face); },
+            delete(face) { added.delete(face); },
+            addEventListener(type, fn) { if (type === 'loadingdone') listeners.add(fn); },
+            removeEventListener(type, fn) { if (type === 'loadingdone') listeners.delete(fn); },
+        };
+        Object.defineProperty(globalThis, 'FontFace', { value: MockFontFace, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'document', { value: { fonts: mockFonts }, configurable: true, writable: true });
+
+        let changes = 0;
+        const dispose = platform.watchDocumentFonts(() => { changes += 1; });
+
+        platform.addFontFaceUrl('Brand', 'fonts/brand "v1".woff2', '100 900', 'normal');
+        platform.addFontFaceUrl('Brand', 'fonts/brand "v1".woff2', '100 900', 'normal');
+        assert.equal(added.size, 1, 'duplicate CSS FontFace URL must be deduplicated');
+        const [first] = [...added];
+        assert.equal(first.source, 'url("fonts/brand \\"v1\\".woff2")');
+        assert.deepEqual(first.descriptors, { weight: '100 900', style: 'normal' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(changes, 1, 'addFontFaceUrl must notify watchDocumentFonts');
+
+        // addFontFace with notify=true also notifies watchDocumentFonts (web-platform-text).
+        platform.addFontFace('BrandBytes', new Uint8Array([1, 2, 3]), '400', 'normal', true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(changes, 2, 'addFontFace(..., notify=true) must notify watchDocumentFonts');
+
+        // Failed URL load removes the face and allows retry.
+        shouldFail = true;
+        platform.addFontFaceUrl('RetryUrl', 'fonts/missing.woff2', '', '');
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(added.size, 2);
+        shouldFail = false;
+        platform.addFontFaceUrl('RetryUrl', 'fonts/missing.woff2', '', '');
+        assert.equal(added.size, 3);
+        dispose();
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});
+
+test('viewport honors pre-mount RUNE_CARET_BLINK and live globalThis.rune.setCaretBlink (#13293)', async () => {
+    const { doc, body } = installDom({ width: 390, height: 844 });
+    const prevGlobal = globalThis.RUNE_CARET_BLINK;
+    const hadSetterBefore = typeof globalThis.rune?.setCaretBlink === 'function';
+    Object.defineProperty(globalThis, 'matchMedia', {
+        value: () => Object.assign(new FakeEventTarget(), { matches: false }),
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: () => ({ paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0', fontSize: '16px' }),
+        configurable: true,
+    });
+    doc.hidden = false;
+    doc.hasFocus = () => true;
+
+    let disposeA = null;
+    let disposeB = null;
+    try {
+        globalThis.RUNE_CARET_BLINK = 530;
+        const canvasA = doc.createElement('canvas');
+        body.append(canvasA);
+        const eventsA = [];
+        disposeA = platform.viewport(canvasA, (msg) => eventsA.push(JSON.parse(msg)), false);
+        assert.equal(typeof globalThis.rune?.setCaretBlink, 'function');
+        await Promise.resolve();
+        assert.deepEqual(eventsA[0].caretBlink, { mode: 'period', onMs: 530, offMs: 530 });
+
+        // Live updates broadcast to all mounted viewports and normalize accepted shapes.
+        eventsA.length = 0;
+        globalThis.rune.setCaretBlink(false);
+        globalThis.rune.setCaretBlink(0);
+        globalThis.rune.setCaretBlink({ on: 600, off: 400 });
+        globalThis.rune.setCaretBlink({ on: 600, off: -1 });
+        globalThis.rune.setCaretBlink('invalid');
+        globalThis.rune.setCaretBlink({ on: 'bad' });
+        globalThis.rune.setCaretBlink(700);
+        assert.deepEqual(eventsA, [
+            { kind: 'caret_blink', mode: 'off' },
+            { kind: 'caret_blink', mode: 'off' },
+            { kind: 'caret_blink', mode: 'period', onMs: 600, offMs: 400 },
+            { kind: 'caret_blink', mode: 'off' },
+            { kind: 'caret_blink', mode: 'period', onMs: 700, offMs: 700 },
+        ]);
+
+        // A second mounted island receives the latest live setting in its init snapshot.
+        const canvasB = doc.createElement('canvas');
+        body.append(canvasB);
+        const eventsB = [];
+        disposeB = platform.viewport(canvasB, (msg) => eventsB.push(JSON.parse(msg)), true);
+        await Promise.resolve();
+        assert.deepEqual(eventsB[0].caretBlink, { mode: 'period', onMs: 700, offMs: 700 });
+
+        // Disposing one viewport keeps the global installed for the remaining viewport.
+        disposeA();
+        disposeA = null;
+        assert.equal(typeof globalThis.rune?.setCaretBlink, 'function');
+
+        eventsA.length = 0;
+        eventsB.length = 0;
+        globalThis.rune.setCaretBlink(null);
+        assert.deepEqual(eventsA, []);
+        assert.deepEqual(eventsB, [{ kind: 'caret_blink', mode: 'system' }]);
+
+        // Disposing the last viewport removes globalThis.rune.setCaretBlink.
+        disposeB();
+        disposeB = null;
+        if (!hadSetterBefore) assert.equal(globalThis.rune?.setCaretBlink, undefined);
+    } finally {
+        if (typeof globalThis.rune?.setCaretBlink === 'function') {
+            globalThis.rune.setCaretBlink(null);
+        }
+        disposeA?.();
+        disposeB?.();
+        if (prevGlobal === undefined) delete globalThis.RUNE_CARET_BLINK;
+        else globalThis.RUNE_CARET_BLINK = prevGlobal;
+    }
+});

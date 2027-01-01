@@ -1,7 +1,13 @@
-//! Queued actions, drag-end ordering, transaction merging, and handler metadata.
+//! Queued actions, drag-end ordering, and transaction merging.
 
 use super::*;
 use crate::time::Instant;
+
+#[doc(hidden)] pub use super::meta::{
+    action_path, handler_name, handler_name_for, live_only_handler, live_only_handler_for,
+};
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub use super::meta::stall_path;
 
 /// Outcome of running one queued [`Action`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,8 +99,9 @@ impl RuntimeCore {
             | Action::VisibleRowsDetail(p, _)
             | Action::Layout(p, _)
             | Action::ScreenLayout(p, _)
+            | Action::LayoutBounds(p, ..)
             | Action::DrawnLayout(p, ..)
-            | Action::Visible(p, _)
+            | Action::Visible(p, _) | Action::VisibleGone(p, _)
             | Action::Intersection(p, _)
             | Action::Hover(p)
             | Action::HoverChange(p, _)
@@ -105,13 +112,15 @@ impl RuntimeCore {
             | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
             | Action::DragEnd(p, _)
-            | Action::LongPress(p, _)
+            | Action::LongPress(p, ..)
             | Action::LongPressDrag(p, _)
             | Action::EdgeDrag(p, _)
             | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
+            | Action::SequenceEnd(p, _)
             | Action::AnyPress(p, ..)
+            | Action::PressWithin(p, ..)
             | Action::SelectionChange(p, _) => self.path_local_only(p.as_str()),
             Action::Dismiss(p)
             | Action::Press(p, ..)
@@ -192,8 +201,9 @@ impl Action {
         match self {
             Action::Layout(..)
             | Action::ScreenLayout(..)
+            | Action::LayoutBounds(..)
             | Action::DrawnLayout(..)
-            | Action::Visible(..)
+            | Action::Visible(..) | Action::VisibleGone(..)
             | Action::Intersection(..)
             | Action::VisibleRows(..)
             | Action::FullyVisibleRows(..)
@@ -202,6 +212,7 @@ impl Action {
             | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
             | Action::AnimComplete { .. }
+            | Action::SequenceEnd(..)
             | Action::FarFromBottom(..)
             | Action::NearTop(..)
             | Action::SelectionChange(..)
@@ -212,8 +223,10 @@ impl Action {
             | Action::PrimarySelectionRead(..)
             | Action::ClipboardFormats(..)
             | Action::ClipboardFormatRead(..)
+            | Action::DropFormatRead(..)
             | Action::CopyImageDone(..)
             | Action::Shared(..)
+            | Action::AuthSession(..)
             | Action::UrlOpened(..)
             | Action::OpenWithDone(..)
             | Action::Trashed(..)
@@ -235,11 +248,13 @@ impl Action {
             | Action::MiddlePress(..)
             | Action::ModifiedPress(..)
             | Action::AnyPress(..)
+            | Action::PressWithin(..)
             | Action::Link(..)
             | Action::LinkSecondary(..)
             | Action::LinkHover(..)
             | Action::TextHoverOffset(..)
             | Action::SecondaryPress(..)
+            | Action::PrimaryRepost(_)
             | Action::SecondaryRepost { .. }
             | Action::Drag(..)
             | Action::DragRepeat(..)
@@ -266,6 +281,7 @@ impl Action {
             | Action::Paste(..)
             | Action::FileDialog(..)
             | Action::UserPresence(..)
+            | Action::Payment(..)
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)
@@ -320,36 +336,62 @@ impl ActionQueue {
             mods_snapshot: None,
         });
     }
-    /// Marks only an outstanding (not yet followed by Space key-up) queued Space key-down as
-    /// superseded by a subsequent pointer or touch press, preserving any already-completed
-    /// `Space-down -> Space-up` pair queued ahead of an independent click in the same frame.
-    #[doc(hidden)] pub fn suppress_queued_space(&mut self) {
+    /// Attaches a same-frame primary release position to the most recent pending
+    /// [`Action::PrimaryRepost`] that has not yet seen its release.
+    #[doc(hidden)] pub fn attach_primary_repost_up(&mut self, up: (f32, f32)) -> bool {
         for q in self.items.iter_mut().rev() {
-            let is_space_up = match &q.action {
-                Action::KeyUp(ev) => matches!(&ev.key, crate::Key::Text(t) if t == " "),
-                Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, _) => {
-                    *key == crate::PhysicalKeyCode::Space
-                        || fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| matches!(&ev.key, crate::Key::Text(t) if t == " "))
+            if let Action::PrimaryRepost(repost) = &mut q.action {
+                if repost.up.is_none() {
+                    repost.up = Some(up);
+                    return true;
                 }
-                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => true,
-                _ => false,
-            };
-            if is_space_up {
                 break;
             }
-            let is_space_down = match &q.action {
-                Action::Key { ev, repeat: false, .. } => {
-                    ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+        }
+        false
+    }
+    /// Marks only an outstanding (not yet followed by its matching key-up) queued Space or Enter
+    /// key-down as superseded by a subsequent pointer or touch press, preserving any
+    /// already-completed down/up pair queued ahead of an independent click in the same frame.
+    #[doc(hidden)] pub fn suppress_queued_space(&mut self) {
+        let (mut space_done, mut enter_done) = (false, false);
+        for q in self.items.iter_mut().rev() {
+            match &q.action {
+                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => break,
+                Action::KeyUp(ev) => {
+                    if matches!(&ev.key, crate::Key::Text(t) if t == " ") { space_done = true; }
+                    if ev.key == crate::Key::Enter { enter_done = true; }
+                }
+                Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, _) => {
+                    let lk = fb.as_ref().and_then(|f| f.key()).map(|ev| &ev.key);
+                    if *key == crate::PhysicalKeyCode::Space || matches!(lk, Some(crate::Key::Text(t)) if t == " ") {
+                        space_done = true;
+                    }
+                    if matches!(*key, crate::PhysicalKeyCode::Enter | crate::PhysicalKeyCode::NumpadEnter)
+                        || matches!(lk, Some(crate::Key::Enter))
+                    {
+                        enter_done = true;
+                    }
+                }
+                Action::Key { ev, repeat: false, .. } if ev.mods == crate::Mods::default() => {
+                    if (!space_done && matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                        || (!enter_done && ev.key == crate::Key::Enter)
+                    {
+                        q.space_suppressed = true;
+                    }
                 }
                 Action::Physical(crate::PhysicalInput::Key { pressed: true, repeat: false, .. }, fb, _) => {
-                    fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| {
-                        ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
-                    })
+                    if let Some(ev) = fb.as_ref().and_then(|f| f.key()).filter(|ev| ev.mods == crate::Mods::default())
+                        && ((!space_done && matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                            || (!enter_done && ev.key == crate::Key::Enter))
+                    {
+                        q.space_suppressed = true;
+                    }
                 }
-                _ => false,
-            };
-            if is_space_down {
-                q.space_suppressed = true;
+                _ => {}
+            }
+            if space_done && enter_done {
+                break;
             }
         }
     }
@@ -403,6 +445,7 @@ impl ActionQueue {
         std::collections::VecDeque::from(self.items)
     }
     #[inline] #[doc(hidden)] pub fn capacity(&self) -> usize { self.items.capacity() }
+    #[inline] #[doc(hidden)] pub fn from_vec(items: Vec<Queued>) -> Self { Self { items, paste_resolved_len: 0 } }
     #[inline] #[doc(hidden)] pub fn from_empty_vec(mut items: Vec<Queued>) -> Self { items.clear(); Self { items, paste_resolved_len: 0 } }
     #[inline] #[doc(hidden)] pub fn into_vec(self) -> Vec<Queued> { self.items }
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fn items_ptr(&self) -> *const Queued { self.items.as_ptr() }
@@ -517,239 +560,10 @@ impl IntoIterator for ActionQueue {
     }
 }
 
-/// The handler an event goes to, when its `Tx::live_only` can keep the event from committing.
-/// Events Rune does its own work for (focus, editing, pastes, file drops) always commit.
-#[allow(dead_code)]
-#[doc(hidden)] pub fn live_only_handler(action: &Action) -> Option<&'static str> {
-    live_only_handler_for(action, false)
-}
-
-/// Like [`live_only_handler`], additionally returning `Some("on_ime")` when `app_ime` marks an
-/// IME action as targeting [`App::on_ime`](crate::App::on_ime) rather than a focused text field.
-#[doc(hidden)] pub fn live_only_handler_for(action: &Action, app_ime: bool) -> Option<&'static str> {
-    Some(match action {
-        Action::WindowFocus(_) => "on_window_focus",
-        Action::AnimComplete { .. } => "on_anim_complete",
-        Action::DrawnLayout(..) => "on_drawn_layout_tx",
-        Action::Visible(..) => "on_visible",
-        Action::Intersection(..) => "on_intersection",
-        Action::Layout(..) => "on_layout_tx",
-        Action::ScreenLayout(..) => "on_screen_layout",
-        Action::PointerMove(..) => "on_pointer_move_local",
-        Action::PointerLockMotion(..) => "pointer_lock",
-        Action::Hover(_) => "on_hover",
-        Action::HoverChange(..) => "on_hover_change",
-        Action::PressingChange(..) => "on_pressing_change",
-        Action::SelectionChange(..) => "on_selection_change",
-        Action::Press(..) => "on_press",
-        Action::DoublePress(..) => "on_double_press",
-        Action::MiddlePress(..) => "on_middle_press",
-        Action::ModifiedPress(..) => "on_press_with",
-        Action::AnyPress(..) => "on_any_press",
-        Action::Link(..) => "on_link",
-        Action::LinkSecondary(..) => "on_link_secondary",
-        Action::LinkHover(..) => "on_link_hover",
-        Action::TextHoverOffset(..) => "on_hover_offset",
-        Action::SecondaryPress(..) => "on_secondary_press",
-        Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
-        Action::DragStart(_) => "on_drag_start",
-        Action::DragEnd(..) => "on_drag_end",
-        Action::LongPress(..) => "on_long_press",
-        Action::LongPressDrag(..) => "on_long_press_drag",
-        Action::EdgeDrag(..) => "on_edge_drag",
-        Action::Key { .. }
-        | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
-        Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
-        Action::KeyUp(_) => "on_key_up",
-        Action::Wheel(_)
-        | Action::WheelRepost(_)
-        | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
-        Action::Gesture(_, gesture_dispatch::Gesture::Magnify(_)) => "on_magnify",
-        Action::Gesture(_, gesture_dispatch::Gesture::Rotate(_)) => "on_rotate",
-        Action::Gesture(_, gesture_dispatch::Gesture::SmartMagnify(..)) => "on_smart_magnify",
-        Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
-        Action::Touch(..) => "on_touch",
-        Action::GestureArena(..) => "on_gesture_arena",
-        Action::A11y(_, crate::runtime::semantic::A11yAct::Delegate(_)) => "on_a11y_action",
-        Action::A11y(_, crate::runtime::semantic::A11yAct::DelegateText(_)) => "on_a11y_text_action",
-        Action::A11y(_, crate::runtime::semantic::A11yAct::CustomAction(_)) => "a11y_action",
-        Action::AppDrag(ev)
-            if matches!(
-                **ev,
-                app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave
-            ) =>
-        {
-            "on_payload_hover"
-        }
-        Action::Ime(_) | Action::FinishIme { .. } if app_ime => "on_ime",
-        Action::KeyboardEdit {
-            target: app_ime::KeyboardTarget::App { .. },
-            edit: app_ime::KeyboardEdit::Ime(_) | app_ime::KeyboardEdit::FinishComposition,
-        }
-        | Action::KeyboardClosed(app_ime::KeyboardTarget::App { .. }) => "on_ime",
-        _ => return None,
-    })
-}
-
-#[doc(hidden)] pub fn action_path(action: &Action) -> Option<&str> {
-    match action {
-        Action::PointerMove(path, _)
-        | Action::PointerLockMotion(path, _)
-        | Action::DrawnLayout(path, ..)
-        | Action::Layout(path, _)
-        | Action::ScreenLayout(path, _)
-        | Action::Hover(path)
-        | Action::HoverChange(path, _)
-        | Action::LinkHover(path, ..)
-        | Action::TextHoverOffset(path, ..)
-        | Action::Visible(path, _)
-        | Action::Intersection(path, _)
-        | Action::PressingChange(path, ..)
-        | Action::Drag(path, ..)
-        | Action::DragRepeat(path, ..)
-        | Action::DragStart(path)
-        | Action::DragEnd(path, _)
-        | Action::LongPress(path, _)
-        | Action::LongPressDrag(path, _)
-        | Action::EdgeDrag(path, _)
-        | Action::AnyPress(path, ..)
-        | Action::SelectionChange(path, _) => Some(path.as_str()),
-        Action::Press(path, ..)
-        | Action::DoublePress(path, ..)
-        | Action::MiddlePress(path, ..)
-        | Action::ModifiedPress(path, ..)
-        | Action::Link(path, ..)
-        | Action::LinkSecondary(path, ..)
-        | Action::SecondaryPress(path, ..) => Some(path),
-        Action::Wheel(w) => w
-            .chain
-            .as_deref()
-            .and_then(|c| c.first())
-            .map(types::NodePath::as_str),
-        Action::Gesture(chain, _) => chain.first().map(types::NodePath::as_str),
-        Action::AnimComplete { path, .. } => path.as_deref(),
-        Action::Touch(ev) => ev.path(),
-        Action::GestureArena(ev) => Some(&ev.path),
-        _ => None,
-    }
-}
-
-/// The handler an action runs, for the stall warning.
-#[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-#[doc(hidden)] pub fn handler_name(action: &Action) -> &'static str {
-    handler_name_for(action, false)
-}
-
-/// Like [`handler_name`], additionally naming [`App::on_ime`](crate::App::on_ime) when `app_ime`
-/// marks an IME action as targeting the app rather than a focused text field.
-#[cfg_attr(not(any(debug_assertions, any(test, feature = "test-helpers"))), allow(dead_code))]
-#[doc(hidden)] pub fn handler_name_for(action: &Action, app_ime: bool) -> &'static str {
-    live_only_handler_for(action, app_ime).unwrap_or(match action {
-        Action::Physical(..) => "on_key",
-        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur | Action::HostBlur(_) => {
-            "a focus change"
-        }
-        Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
-        Action::SecondaryRepost { .. } => "a modal's secondary repost",
-        Action::AtBottom(..) => "on_at_bottom",
-        Action::ScrollSnap(..) => "on_scroll_snap",
-        Action::GrowthSettled(..) => "on_growth_settled",
-        Action::FarFromBottom(..) => "on_far_from_bottom",
-        Action::NearTop(..) => "on_near_top",
-        Action::VisibleRows(..) => "on_visible_rows",
-        Action::FullyVisibleRows(..) => "on_fully_visible_rows",
-        Action::VisibleRowsDetail(..) => "on_visible_rows_detail",
-        Action::Files(_) => "on_drop_files",
-        Action::AppDrag(_) => "on_payload_drop",
-        Action::Ime(_)
-        | Action::EditCommands(_)
-        | Action::FinishIme { .. }
-        | Action::KeyboardEdit { .. }
-        | Action::KeyboardClosed(_) => "a text input's edit",
-        Action::Paste(..) => "on_paste",
-        Action::ClipboardRead(..) => "a `read_clipboard` callback",
-        Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
-        Action::ClipboardFormats(..) => "a `clipboard_formats` callback",
-        Action::ClipboardFormatRead(..) => "a `read_clipboard_format` callback",
-        Action::CopyImageDone(..) => "a `copy_image_then` callback",
-        Action::FileDialog(..) => "a file dialog callback",
-        Action::Shared(..) => "a `share` callback",
-        Action::UserPresence(..) => "a `request_user_presence` callback",
-        Action::UrlOpened(..) => "an `open_url_then` callback",
-        Action::OpenWithDone(..) => "an `open_paths_with` callback",
-        Action::Trashed(..) => "a `trash_paths` callback",
-        Action::FrameCaptured(..) => "a `capture_frame` callback",
-        Action::AfterPresented(..) => "an `after_presented` callback",
-        Action::FrameLanded(_) => "an `on_frame_landed` callback",
-        Action::SubtreeCapture(..) => "a `capture_subtree` callback",
-        Action::FieldMenu(..) => "a field menu",
-        Action::HandleDrag(..) => "a selection handle drag",
-        Action::TextDrag(..) => "a text selection drag",
-        Action::A11y(..) => "an accessibility action",
-        Action::WindowFocus(_)
-        | Action::DrawnLayout(..)
-        | Action::Visible(..)
-        | Action::Intersection(..)
-        | Action::Layout(..)
-        | Action::ScreenLayout(..)
-        | Action::PointerMove(..)
-        | Action::PointerLockMotion(..)
-        | Action::Hover(_)
-        | Action::HoverChange(..)
-        | Action::PressingChange(..)
-        | Action::SelectionChange(..)
-        | Action::Press(..)
-        | Action::DoublePress(..)
-        | Action::MiddlePress(..)
-        | Action::ModifiedPress(..)
-        | Action::AnimComplete { .. }
-        | Action::AnyPress(..)
-        | Action::Link(..)
-        | Action::LinkSecondary(..)
-        | Action::LinkHover(..)
-        | Action::TextHoverOffset(..)
-        | Action::SecondaryPress(..)
-        | Action::Drag(..)
-        | Action::DragRepeat(..)
-        | Action::DragStart(_)
-        | Action::DragEnd(..)
-        | Action::LongPress(..)
-        | Action::LongPressDrag(..)
-        | Action::EdgeDrag(..)
-        | Action::Key { .. }
-        | Action::KeyUp(_)
-        | Action::Keymap(_)
-        | Action::Wheel(_)
-        | Action::WheelRepost(_)
-        | Action::Gesture(..)
-        | Action::Touch(..)
-        | Action::GestureArena(..) => "a handler",
-    })
-}
-
-#[cfg(debug_assertions)]
-#[doc(hidden)] pub fn stall_path(action: &Action) -> Option<&str> {
-    match action {
-        Action::AtBottom(path, _)
-        | Action::FarFromBottom(path, _)
-        | Action::NearTop(path, _)
-        | Action::VisibleRows(path, _)
-        | Action::FullyVisibleRows(path, _)
-        | Action::VisibleRowsDetail(path, _)
-        | Action::Layout(path, _)
-        | Action::ScreenLayout(path, _)
-        | Action::ScrimWheelDismiss(path)
-        | Action::ScrollSnap(path, _)
-        | Action::GrowthSettled(path) => Some(path.as_str()),
-        Action::Dismiss(path)
-        | Action::Focus(path, ..)
-        | Action::FocusControl(path) => Some(path),
-        _ => action_path(action),
-    }
-}
-
 #[doc(hidden)] pub fn merge(tx: &mut Tx, mut one: Tx) {
-    if let Some(one) = one.cold.take() {
+    if let Some(one) = one.cold.take()
+        && (tx.cold.is_some() || one.trace.is_some() || !one.is_clean_for_text_coalesce())
+    {
         tx.cold_mut().merge(*one);
     }
     tx.wakes.extend(one.wakes);

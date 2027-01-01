@@ -47,9 +47,33 @@
 mod android;
 #[cfg(target_os = "android")]
 use self::android as backend;
+mod audio_track;
+#[cfg(test)]
+mod audio_track_tests;
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+mod chapters;
 mod control;
-#[cfg(all(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")), feature = "ogg-audio"))]
+#[cfg(all(
+    any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media"),
+        all(target_os = "windows", feature = "windows-media"),
+        all(test, not(target_family = "wasm")),
+    ),
+    feature = "ogg-audio"
+))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media"),
+        all(target_os = "windows", feature = "windows-media"),
+    )),
+    allow(dead_code)
+)]
 mod foreign;
+mod grade;
+#[cfg(test)]
+mod grade_tests;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod linux;
@@ -59,7 +83,7 @@ use self::linux as backend;
 mod macos;
 #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 use macos as backend;
-#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test))]
 pub(crate) mod nv12;
 #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 mod pcm;
@@ -68,9 +92,13 @@ mod pcm;
 mod playout;
 #[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
 mod phases;
+mod live;
+mod live_segments;
 mod player;
 mod probe;
 mod source;
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+mod stream_info;
 mod text_track;
 mod thumbnails;
 #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), test))]
@@ -143,6 +171,8 @@ mod windows {
     pub(crate) fn unlayer(_: &Arc<Shared>, _: &NativeSurface) {}
 }
 
+pub use audio_track::AudioTrackInfo;
+pub use chapters::Chapter;
 pub(crate) use control::Control;
 pub use control::fold;
 pub use control::fold_unpulled;
@@ -150,8 +180,12 @@ pub(crate) use control::Meta;
 pub(crate) use control::Pending;
 pub use control::Pulled;
 pub(crate) use control::Seek;
+pub use control::DecodePath;
 pub use control::Shared;
 pub use control::Snapshot;
+#[doc(hidden)]
+pub use grade::{GraderSend, PlayerGrader, PlayerGraderBackend, any_grade_active, new_player_grader};
+pub use grade::{GradeCadence, MAX_GRADE_OUTPUT_SCALE, MAX_GRADE_SUBFRAMES, MIN_GRADE_OUTPUT_SCALE};
 pub use player::Clock;
 pub use player::Kind;
 pub use player::Player;
@@ -159,10 +193,36 @@ pub use player::PlayerState;
 pub use player::Video;
 pub use probe::MediaInfo;
 pub use probe::probe_media;
+pub use live::LiveStreamError;
+pub use live::LiveStreamWriter;
+pub use live_segments::LiveSegmentFormat;
+pub use live_segments::LiveSegmentWriter;
 pub use source::ByteStream;
 pub use source::MediaRequest;
 pub use source::MediaSource;
 pub use source::MediaStream;
+pub use source::ReadCancel;
+pub use source::ReadCancelGuard;
+pub use source::TrackSource;
+pub use stream_info::AudioStreamInfo;
+pub use stream_info::ColorPrimaries;
+pub use stream_info::ColorRange;
+pub use stream_info::ColorTransfer;
+pub use stream_info::ContentLightLevel;
+pub use stream_info::DolbyVisionInfo;
+pub use stream_info::HdrMetadata;
+pub use stream_info::MasteringDisplayInfo;
+pub use stream_info::MatrixCoefficients;
+pub use stream_info::VideoColorInfo;
+pub use stream_info::VideoStreamInfo;
+pub use text_track::SubtitleAlign;
+pub use text_track::SubtitleBorderStyle;
+pub use text_track::SubtitleCue;
+pub use text_track::SubtitleFade;
+pub use text_track::SubtitleMargins;
+pub use text_track::SubtitlePosition;
+pub use text_track::SubtitleRun;
+pub use text_track::SubtitleStyle;
 pub use thumbnails::Thumbnail;
 pub use thumbnails::ThumbnailPrecision;
 pub use thumbnails::ThumbnailRequest;
@@ -415,44 +475,63 @@ pub fn surface_shared(surface: &NativeSurface) -> Option<Arc<Shared>> {
     any.downcast::<Shared>().ok()
 }
 
-/// Headless: the clock of the runtime stepping on this thread, and the audio clips made here.
-#[derive(Default)]
-struct Headless {
-    clock: Option<f64>,
-    audio: Vec<Weak<Shared>>,
+rune_core::tls::thread_local! {
+    /// Headless: the clock of the runtime stepping on this thread (also read by `recorder`).
+    static HEADLESS_CLOCK: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 rune_core::tls::thread_local! {
-    static HEADLESS: std::cell::RefCell<Headless> = std::cell::RefCell::default();
+    /// Headless: audio clips made on this thread that follow [`HEADLESS_CLOCK`].
+    static HEADLESS_AUDIO: std::cell::RefCell<Vec<Weak<Shared>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A headless runtime starts a frame at `clock`: audio clips made on this thread follow it,
-/// and the app's waker hears one end.
-#[doc(hidden)]
-pub fn headless_frame(clock: f64) {
-    let clips: Vec<Arc<Shared>> = HEADLESS.with_borrow_mut(|h| {
-        h.clock = Some(clock);
-        h.audio.retain(|w| w.strong_count() > 0);
-        h.audio.iter().filter_map(Weak::upgrade).collect()
+/// Set on the first headless [`Player::audio`] creation so apps that never make an audio player do
+/// not link `Shared::follow_clock`, `Shared::open_now`, or container metadata parsers through
+/// [`headless_frame`] (mirroring `recorder::HEADLESS_HOOKS`).
+static HEADLESS_AUDIO_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub(super) fn register_headless_audio(shared: &Arc<Shared>) {
+    let _ = HEADLESS_AUDIO_HOOK.get_or_init(|| follow_headless_audio);
+    HEADLESS_AUDIO.with_borrow_mut(|audio| audio.push(Arc::downgrade(shared)));
+}
+
+fn follow_headless_audio() {
+    let clips: Vec<Arc<Shared>> = HEADLESS_AUDIO.with_borrow_mut(|audio| {
+        audio.retain(|w| w.strong_count() > 0);
+        audio.iter().filter_map(Weak::upgrade).collect()
     });
     for clip in clips {
         clip.follow_clock();
     }
 }
 
+/// A headless runtime starts a frame at `clock`: audio clips made on this thread follow it,
+/// and the app's waker hears one end.
+#[doc(hidden)]
+pub fn headless_frame(clock: f64) {
+    HEADLESS_CLOCK.with(|c| c.set(Some(clock)));
+    if let Some(follow) = HEADLESS_AUDIO_HOOK.get() {
+        follow();
+    }
+}
+
 /// A new runtime on this thread starts its clock at 0, replacing an earlier runtime's.
 #[doc(hidden)]
 pub fn headless_reset() {
-    HEADLESS.with_borrow_mut(|h| h.clock = Some(0.0));
+    HEADLESS_CLOCK.with(|c| c.set(Some(0.0)));
 }
 
 /// Never panics, so destructors can ask (`None` while the thread's storage is torn down).
 pub(crate) fn headless_clock() -> Option<f64> {
-    HEADLESS.try_with(|h| h.try_borrow().ok().and_then(|h| h.clock)).ok().flatten()
+    HEADLESS_CLOCK.try_with(std::cell::Cell::get).ok().flatten()
 }
 
 #[cfg(test)]
 mod clock_tests;
+#[cfg(test)]
+mod live_segments_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -462,6 +541,8 @@ mod source_tests;
 mod tests;
 #[cfg(test)]
 mod thumbnails_tests;
+#[cfg(test)]
+mod tracks_tests;
 #[cfg(test)]
 #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
 #[path = "macos/pip_state.rs"]

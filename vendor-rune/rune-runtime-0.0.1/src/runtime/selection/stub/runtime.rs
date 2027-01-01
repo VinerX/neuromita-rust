@@ -23,7 +23,7 @@ use self::selectable::{SortedSelectionRanges, TextSelection, VirtualDocumentCopy
 use super::blink::CaretFingerprint;
 use super::caret::PendingClipboardRequests;
 use super::click::Hit;
-use super::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines, TextLine};
+use super::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines, TextCaretGeometry, TextLine};
 use super::host::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
@@ -150,7 +150,8 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn has_pending_clipboard(&self) -> bool {
         self.copy_request.is_some()
-            || self.edit.clear_secret_request
+            || self.edit.clear_secret_request || !self.edit.clear_offer_request.is_empty()
+            || self.edit.find_copy_request.is_some()
             || !self.edit.clipboard_read_requests.is_empty()
             || self.edit.paste_queue.has_pending()
             || !self.edit.clipboard_reads.is_empty()
@@ -169,6 +170,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
         PendingClipboardRequests {
             clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
+            clear_offer: std::mem::take(&mut self.edit.clear_offer_request),
+            find_copy: self.edit.find_copy_request.take(),
             pastes: self.edit.paste_queue.take_outbound(),
             reads: self.take_clipboard_read_requests(),
         }
@@ -225,8 +228,13 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
+    pub fn links(&self, _prefix: &str) -> Vec<crate::runtime::ShownLink> {
+        Vec::new()
+    }
+
     stub_fns! {
-        #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 2] = [None, None];
+        #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 3] = [None, None, None];
         #[doc(hidden)] pub fn ancestor_has_secondary_press(&self, _i: usize) -> bool = false;
         #[doc(hidden)] pub fn armed_marker_in_focused_caret_host(&self) -> bool = false;
         #[doc(hidden)] pub fn begin_selection_copy(&self) -> Option<SelectionCopyJob> = None;
@@ -238,6 +246,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn caret_browse_caret_visible(&self, _host: usize) -> bool = false;
         #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, _i: usize) -> Option<(usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
+        #[doc(hidden)] pub fn selection_group_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in(&self, _nodes: &[Node]) -> Option<(usize, usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in_tree(&self) -> Option<(usize, usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browsing_contains(&self, _host: usize, _text_node: usize) -> bool = false;
@@ -286,6 +295,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn highlight_target_with(&self, _n: &[Node], _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn highlight_target_with_tree(&self, _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn hovered_link(&self) -> Option<(NodeId, usize)> = None;
+        #[doc(hidden)] pub fn hovered_span_hover(&self) -> Option<(NodeId, usize)> = None;
+        #[doc(hidden)] pub fn span_hover_state(&self, _i: usize) -> Option<usize> = None;
         #[doc(hidden)] pub fn input_at_visual_edge(&self, _key: &str, _top: bool) -> Option<bool> = None;
         #[doc(hidden)] pub fn input_caret(&self, _key: &str) -> Option<[f32; 4]> = None;
         #[doc(hidden)] pub fn input_drag_selects(&self, _i: usize, _from: (f32, f32), _to: (f32, f32)) -> bool = false;
@@ -328,6 +339,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn selected_by_drag(&self) -> bool = false;
         #[doc(hidden)] pub fn selected_text(&self, _app: &dyn ViewDriver) -> Option<String> = None;
         #[doc(hidden)] pub fn selection(&self, _app: &dyn ViewDriver) -> Option<TextSelection> = None;
+        #[doc(hidden)] pub fn selection_anchor_rect(&self, fallback: (f32, f32)) -> [f32; 4] = [fallback.0, fallback.1, 0.0, 0.0];
         #[doc(hidden)] pub fn selection_boxes(&self) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn selection_boxes_in(&self, _n: &[Node], _r: &[SelectedRange]) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn selection_boxes_in_tree(&self, _r: &[SelectedRange]) -> Vec<[f32; 4]> = Vec::new();
@@ -342,7 +354,9 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn set_virtual_selection_ui_hidden(&mut self, _g: &str, _h: bool) -> bool = false;
         #[doc(hidden)] pub fn step_selection_copy(&self, _a: &dyn ViewDriver, _j: &mut SelectionCopyJob, _b: SelectionCopyBudget) -> SelectionCopyStep = SelectionCopyStep::Invalidated(SelectionCopyInvalidated::Finished);
         #[doc(hidden)] pub fn take_unfroze_dirty(&mut self) -> bool = false;
+        #[doc(hidden)] pub fn text_caret_geometry(&self, _key: &str, _byte: usize, _affinity: crate::text::Affinity) -> Option<TextCaretGeometry> = None;
         #[doc(hidden)] pub fn text_line(&self, _key: &str, _byte: usize) -> Option<TextLine> = None;
+        #[doc(hidden)] pub fn text_range_rects(&self, _key: &str, _range: Range<usize>) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn text_selection(&self) -> Option<(&str, Range<usize>)> = None;
         #[doc(hidden)] pub fn touch_handle_drag(&mut self, _a: &mut dyn AppDriver, _x: f32, _y: f32) -> bool = false;
         #[doc(hidden)] pub fn touch_handle_grab(&mut self, _h: Handle, _x: f32, _y: f32) -> bool = false;
@@ -733,7 +747,7 @@ impl RuntimeCore {
         #[inline] #[doc(hidden)] pub fn range_in(self, i: usize) -> Option<(usize, usize)> { range_in_sorted(self.0, i) }
     }
     stub_voids! {
-        #[doc(hidden)] pub fn push_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _f: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _c: [f32; 4], _fa: [f32; 4], _j: usize);
-        #[doc(hidden)] pub fn push_field_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _l: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _c: [f32; 4], _fa: [f32; 4]);
+        #[doc(hidden)] pub fn push_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _f: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _r: f32, _c: [f32; 4], _fa: [f32; 4], _j: usize);
+        #[doc(hidden)] pub fn push_field_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _l: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _r: f32, _c: [f32; 4], _fa: [f32; 4]);
     }
 }

@@ -1,6 +1,6 @@
 //! Open, show, hide, and close secondary windows in a headless runtime.
 
-use super::HeadlessSharedPriv;
+use super::{HeadlessSharedExt, HeadlessSharedPriv};
 use crate::app::WindowRequest;
 use crate::el::Shell;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
@@ -11,6 +11,7 @@ use crate::{CloseResponse, SharedWindowSpec};
 /// `crate::runtime::api::host_ext`.
 #[doc(hidden)] pub trait HeadlessSecondaryExt<S: 'static> {
     fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool;
+    fn set_input_source_all(&mut self, source: crate::InputSource) -> bool;
     fn notify_network_path_change_all(&mut self);
     fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind);
     fn set_wall_time_all(&mut self, at: crate::time::SystemTime);
@@ -71,7 +72,7 @@ impl<S: 'static> PendingSharedOpensOps for PendingSharedOpens<'_, S> {
         pending
     }
 
-    fn is_closed_or_quitted(&self) -> bool { self.rt.quitted() || self.rt.window_closed() }
+    fn is_closed_or_quitted(&self) -> bool { self.rt.quitted() || (self.rt.window_closed() && !self.rt.has_live_peer_window()) }
 
     fn reject_handle_opens(&mut self) {
         for (_, handle) in self.from_handle.drain(..) {
@@ -85,11 +86,12 @@ impl<S: 'static> PendingSharedOpensOps for PendingSharedOpens<'_, S> {
 
     fn push_handle_opens(&mut self, primary_key: &str, ctx: PushSpecCtx) -> bool {
         let mut added = false;
+        let primary_open = !self.rt.window_closed();
         for (spec, handle) in self.from_handle.drain(..) {
             let Some(host) = self.rt.headless_host_mut() else { break };
             added |= host.push_spec(
                 primary_key,
-                true,
+                primary_open,
                 ctx.env,
                 ctx.initial_network,
                 ctx.initial_virtual_wall,
@@ -114,10 +116,11 @@ impl<S: 'static> PendingSharedOpensOps for PendingSharedOpens<'_, S> {
                 return Some(false);
             }
         };
+        let primary_open = !self.rt.window_closed();
         let host = self.rt.headless_host_mut()?;
         Some(host.push_spec(
             primary_key,
-            true,
+            primary_open,
             ctx.env,
             ctx.initial_network,
             ctx.initial_virtual_wall,
@@ -225,7 +228,9 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
             w.cancel_popups();
             w.cancel_file_dialogs();
             w.cancel_shares();
+            w.cancel_auth_sessions();
             w.cancel_user_presence();
+            w.cancel_payments();
             w.cancel_pointer();
             w.set_live_visible(false);
         });
@@ -236,6 +241,7 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
             let win = &mut host.windows[idx];
             win.hidden = true;
             finish_hide_secondary_core(&mut win.core, &win.key, &mut host.focused_window);
+            host.shared.clear_focused_menu_target_if(&win.shared);
         }
     }
 
@@ -264,7 +270,13 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
 
     fn remove_secondary(&mut self, idx: usize) {
         if let Some(host) = self.headless_host_mut() {
-            host.windows.remove(idx);
+            let win = host.windows.remove(idx);
+            host.shared.clear_focused_menu_target_if(&win.shared);
+            win.handle.mark_closed(None);
+            win.shared.close_host();
+        }
+        if self.window_closed() && !self.has_live_peer_window() {
+            self.close_headless_shared_window_queue();
         }
     }
 }
@@ -346,6 +358,28 @@ fn set_network_status_all_dyn(
     }
     for_each_secondary_with_driver(ops, &mut |core, app| {
         changed |= core.set_network_status(app, status);
+    });
+    ops.drain_shared_windows();
+    changed
+}
+
+#[inline(never)]
+fn set_input_source_all_dyn(
+    ops: &mut dyn SecondaryHostOps,
+    source: crate::InputSource,
+) -> bool {
+    ops.drain_shared_windows();
+    let mut changed = false;
+    if ops.is_window_closed() {
+        changed = ops.primary_core_mut().sync_input_source(source.clone());
+    } else {
+        let primary = source.clone();
+        ops.with_primary_driver(&mut |core, app| {
+            changed = core.set_input_source(app, primary.clone());
+        });
+    }
+    for_each_secondary_with_driver(ops, &mut |core, app| {
+        changed |= core.set_input_source(app, source.clone());
     });
     ops.drain_shared_windows();
     changed
@@ -606,6 +640,7 @@ fn close_secondary_by_index_dyn(ops: &mut dyn SecondaryHostOps, idx: usize) -> (
         return (true, false);
     };
     let pending_opens = std::mem::take(&mut core.host.pending_shared_windows);
+    let pending_txs = std::mem::take(&mut core.host.pending_window_txs);
     let pending_focus = core.host.pending_focus_window.take();
     let pending_app_hide = core.host.take_app_hide_ordered();
     let quit_req = match core.shell_request.take() {
@@ -616,6 +651,9 @@ fn close_secondary_by_index_dyn(ops: &mut dyn SecondaryHostOps, idx: usize) -> (
     let primary = ops.primary_core_mut();
     if !pending_opens.is_empty() {
         primary.host.pending_shared_windows.extend(pending_opens);
+    }
+    if !pending_txs.is_empty() {
+        primary.host.pending_window_txs.extend(pending_txs);
     }
     if let Some((order, key)) = pending_focus {
         primary.host.queue_focus_window(order, key);
@@ -639,6 +677,10 @@ impl<S: 'static> HeadlessSecondaryExt<S> for Runtime<S> {
     /// headless secondary window, returning whether any window's stored status changed.
     fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool {
         set_network_status_all_dyn(self, status)
+    }
+
+    fn set_input_source_all(&mut self, source: crate::InputSource) -> bool {
+        set_input_source_all_dyn(self, source)
     }
 
     /// Broadcasts [`Runtime::notify_network_path_change`] across the primary runtime and every

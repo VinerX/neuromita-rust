@@ -29,7 +29,7 @@ const BOUNDS_EPS: f32 = 1e-4;
     n.cold
         .get()
         .and_then(|c| c.rare.get())
-        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some())
+        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() || r.contents)
 }
 
 #[inline]
@@ -38,6 +38,44 @@ const BOUNDS_EPS: f32 = 1e-4;
         || path
             .strip_prefix(ancestor)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` when any currently exiting node in `tree` overlaps `container_slot` /
+/// `region_path` (inside, equal to, or an ancestor of the dirty region) or still collapses/holds
+/// layout space directly under an ancestor on the dirty region's spine (including an enclosing
+/// `growth` container).
+#[cold]
+#[inline(never)]
+pub(super) fn exiting_blocks_region(
+    tree: &types::TreeState,
+    container_slot: usize,
+    region_path: &str,
+) -> bool {
+    for &es in tree.exiting_slots_slice() {
+        let Some(n) = tree.get_node(es) else {
+            return true;
+        };
+        if !n.geom_flags.is_exiting() {
+            return true;
+        }
+        let ep = n.path.as_str();
+        if tree.contains_descendant(container_slot, es)
+            || tree.contains_descendant(es, container_slot)
+            || (!ep.is_empty()
+                && !region_path.is_empty()
+                && (path_eq_or_under(ep, region_path) || path_eq_or_under(region_path, ep)))
+        {
+            return true;
+        }
+        if let Some(p) = n.parent()
+            && (n.collapsing()
+                || (n.in_flow() && tree.get_node(p).is_some_and(|pn| pn.growth.is_some())))
+            && tree.contains_descendant(p, container_slot)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `slot` has an enclosing `.scroll()` viewport strictly inside `container_slot`.
@@ -95,21 +133,21 @@ const BOUNDS_EPS: f32 = 1e-4;
 }
 
 /// Whether `el` (or any memoized or portaled descendant) introduces a modal focus trap.
-fn el_has_modal(el: &El) -> bool {
-    if el.handlers.get().is_some_and(|h| h.modal.is_some()) {
-        return true;
+fn el_has_modal(root: &El) -> bool {
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        if el.handlers.get().is_some_and(|h| h.modal.is_some()) {
+            return true;
+        }
+        stack.extend(el.children.iter().rev());
+        if let Some(shared) = el.memo_children() {
+            stack.extend(shared.children.iter().rev());
+        }
+        if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
+            stack.extend(p.portals.iter().rev().map(|entry| &entry.content));
+        }
     }
-    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref())
-        && p.portals.iter().any(|entry| el_has_modal(&entry.content))
-    {
-        return true;
-    }
-    if let Some(shared) = el.memo_children()
-        && shared.children.iter().any(el_has_modal)
-    {
-        return true;
-    }
-    el.children.iter().any(el_has_modal)
+    false
 }
 
 #[doc(hidden)] pub fn el_splice_blocker(
@@ -164,12 +202,36 @@ fn el_splice_blocker_inner(
     matched_expected: &mut bool,
     unsupported: &mut bool,
 ) -> Option<RetainedFallbackReason> {
-    let prev_len = path_buf.len();
-    if expected_focused_input.is_some() {
-        super::super::path::push_segment(path_buf, el.key.as_deref(), child_idx);
+    enum Step<'a> {
+        Enter {
+            el: &'a El,
+            child_idx: usize,
+            has_interior_scroll: bool,
+            ancestor_input_blocked: bool,
+        },
+        Exit(usize),
     }
     let focus_in_region = expected_focused_input.is_some() || has_focused_control;
-    let result = (|| {
+    let mut stack = vec![Step::Enter {
+        el,
+        child_idx,
+        has_interior_scroll,
+        ancestor_input_blocked,
+    }];
+    while let Some(step) = stack.pop() {
+        let (el, child_idx, has_interior_scroll, ancestor_input_blocked) = match step {
+            Step::Enter { el, child_idx, has_interior_scroll, ancestor_input_blocked } => {
+                (el, child_idx, has_interior_scroll, ancestor_input_blocked)
+            }
+            Step::Exit(prev_len) => {
+                path_buf.truncate(prev_len);
+                continue;
+            }
+        };
+        let prev_len = path_buf.len();
+        if expected_focused_input.is_some() {
+            super::super::path::push_segment(path_buf, el.key.as_deref(), child_idx);
+        }
         let mut own_scroll = false;
         let mut self_input_blocked =
             ancestor_input_blocked || el.style.is_hidden() || el.flags.has(ElFlags::INERT);
@@ -239,8 +301,9 @@ fn el_splice_blocker_inner(
             }
         }
         let child_scroll = has_interior_scroll || own_scroll;
+        let shared = el.memo_children();
         let mut shared_len = 0usize;
-        if let Some(shared) = el.memo_children() {
+        if let Some(shared) = shared {
             if shared.has_retained {
                 return Some(RetainedFallbackReason::NestedRetained);
             }
@@ -255,41 +318,28 @@ fn el_splice_blocker_inner(
                 }
             }
             shared_len = shared.children.len();
-            for (idx, child) in shared.children.iter().enumerate() {
-                if let Some(reason) = el_splice_blocker_inner(
-                    child,
-                    idx,
-                    child_scroll,
-                    self_input_blocked,
-                    path_buf,
-                    expected_focused_input,
-                    has_focused_control,
-                    matched_expected,
-                    unsupported,
-                ) {
-                    return Some(reason);
-                }
-            }
         }
-        for (idx, child) in el.children.iter().enumerate() {
-            if let Some(reason) = el_splice_blocker_inner(
-                child,
-                shared_len + idx,
-                child_scroll,
-                self_input_blocked,
-                path_buf,
-                expected_focused_input,
-                has_focused_control,
-                matched_expected,
-                unsupported,
-            ) {
-                return Some(reason);
-            }
+        if shared_len == 0 && el.children.is_empty() {
+            path_buf.truncate(prev_len);
+            continue;
         }
-        None
-    })();
-    path_buf.truncate(prev_len);
-    result
+        stack.push(Step::Exit(prev_len));
+        stack.extend(el.children.iter().enumerate().rev().map(|(idx, child)| Step::Enter {
+            el: child,
+            child_idx: shared_len + idx,
+            has_interior_scroll: child_scroll,
+            ancestor_input_blocked: self_input_blocked,
+        }));
+        if let Some(shared) = shared {
+            stack.extend(shared.children.iter().enumerate().rev().map(|(idx, child)| Step::Enter {
+                el: child,
+                child_idx: idx,
+                has_interior_scroll: child_scroll,
+                ancestor_input_blocked: self_input_blocked,
+            }));
+        }
+    }
+    None
 }
 
 #[doc(hidden)] pub fn repair_child_keys(
@@ -316,6 +366,7 @@ impl RuntimeCore {
             | (self.host.wm_state.bits() << 8)
             | (u32::from(self.host.window_backdrop_supported) << 25)
             | (u32::from(self.pointer_mode().to_u8()) << 26)
+            | (u32::from(self.host.native_view_under_supported) << 30)
             | (u32::from(self.host.has_native_menubar) << 31);
         let chrome = [
             (self.host.titlebar_inset / self.host.zoom.k).to_bits(),
@@ -349,7 +400,7 @@ impl RuntimeCore {
     /// when a full `Rebuild` is required instead.
     #[inline]
     #[doc(hidden)] pub fn retained_global_blocker(&self, tx: &Tx) -> Option<RetainedFallbackReason> {
-        if !retained_region_active() {
+        if !retained_splice_enabled() || !retained_region_active() {
             return Some(RetainedFallbackReason::GlobalBlocked);
         }
         self.retained_global_blocker_cold(tx)
@@ -385,7 +436,14 @@ impl RuntimeCore {
         {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if self.tree.has_exiting() || self.commit.layout.live_count() != self.tree.live_len() {
+        // Unrelated exterior exits stay detached from `LayoutStore` (`STATE_EXITING`), so allow
+        // splicing when mounted counts match and no exiting node interacts with matched/flight
+        // motion. Per-region overlap and spine-collapse checks run in `plan_splice`.
+        let present_count = self.tree.present_count();
+        if self.commit.layout.live_count() != present_count
+            || present_count.saturating_add(self.tree.exiting_count()) != self.tree.live_len()
+            || (self.tree.has_exiting() && self.exiting_blocks_retained_globally())
+        {
             return Some(RetainedFallbackReason::ExitingNodesActive);
         }
         if self.commit.reuse.read_moved {
@@ -409,6 +467,32 @@ impl RuntimeCore {
             return Some(RetainedFallbackReason::UnsupportedSubtree);
         }
         None
+    }
+
+    /// Global fail-closed guard while `self.tree.has_exiting()` is true: ensures every exiting slot
+    /// is also marked `EXITING` in `LayoutStore` and rejects active flights, pending launches, or
+    /// exiting matched-geometry participants.
+    #[cold]
+    #[inline(never)]
+    fn exiting_blocks_retained_globally(&self) -> bool {
+        if !self.motion.flying.is_empty() || self.motion.launches().pending() {
+            return true;
+        }
+        for &es in self.tree.exiting_slots_slice() {
+            let Some(n) = self.tree.get_node(es) else {
+                return true;
+            };
+            if !n.geom_flags.is_exiting()
+                || !self.commit.layout.is_slot_exiting(SlotId(es as u32))
+                || n.cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_some_and(|r| r.matched.is_some())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Explicitly checks every mounted [`RetainedRegion`](crate::RetainedRegion) in debug builds

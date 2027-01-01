@@ -330,11 +330,12 @@ function browserShortcut(event, inField = false) {
         return false;
     }
     // Shift chords: DevTools (Ctrl+Shift+I/J/C off macOS, Cmd+Shift+C on macOS), bookmarks/downloads
-    // (Shift+B/O/J), hard reload / find previous / zoom in, and tab/window management outside PWAs.
+    // (Shift+B/O/J), hard reload / find previous / zoom in, and tab/window management (including
+    // Shift+A tab search) outside PWAs.
     if (event.shiftKey) {
         if (k === 'c' || (!mac && ['i', 'j'].includes(k))) return true;
         if (['b', 'o', 'j'].includes(k)) return true;
-        if (['t', 'w', 'n'].includes(k)) return !appWindow();
+        if (['a', 't', 'w', 'n'].includes(k)) return !appWindow();
         return ['r', 'g', '=', '+'].includes(k);
     }
     // An installed app's window gives the page every key first (Chromium: "In Apps mode, no keys
@@ -390,6 +391,16 @@ function isMacFieldControlChord(event, inField) {
         }
     }
     return true;
+}
+
+// On macOS, let Ctrl+(Shift+)ArrowLeft/ArrowRight go straight to a focused, synchronized,
+// non-secure, unclamped DOM text proxy so native Cocoa `DefaultKeyBinding.dict` word-movement
+// and selection bindings update the proxy via `selectionchange` without Rune first moving the
+// caret by a single character.
+function isMacFieldControlArrow(event, inField) {
+    if (!inField || !isMac()) return false;
+    if (!event.ctrlKey || event.metaKey || event.altKey || event.getModifierState?.('AltGraph')) return false;
+    return event.key === 'ArrowLeft' || event.key === 'ArrowRight';
 }
 
 function appWindow() {
@@ -473,7 +484,8 @@ function fallbackDocLang() {
 
 function syncDocumentLang(h, nextLang) {
     if (h.embedded || h.clickThroughEmpty) return;
-    const root = typeof document !== 'undefined' ? document?.documentElement : null;
+    const document = handleDoc(h);
+    const root = document?.documentElement ?? null;
     if (!root) return;
     if (nextLang) {
         if (!h.docLangSaved) {
@@ -683,19 +695,66 @@ function resolveAutomation(opt = false) {
 let nextBridgeId = 1;
 const handledPastes = new WeakSet();
 
+function ownerDoc(node) {
+    return node?.ownerDocument ?? globalThis.document;
+}
+
+function ownerWin(nodeOrDoc) {
+    const doc = nodeOrDoc && typeof nodeOrDoc.createElement === 'function'
+        ? nodeOrDoc
+        : nodeOrDoc?.ownerDocument;
+    return doc?.defaultView ?? globalThis.window;
+}
+
+function handleDoc(h) {
+    return h?.doc ?? ownerDoc(h?.canvas);
+}
+
+function handleWin(h) {
+    return h?.win ?? ownerWin(h?.doc ?? h?.canvas);
+}
+
+function rafHostOf(win) {
+    return typeof win?.requestAnimationFrame === 'function' ? win : globalThis;
+}
+
+function cafHostOf(win) {
+    return typeof win?.cancelAnimationFrame === 'function' ? win : globalThis;
+}
+
+function computedStyleOf(node) {
+    const win = ownerWin(node);
+    const host = typeof win?.getComputedStyle === 'function' ? win : globalThis;
+    return typeof host.getComputedStyle === 'function' ? host.getComputedStyle(node) : null;
+}
+
+function selectionOf(h) {
+    const win = handleWin(h);
+    const host = typeof win?.getSelection === 'function' ? win : globalThis;
+    return typeof host.getSelection === 'function' ? host.getSelection() : null;
+}
+
+function hasSelectionApi(h) {
+    const win = handleWin(h);
+    return typeof win?.getSelection === 'function' || typeof globalThis.getSelection === 'function';
+}
+
 function shadowParentOf(node) {
     if (!node || node.parentElement) return null;
+    const doc = ownerDoc(node);
     const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
-    if (!root || root === node || (typeof document !== 'undefined' && root === document)) return null;
-    const isShadow = (typeof ShadowRoot === 'function' && root instanceof ShadowRoot)
+    if (!root || root === node || (doc && root === doc)) return null;
+    const Shadow = doc?.defaultView?.ShadowRoot ?? globalThis.ShadowRoot;
+    const isShadow = (typeof Shadow === 'function' && root instanceof Shadow)
         || (root.nodeType === 11 && 'host' in root);
     return isShadow && typeof root.insertBefore === 'function' ? root : null;
 }
 
 function canvasShadowRoot(canvas) {
     if (typeof canvas?.getRootNode !== 'function') return null;
+    const doc = ownerDoc(canvas);
     const root = canvas.getRootNode();
-    if (!root || root === canvas || (typeof document !== 'undefined' && root === document)) return null;
+    if (!root || root === canvas || (doc && root === doc)) return null;
     return root.host || root.nodeType === 11 ? root : null;
 }
 
@@ -710,12 +769,12 @@ function canvasParentContainer(canvas) {
 
 function canvasRootContainer(canvas) {
     const shadow = canvasShadowRoot(canvas);
-    return shadow && typeof shadow.append === 'function' ? shadow : document.body;
+    return shadow && typeof shadow.append === 'function' ? shadow : ownerDoc(canvas).body;
 }
 
 function canvasStyleRoot(canvas) {
     const shadow = canvasShadowRoot(canvas);
-    return shadow && typeof shadow.append === 'function' ? shadow : document.head;
+    return shadow && typeof shadow.append === 'function' ? shadow : ownerDoc(canvas).head;
 }
 
 function ensureA11yFormStyle(h) {
@@ -724,7 +783,7 @@ function ensureA11yFormStyle(h) {
     if (!target) return;
     const hasAppend = typeof target.append === 'function';
     if (!hasAppend && typeof target.insertBefore !== 'function') return;
-    const style = document.createElement('style');
+    const style = handleDoc(h).createElement('style');
     style.setAttribute('data-rune-a11y-style', '');
     style.textContent = AUTO_TEXTBOX_CSS;
     if (hasAppend) target.append(style);
@@ -768,6 +827,8 @@ const DEFAULT_TEXT_INPUT_LABEL = 'Text input';
 const DEFAULT_PASSWORD_INPUT_LABEL = 'Password input';
 
 export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false, clickThroughEmpty = false, preserveHostFocus = false, fastCallback = null) {
+    const document = ownerDoc(canvas);
+    const window = ownerWin(document);
     const instanceId = nextBridgeId++;
     const ctEnabled = !!clickThroughEmpty && !page;
     const phfEnabled = !!preserveHostFocus && !page;
@@ -833,7 +894,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     } else if (embedded && canvasParentContainer(canvas)) {
         const container = canvasParentContainer(canvas);
         const styleHost = canvas.parentElement ?? (canvasShadowRoot(canvas)?.host || null);
-        if (styleHost && getComputedStyle(styleHost).position === 'static') styleHost.style.position = 'relative';
+        if (styleHost && computedStyleOf(styleHost)?.position === 'static') styleHost.style.position = 'relative';
         a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         if (canvas.parentElement && typeof canvas.after === 'function') canvas.after(a11y);
         else if (typeof container.insertBefore === 'function') container.insertBefore(a11y, canvas.nextSibling ?? null);
@@ -842,11 +903,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         canvasRootContainer(canvas).append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, doc: document, win: window, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', focusMirrorEl: null, focusLastJson: null, focusLastPath: '', a11yAutoId: 0, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], nvClosed: false, nvSlotHost: canvas.parentElement ?? null, pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
-        embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
+        embedded, fitHeight, page, focused: false, presented: false, swapped: false, staticReady: false, a11yFlushed: false, holdStaticForA11y: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
         fullScreen: false,
@@ -863,6 +924,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null,
         pendingHostTabDir: null, pendingHostTabGen: 0, pendingHostTabTimer: 0,
         tabExiting: false, suppressTabEnter: false, tabExitRestoreTimer: 0, tabExitSavedInert: null };
+    registerNativeViewBridge(h);
     h.live = {
         polite: createLiveRegion('polite', h.a11y),
         assertive: createLiveRegion('assertive', h.a11y),
@@ -875,7 +937,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         fontHooks.delete(onFontsDone);
         if (fontHooks.size === 0 && globalThis[FONT_LOAD_HOOKS] === fontHooks) delete globalThis[FONT_LOAD_HOOKS];
     });
-    const docFonts = globalThis.document?.fonts;
+    const docFonts = document?.fonts;
     if (docFonts) {
         if (typeof docFonts.addEventListener === 'function') {
             docFonts.addEventListener('loadingdone', onFontsDone);
@@ -921,19 +983,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(form, 'submit', event => event.preventDefault());
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
-    const syncMods = event => {
-        const basic = (event.shiftKey ? 1 : 0)
-            | (event.ctrlKey ? 2 : 0)
-            | (event.altKey ? 4 : 0)
-            | (event.metaKey ? 8 : 0);
-        const lockBits = event.pointerType === 'touch'
-            ? (h.modBits & ~15)
-            : (modState(event, 'CapsLock') ? 16 : 0)
-                | (modState(event, 'NumLock') ? 32 : 0)
-                | (modState(event, 'ScrollLock') ? 64 : 0)
-                | (modState(event, 'AltGraph') ? 128 : 0)
-                | (modState(event, 'Hyper') ? 256 : 0);
-        const bits = basic | lockBits;
+    const emitModsBits = bits => {
         if (bits === h.modBits) return;
         h.modBits = bits;
         if (sendFast) {
@@ -947,11 +997,27 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             });
         }
     };
+    const clearMods = () => { if (!h.disposed) emitModsBits(0); };
+    h.clearMods = clearMods;
+    const syncMods = event => {
+        const basic = (event.shiftKey ? 1 : 0)
+            | (event.ctrlKey ? 2 : 0)
+            | (event.altKey ? 4 : 0)
+            | (event.metaKey ? 8 : 0);
+        const lockBits = event.pointerType === 'touch'
+            ? (h.modBits & ~15)
+            : (modState(event, 'CapsLock') ? 16 : 0)
+                | (modState(event, 'NumLock') ? 32 : 0)
+                | (modState(event, 'ScrollLock') ? 64 : 0)
+                | (modState(event, 'AltGraph') ? 128 : 0)
+                | (modState(event, 'Hyper') ? 256 : 0);
+        emitModsBits(basic | lockBits);
+    };
     // Refresh modifiers from DOM events before winit's canvas listeners run: winit suppresses
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
     // focused or in document mode) and emits KeyboardInput before ModifiersChanged.
     for (const name of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout', 'wheel', 'keydown']) {
-        listen(window, name, event => { if (ownsTarget(rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
+        listen(window, name, event => { if (ownsFocusTarget(h, rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
     }
     const clearPendingHostTab = () => {
         h.pendingHostTabDir = null;
@@ -1253,7 +1319,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (typeof event.pointerId === 'number') {
             h.activePointerIds.add(event.pointerId);
         }
-        if (ownsTarget(event.target)) clearImeHardReset(h);
+        if (ownsTarget(event.target)) {
+            clearImeHardReset(h);
+            if (event.pointerType) h.lastPointerType = event.pointerType;
+        }
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
@@ -1274,7 +1343,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const RECONCILE_BACKOFF_MS = [40, 120, 400, 1200, 1200];
     const cancelReconcile = () => {
         if (h.reconcileRaf) {
-            if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(h.reconcileRaf);
+            const cafHost = cafHostOf(window);
+            if (typeof cafHost.cancelAnimationFrame === 'function') cafHost.cancelAnimationFrame(h.reconcileRaf);
             else clearTimeout(h.reconcileRaf);
             h.reconcileRaf = 0;
         }
@@ -1355,8 +1425,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.reconcileFollowUp = false;
             }
         };
-        if (typeof globalThis.requestAnimationFrame === 'function') {
-            h.reconcileRaf = globalThis.requestAnimationFrame(run);
+        const rafHost = rafHostOf(window);
+        if (typeof rafHost.requestAnimationFrame === 'function') {
+            h.reconcileRaf = rafHost.requestAnimationFrame(run);
         } else {
             h.reconcileRaf = setTimeout(run, 0);
         }
@@ -1450,12 +1521,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(window, 'pointerup', bubblePointerEnd, { passive: true });
     listen(window, 'pointercancel', bubblePointerEnd, { passive: true });
     listen(window, 'keyup', event => {
-        if (ownsTarget(event.target) && !(event.target === canvas && MOD_KEYS.includes(event.key))) syncMods(event);
+        const target = rawTarget(event);
+        if (ownsFocusTarget(h, target) && !(target === canvas && MOD_KEYS.includes(event.key))) syncMods(event);
     }, { capture: true, passive: true });
     // Let winit deliver a modifier key's own release on the canvas before clearing its flag so
     // on_physical_input handlers see the key-up first.
     listen(window, 'keyup', event => {
-        if (event.target === canvas && MOD_KEYS.includes(event.key)) syncMods(event);
+        if (rawTarget(event) === canvas && MOD_KEYS.includes(event.key)) syncMods(event);
     }, { passive: true });
     const resetClickThroughSession = () => {
         if (!h.clickThroughEmpty) return;
@@ -1520,7 +1592,20 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         send({ kind: 'fullscreen', active });
         reconcileKeyboardLock(h);
     };
-    listen(document, 'focusout', () => { if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); }); });
+    const onOwnedFocusOut = event => {
+        if (h.disposed || h.syncing) return;
+        const leaving = rawTarget(event);
+        if (!ownsFocusTarget(h, leaving)) return;
+        if (!ownsFocusTarget(h, blurTarget(h, event, leaving))) clearMods();
+    };
+    listen(document, 'focusout', event => {
+        onOwnedFocusOut(event);
+        if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); });
+    });
+    const focusShadow = canvasShadowRoot(canvas);
+    if (focusShadow && typeof focusShadow.addEventListener === 'function' && typeof focusShadow.removeEventListener === 'function') {
+        listen(focusShadow, 'focusout', onOwnedFocusOut);
+    }
     listen(document, 'fullscreenchange', onFullScreenChange);
     listen(document, 'webkitfullscreenchange', onFullScreenChange);
     if (isHandleFullScreen(h)) {
@@ -2124,6 +2209,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
             if ((inField || appImeField) && isPasteKeyChord(event)) return;
+            if (isMacFieldControlArrow(event, inField) && !isSecure && !h.clamped
+                && field.value === h.domValue && activeElementIn(h) === field) return;
             // Browser-reserved chords and non-built-in macOS Control chords in active text fields
             // stay un-prevented unless a Rune handler consumes them synchronously (signaled via
             // `syncKey`), while other text-editing chords always preventDefault.
@@ -2199,7 +2286,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.pendingFieldBlur = true;
             queueMicrotask(checkFieldBlur);
         };
-        listen(field, 'blur', event => { if (isTempClipboard(event)) return; h.shift = false; onFieldLostFocus(event); });
+        listen(field, 'blur', event => {
+            if (isTempClipboard(event)) return;
+            h.shift = false;
+            if (!h.syncing && !ownsFocusTarget(h, blurTarget(h, event, field))) clearMods();
+            onFieldLostFocus(event);
+        });
         listen(field, 'focusout', onFieldLostFocus);
     }
     // When a Rune field or app-IME proxy is active, `keydown` leaves paste chords un-prevented so
@@ -2468,6 +2560,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         }
         if (shouldPreventKeydown(event, false, used, h.copyText)) event.preventDefault();
     });
+    listen(canvas, 'blur', event => {
+        if (h.disposed || h.syncing) return;
+        if (!ownsFocusTarget(h, blurTarget(h, event, canvas))) clearMods();
+    });
     if (h.preserveHostFocus) {
         listen(canvas, 'focus', event => {
             if (h.disposed) return;
@@ -2494,12 +2590,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(canvas, 'blur', event => {
             if (h.disposed || h.syncing) return;
             const related = event?.relatedTarget;
-            if (related && (ownsTarget(related) || isMenuTarget(h, related) || related.hasAttribute?.('data-rune-clipboard'))) return;
+            if (ownsFocusTarget(h, related)) return;
             queueMicrotask(() => {
                 if (h.disposed || h.syncing) return;
                 if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
                 const active = activeElementIn(h);
-                if (active && (ownsTarget(active) || isMenuTarget(h, active) || active.hasAttribute?.('data-rune-clipboard'))) return;
+                if (ownsFocusTarget(h, active)) return;
                 if (active && active !== document.body && active !== document.documentElement) h.priorHostFocus = null;
                 if (h.runeFocused && !h.key && !h.appIme && typeof h.menu?.done !== 'function') {
                     send({ kind: 'canvas_blur' });
@@ -2510,8 +2606,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (embedded && !page) {
         listen(window, 'scroll', () => { if (!h.disposed && (h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h); }, { passive: true });
         listen(window, 'resize', () => { if (!h.disposed) syncEmbeddedMirrorBox(h); }, { passive: true });
-        if (typeof globalThis.ResizeObserver === 'function' && canvasParentContainer(canvas)) {
-            h.canvasObserver = new globalThis.ResizeObserver(() => {
+        const ResizeObs = window?.ResizeObserver ?? globalThis.ResizeObserver;
+        if (typeof ResizeObs === 'function' && canvasParentContainer(canvas)) {
+            h.canvasObserver = new ResizeObs(() => {
                 if (!h.disposed) {
                     syncEmbeddedMirrorBox(h);
                     if (h.clickThroughEmpty) updateClickThrough(h, false);
@@ -2537,10 +2634,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (page) {
         const scrolled = () => {
             h.lastScrollAt = performance.now();
+            if (!h.presented) keepPageCanvasInView(h);
             if ((h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h);
             if (sendFast) sendFast(FAST_SCROLL, 0, window.scrollY, 0);
             else send({ kind: 'scroll', y: window.scrollY });
         };
+        keepPageCanvasInView(h);
         listen(window, 'scroll', scrolled, { passive: true });
         // A finger down or a page still coasting moves the export's layout under the reader; the
         // swap to the live mirror waits for it (see `dropStatic`).
@@ -2562,7 +2661,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const forwardPageWheel = event => {
         if (event.deltaMode !== 2) return;
         h.wheelUsed = null;
-        send({
+        const payload = {
             kind: 'wheel_page',
             dx: -event.deltaX,
             dy: -event.deltaY,
@@ -2570,10 +2669,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             ctrl: event.ctrlKey,
             alt: event.altKey,
             meta: event.metaKey,
-        });
+        };
+        const [x, y] = wheelCanvasPoint(canvas, event);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+            payload.x = x;
+            payload.y = y;
+        }
+        send(payload);
     };
-    // Capture raw `DOM_DELTA_PIXEL` `WheelEvent` metadata (`deltaMode`, `deltaX`, `deltaY`,
-    // `wheelDeltaX`, `wheelDeltaY`) synchronously in a bounded FIFO queue before winit's
+    // Capture raw `DOM_DELTA_PIXEL` / `DOM_DELTA_LINE` `WheelEvent` metadata (`deltaMode`,
+    // `deltaX`, `deltaY`, `wheelDeltaX`, `wheelDeltaY`, and canvas-relative `x`, `y`)
+    // synchronously in a bounded FIFO queue before winit's
     // bubble-phase canvas listener runs or queues the wheel while its runner is busy.
     // Entries start unreached and are evicted if bubble never runs (e.g. capture-phase
     // `stopImmediatePropagation()` before winit saw the event).
@@ -2647,7 +2753,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         document.head.append(style);
         listen(window, 'beforeprint', () => {
             // An A4 or Letter page's printable width at the browser's default margins, in CSS pixels.
-            document.documentElement.style.setProperty('--rune-print-scale', String(Math.min(1, 718 / innerWidth)));
+            document.documentElement.style.setProperty('--rune-print-scale', String(Math.min(1, 718 / (window?.innerWidth ?? globalThis.innerWidth))));
         });
         h.listeners.push(() => style.remove());
     }
@@ -3477,7 +3583,21 @@ function isMenuTarget(h, target) {
     return h.menu.menus.some(m => m.menu === target || (typeof Node === 'function' && target instanceof Node && m.menu.contains?.(target)));
 }
 
+export function ownsFocusTarget(h, target) {
+    if (!h || h.disposed || !target) return false;
+    return ownsBridgeTarget(h, target)
+        || isMenuTarget(h, target)
+        || !!target.hasAttribute?.('data-rune-clipboard');
+}
+
+function blurTarget(h, event, leaving) {
+    if (event?.relatedTarget != null) return event.relatedTarget;
+    const active = activeElementIn(h);
+    return active && active !== leaving ? active : null;
+}
+
 function isHostFocusable(h, el) {
+    const document = handleDoc(h);
     if (!el || el === document.body || el === document.documentElement) return false;
     if (ownsBridgeTarget(h, el) || isMenuTarget(h, el)) return false;
     if (el.hasAttribute?.('data-rune-clipboard')) return false;
@@ -3494,6 +3614,7 @@ function rawTarget(event) {
 }
 
 function activeElementIn(h) {
+    const document = handleDoc(h);
     const root = typeof h?.canvas?.getRootNode === 'function' ? h.canvas.getRootNode() : null;
     let cur = (root && root !== document && 'activeElement' in root && root.activeElement)
         ? root.activeElement
@@ -3674,6 +3795,7 @@ function releaseWakeLockSentinel(sentinel) {
 }
 
 function requestWakeLock(h) {
+    const document = handleDoc(h);
     if (h.disposed || !h.keepAwakeWanted) return;
     if (h.wakeLockSentinel && !h.wakeLockSentinel.released) return;
     if (h.wakeLockPending) return;
@@ -3732,7 +3854,8 @@ let keyboardLockOwner = null;
 let keyboardLockEpoch = 0;
 
 function isHandleKeyboardFocused(h) {
-    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    const document = handleDoc(h);
+    if (typeof document?.hasFocus === 'function' && !document.hasFocus()) return false;
     if (!h.embedded && !h.page) return true;
     const active = activeElementIn(h);
     if (!active) return false;
@@ -3770,6 +3893,7 @@ function releaseKeyboardLock(h, reportStatus = 'inactive') {
 }
 
 function reconcileKeyboardLock(h) {
+    const document = handleDoc(h);
     if (h.disposed || !h.inhibitShortcutsWanted) {
         releaseKeyboardLock(h, 'inactive');
         return;
@@ -3847,6 +3971,7 @@ export function syncInhibitShortcuts(h, enabled) {
 // (W3C Pointer Lock 2.0 step 6.3). If unsupported, the original plain lock remains intact and
 // the fallback is cached so later locks skip the upgrade.
 function upgradeUnadjustedMovement(h, seq) {
+    const document = handleDoc(h);
     if (h.disposed || h.pointerLockUnadjustedFailed || !h.pointerLocked || h.pointerLockSeq !== seq) return;
     const canvas = h.canvas;
     if (document.pointerLockElement !== canvas || typeof canvas.requestPointerLock !== 'function') return;
@@ -3923,6 +4048,7 @@ export function requestPointerLock(h) {
 }
 
 export function exitPointerLock(h) {
+    const document = handleDoc(h);
     h.pointerLockSeq++;
     h.pointerLockPending = false;
     h.pointerLockHasPromise = false;
@@ -3935,6 +4061,7 @@ export function exitPointerLock(h) {
 }
 
 function currentFullScreenElement(h) {
+    const document = handleDoc(h);
     const shadow = canvasShadowRoot(h?.canvas);
     const shadowFs = shadow?.fullscreenElement ?? shadow?.webkitFullscreenElement ?? null;
     if (shadowFs) return shadowFs;
@@ -3943,11 +4070,13 @@ function currentFullScreenElement(h) {
 }
 
 function fullScreenTarget(h) {
+    const document = handleDoc(h);
     if (h.embedded) return h.canvas?.parentElement || canvasShadowRoot(h.canvas)?.host || h.canvas || null;
     return (typeof document !== 'undefined' && document?.documentElement) || h.canvas || null;
 }
 
 function isHandleFullScreen(h) {
+    const document = handleDoc(h);
     const fs = currentFullScreenElement(h);
     if (!fs) return false;
     const target = fullScreenTarget(h);
@@ -3961,7 +4090,8 @@ function isHandleFullScreen(h) {
 // `canvas`). Never updates `h.fullScreen` optimistically: state updates strictly from
 // `fullscreenchange`. Missing APIs and rejected promises are ignored cleanly.
 export function setFullScreen(h, active) {
-    if (!h || h.disposed || typeof document === 'undefined' || !document) return;
+    const document = handleDoc(h);
+    if (!h || h.disposed || !document) return;
     const want = !!active;
     if (want === isHandleFullScreen(h)) return;
     if (want) {
@@ -4164,9 +4294,23 @@ export function syncFamilies(h, sans, mono) {
 // those defaults. A pick or a dismissal is sent once: `{ kind: 'menu', id }`, `id` null when
 // dismissed.
 export function showMenu(h, json, x, y, minWidth, dark) {
+    const document = handleDoc(h);
+    const window = handleWin(h);
     closeMenu(h, false);
     const spec = JSON.parse(json);
     const box = h.canvas.getBoundingClientRect();
+    const isTextMenu = Boolean(spec.textMenu);
+    const isTouch = Boolean(spec.touch) || h.lastPointerType === 'touch';
+    const isTouchTextMenu = isTextMenu && isTouch;
+    const activeEl = activeElementIn(h);
+    const keepInputFocus = isTouchTextMenu && Boolean(
+        h.key || h.appIme || (activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT'))
+    );
+    const hasAnchorRect = isTouchTextMenu
+        && Number.isFinite(spec.anchorX) && Number.isFinite(spec.anchorY)
+        && Number.isFinite(spec.anchorW) && Number.isFinite(spec.anchorH);
+    // Matches the 28 px vertical reach of the start/end touch-handle hit boxes in syncTouchHandles.
+    const TOUCH_HANDLE_CLEARANCE = 28;
     const style = spec.style || {};
     const overrides = Object.fromEntries(['bg', 'fg', 'muted', 'line', 'hover'].filter(k => /^#[0-9a-f]{8}$/i.test(style[k])).map(k => [k, style[k]]));
     const colors = Object.assign(dark
@@ -4196,7 +4340,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         h.send({ kind: 'menu', id });
     };
     const open = (spec, left, top, min, parentItem) => {
-        const vp = visualViewportBox();
+        const vp = visualViewportBox(window);
         const maxH = Math.max(40, Math.floor(vp.height - 8));
         const menu = document.createElement('div');
         menu.setAttribute('data-rune-menu', '');
@@ -4238,25 +4382,65 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 tick.style.cssText = 'position:absolute;left:9px';
                 row.append(tick);
             }
-            if (entry.keyEquivalent || sub) {
+            const isMac = typeof navigator !== 'undefined' && typeof navigator.platform === 'string' && navigator.platform.startsWith('Mac');
+            const rawKeyEq = !sub && typeof entry.keyEquivalent === 'string' && entry.keyEquivalent.length > 0 ? entry.keyEquivalent : null;
+            const rawHint = !sub && typeof entry.shortcutHint === 'string' && entry.shortcutHint.length > 0 ? entry.shortcutHint : null;
+            if (rawKeyEq) {
+                const ariaMap = {
+                    ctrl: 'Control', alt: 'Alt', shift: 'Shift', super: 'Meta',
+                    mod: isMac ? 'Meta' : 'Control',
+                    escape: 'Escape', enter: 'Enter', tab: 'Tab', backspace: 'Backspace',
+                    delete: 'Delete', insert: 'Insert', home: 'Home', end: 'End',
+                    pageup: 'PageUp', pagedown: 'PageDown', space: 'Space',
+                    left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown',
+                    printscreen: 'PrintScreen',
+                };
+                const ariaTokens = rawKeyEq.split('+').filter(Boolean).map(tok => {
+                    const low = tok.toLowerCase();
+                    if (ariaMap[low]) return ariaMap[low];
+                    if (low.length === 1 || /^f\d+$/.test(low)) return low.toUpperCase();
+                    return tok;
+                });
+                if (ariaTokens.length > 0) row.setAttribute('aria-keyshortcuts', ariaTokens.join('+'));
+            }
+            let displayShortcut = rawHint;
+            if (!displayShortcut && rawKeyEq) {
+                const keyMap = isMac
+                    ? { ctrl: '⌃', alt: '⌥', shift: '⇧', super: '⌘', mod: '⌘', escape: '⎋', enter: '↩', tab: '⇥', backspace: '⌫', delete: '⌦', space: 'Space', left: '←', right: '→', up: '↑', down: '↓', pageup: '⇞', pagedown: '⇟', home: '↖', end: '↘' }
+                    : { ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', super: 'Super', mod: 'Ctrl', escape: 'Esc', enter: 'Enter', tab: 'Tab', backspace: 'Backspace', delete: 'Del', insert: 'Ins', space: 'Space', left: 'Left', right: 'Right', up: 'Up', down: 'Down', pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End', printscreen: 'PrtSc' };
+                const parts = rawKeyEq.split('+').filter(Boolean).map(tok => {
+                    const low = tok.toLowerCase();
+                    if (keyMap[low]) return keyMap[low];
+                    if (low.length === 1 || /^f\d+$/.test(low)) return low.toUpperCase();
+                    return tok.charAt(0).toUpperCase() + tok.slice(1);
+                });
+                displayShortcut = parts.join(isMac ? '' : '+');
+            }
+            if ((displayShortcut && !isTouch) || sub) {
                 const hint = document.createElement('span');
                 hint.setAttribute('aria-hidden', 'true');
-                hint.textContent = sub ? '›' : entry.keyEquivalent.replace(/^mod\+/i, navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+');
+                hint.textContent = sub ? '›' : displayShortcut;
                 hint.style.color = colors.muted;
                 row.append(hint);
             }
-            if (!sub && typeof entry.badge === 'string' && entry.badge.length > 0) {
+            const descParts = [];
+            if (rawHint) descParts.push(rawHint);
+            if (typeof entry.badge === 'string' && entry.badge.length > 0) {
                 const badge = document.createElement('span');
                 badge.setAttribute('data-rune-menu-badge', '');
                 badge.setAttribute('aria-hidden', 'true');
                 badge.textContent = entry.badge;
                 badge.style.cssText = `font-size:11px;line-height:14px;padding:1px 5px;border-radius:3px;color:${badgeFg};background:${colors.hover};border:1px solid ${colors.line}`;
-                row.setAttribute('aria-description', entry.badge);
+                descParts.push(entry.badge);
                 row.append(badge);
+            }
+            if (descParts.length > 0) {
+                row.setAttribute('aria-description', descParts.join(', '));
             }
             const item = { row, enabled, sub, id: entry.id };
             rows.push(item);
             row.addEventListener('pointerenter', () => focusRow(item, true));
+            row.addEventListener('mousedown', (event) => { if (keepInputFocus) event.preventDefault(); });
             row.addEventListener('click', (event) => {
                 event.preventDefault();
                 if (!enabled) return;
@@ -4273,10 +4457,24 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         const minL = vp.left + 4, maxR = vp.right - 4;
         const minT = vp.top + 4, maxB = vp.bottom - 4;
         let l = left, t = top;
-        if (l + r.width > maxR) l = parentItem ? parentItem.row.getBoundingClientRect().left - r.width + 4 : maxR - r.width;
-        // A menu at a point opens upward from it where it would run off the bottom, as a context
-        // menu does; a submenu moves up.
-        if (t + r.height > maxB) t = Math.max(minT, parentItem || top - r.height < minT ? maxB - r.height : top - r.height);
+        if (!parentItem && isTouchTextMenu) {
+            const ax = box.left + (hasAnchorRect ? spec.anchorX : x);
+            const ay = box.top + (hasAnchorRect ? spec.anchorY : y);
+            const aw = hasAnchorRect ? Math.max(0, spec.anchorW) : 0;
+            const ah = hasAnchorRect ? Math.max(0, spec.anchorH) : 0;
+            l = aw > 0 ? ax + (aw - r.width) * 0.5 : ax;
+            if (l + r.width > maxR) l = maxR - r.width;
+            const above = ay - r.height - TOUCH_HANDLE_CLEARANCE;
+            const below = ay + ah + TOUCH_HANDLE_CLEARANCE;
+            if (above >= minT) t = above;
+            else if (below + r.height <= maxB) t = below;
+            else t = (ay - minT >= maxB - (ay + ah)) ? minT : Math.max(minT, maxB - r.height);
+        } else {
+            if (l + r.width > maxR) l = parentItem ? parentItem.row.getBoundingClientRect().left - r.width + 4 : maxR - r.width;
+            // A menu at a point opens upward from it where it would run off the bottom, as a context
+            // menu does; a submenu moves up.
+            if (t + r.height > maxB) t = Math.max(minT, parentItem || top - r.height < minT ? maxB - r.height : top - r.height);
+        }
         menu.style.left = `${Math.max(minL, l)}px`;
         menu.style.top = `${Math.max(minT, t)}px`;
         const level = { menu, rows, active: null, child: null, parentItem };
@@ -4286,7 +4484,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 if (m.active) m.active.row.style.background = '';
                 m.active = item;
                 if (item.enabled) item.row.style.background = colors.hover;
-                item.row.focus({ preventScroll: true });
+                if (!(keepInputFocus && fromPointer)) item.row.focus({ preventScroll: true });
                 // Leaving a submenu's item for another closes the submenu.
                 if (m.child && m.child.parentItem !== item) closeFrom(menus.indexOf(m) + 1);
                 if (fromPointer && item.sub && item.enabled) openSub(item);
@@ -4316,7 +4514,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     // A positioned menu puts its selected item over the point, as a pop-up button opens,
     // clamped inside the visible viewport.
     if (selected) {
-        const vp = visualViewportBox();
+        const vp = visualViewportBox(window);
         const topRect = top.menu.getBoundingClientRect();
         const dy = selected.row.getBoundingClientRect().top - topRect.top;
         const minT = vp.top + 4;
@@ -4324,8 +4522,6 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         top.menu.style.top = `${Math.min(maxT, Math.max(minT, box.top + y - dy))}px`;
     }
     if (h.preserveHostFocus) rememberHostFocus(h);
-    top.menu.focus({ preventScroll: true });
-    if (selected) top.focusRow(selected, false);
     const step = (level, by) => {
         const live = level.rows.filter(r => r.enabled);
         if (!live.length) return;
@@ -4335,6 +4531,11 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const onKey = (event) => {
         const level = menus[menus.length - 1];
         const k = event.key;
+        if (keepInputFocus && !event.ctrlKey && !event.metaKey && !event.altKey
+            && (k.length === 1 || k === 'Backspace' || k === 'Delete' || (k === 'Enter' && !level.active))) {
+            answer(null, false);
+            return;
+        }
         if (k === 'Escape' || k === 'Tab') {
             if (menus.length > 1 && k === 'Escape') { closeFrom(menus.length - 1); menus[menus.length - 1].active?.row.focus(); }
             else answer(null);
@@ -4363,6 +4564,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 && event.target && h.touchHandles.root.contains(event.target));
             if (outsideHost) h.priorHostFocus = null;
             answer(null, !outsideHost && !onTouchHandle);
+            if (outsideHost) h.clearMods?.();
         }
     };
     const onWindowBlur = () => answer(null, !h.preserveHostFocus);
@@ -4371,7 +4573,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     document.addEventListener('pointerdown', onDown, true);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', onResize);
-    h.menu = { menus, done: () => {
+    const menuEntry = { menus, done: () => {
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('pointerdown', onDown, true);
         window.removeEventListener('blur', onWindowBlur);
@@ -4379,6 +4581,12 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         for (const m of menus) m.menu.remove();
         menus.length = 0;
     } };
+    // Register h.menu before focusing so synchronous blur/focusout listeners see the menu as owned.
+    h.menu = menuEntry;
+    if (!keepInputFocus) {
+        top.menu.focus({ preventScroll: true });
+        if (selected && h.menu === menuEntry) top.focusRow(selected, false);
+    }
     if (h.clickThroughEmpty) updateClickThrough(h, false);
 }
 
@@ -4406,12 +4614,13 @@ export function syncWheel(h, used) {
     h.wheelUsed = Boolean(used);
 }
 
-// Consumes the oldest queued `DOM_DELTA_PIXEL` `WheelEvent` metadata whose logical pixel delta
-// `(-deltaX, -deltaY)` matches `(expectedDeltaX, expectedDeltaY)` within `0.05` px, discarding
-// any older unmatched/stale entries ahead of the match. Writes
-// `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]` into `out` (`NaN` for absent legacy
-// `wheelDelta*` fields) and returns `true` on match, or writes `NaN`s and returns `false`.
-export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
+// Consumes the oldest queued `WheelEvent` metadata whose `deltaMode` equals `expectedMode`
+// (`0` = `DOM_DELTA_PIXEL`, `1` = `DOM_DELTA_LINE`) and logical delta `(-deltaX, -deltaY)`
+// matches `(expectedDeltaX, expectedDeltaY)` within `0.05`, discarding any older unmatched/stale
+// entries ahead of the match. Writes `[deltaMode, deltaX, deltaY, wheelDeltaX, wheelDeltaY]`
+// into `out` (plus canvas-relative CSS-pixel `[x, y]` into `out[5..7]` when `out.length >= 7`,
+// `NaN` for absent fields) and returns `true` on match, or writes `NaN`s and returns `false`.
+export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out, expectedMode = 0) {
     const clearOut = () => {
         if (out && out.length >= 5) {
             out[0] = Number.NaN;
@@ -4419,6 +4628,10 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
             out[2] = Number.NaN;
             out[3] = Number.NaN;
             out[4] = Number.NaN;
+            if (out.length >= 7) {
+                out[5] = Number.NaN;
+                out[6] = Number.NaN;
+            }
         }
     };
     const queue = h?.wheelMetaQueue;
@@ -4436,7 +4649,7 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
             i--;
             continue;
         }
-        if (entry.mode === 0
+        if (entry.mode === expectedMode
             && Math.abs(-entry.dx - expectedDeltaX) <= WHEEL_META_DELTA_EPS
             && Math.abs(-entry.dy - expectedDeltaY) <= WHEEL_META_DELTA_EPS) {
             matchIdx = i;
@@ -4459,6 +4672,10 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
         out[2] = meta.dy;
         out[3] = meta.wdx;
         out[4] = meta.wdy;
+        if (out.length >= 7) {
+            out[5] = meta.x;
+            out[6] = meta.y;
+        }
     }
     return true;
 }
@@ -4511,7 +4728,8 @@ const REALIGN_BACKOFF_MS = [120, 350];
 
 function cancelViewportRealign(h) {
     if (h.realignRaf) {
-        if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(h.realignRaf);
+        const cafHost = cafHostOf(handleWin(h));
+        if (typeof cafHost.cancelAnimationFrame === 'function') cafHost.cancelAnimationFrame(h.realignRaf);
         else clearTimeout(h.realignRaf);
         h.realignRaf = 0;
     }
@@ -4567,7 +4785,7 @@ function scheduleViewportRealign(h) {
             h.realignExhausted = false;
             return;
         }
-        const win = globalThis.window;
+        const win = handleWin(h);
         if (!win || typeof win.scrollTo !== 'function') {
             cancelViewportRealign(h);
             h.realignExhausted = false;
@@ -4610,8 +4828,9 @@ function scheduleViewportRealign(h) {
         h.realignRaf = 0;
         runShot(0);
     };
-    if (typeof globalThis.requestAnimationFrame === 'function') {
-        h.realignRaf = globalThis.requestAnimationFrame(onRaf);
+    const rafHost = rafHostOf(handleWin(h));
+    if (typeof rafHost.requestAnimationFrame === 'function') {
+        h.realignRaf = rafHost.requestAnimationFrame(onRaf);
     } else {
         h.realignRaf = setTimeout(onRaf, 0);
     }
@@ -4627,7 +4846,7 @@ function resetAppScrollDrift(h) {
         h.realignExhausted = false;
         return;
     }
-    const win = globalThis.window;
+    const win = handleWin(h);
     if (!win || typeof win.scrollTo !== 'function') {
         cancelViewportRealign(h);
         h.realignExhausted = false;
@@ -4684,10 +4903,12 @@ function applyKeyboardShift(h) {
 // Visible viewport box in `position: fixed` (layout-viewport) CSS coordinates, preferring
 // `window.visualViewport` when available so popup menus stay clear of mobile software keyboards
 // and pinch-zoomed viewport edges.
-function visualViewportBox() {
-    const layoutW = Number.isFinite(globalThis.innerWidth) && globalThis.innerWidth > 0 ? globalThis.innerWidth : 0;
-    const layoutH = Number.isFinite(globalThis.innerHeight) && globalThis.innerHeight > 0 ? globalThis.innerHeight : 0;
-    const v = globalThis.window?.visualViewport;
+function visualViewportBox(win = globalThis.window) {
+    const iw = Number.isFinite(win?.innerWidth) ? win.innerWidth : globalThis.innerWidth;
+    const ih = Number.isFinite(win?.innerHeight) ? win.innerHeight : globalThis.innerHeight;
+    const layoutW = Number.isFinite(iw) && iw > 0 ? iw : 0;
+    const layoutH = Number.isFinite(ih) && ih > 0 ? ih : 0;
+    const v = win?.visualViewport;
     if (v && Number.isFinite(v.width) && v.width > 0 && Number.isFinite(v.height) && v.height > 0) {
         const left = Number.isFinite(v.offsetLeft) ? Math.max(0, v.offsetLeft) : 0;
         const top = Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
@@ -4776,16 +4997,31 @@ function markWheelMetaReached(h, event) {
     }
 }
 
+function wheelCanvasPoint(canvas, event) {
+    if (!canvas || !event || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) {
+        return [Number.NaN, Number.NaN];
+    }
+    const r = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    if (!r || !Number.isFinite(r.left) || !Number.isFinite(r.top)) {
+        return [Number.NaN, Number.NaN];
+    }
+    return [
+        event.clientX - r.left - (canvas.clientLeft || 0),
+        event.clientY - r.top - (canvas.clientTop || 0),
+    ];
+}
+
 function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
     if (!sourceEvent) return null;
     const mode = typeof sourceEvent.deltaMode === 'number' && Number.isFinite(sourceEvent.deltaMode) && sourceEvent.deltaMode >= 0
         ? Math.trunc(sourceEvent.deltaMode)
         : 0;
-    if (mode !== 0) return null;
+    if (mode !== 0 && mode !== 1) return null;
     const dx = typeof sourceEvent.deltaX === 'number' && Number.isFinite(sourceEvent.deltaX) ? sourceEvent.deltaX : 0;
     const dy = typeof sourceEvent.deltaY === 'number' && Number.isFinite(sourceEvent.deltaY) ? sourceEvent.deltaY : 0;
     const wdx = typeof sourceEvent.wheelDeltaX === 'number' && Number.isFinite(sourceEvent.wheelDeltaX) ? sourceEvent.wheelDeltaX : Number.NaN;
     const wdy = typeof sourceEvent.wheelDeltaY === 'number' && Number.isFinite(sourceEvent.wheelDeltaY) ? sourceEvent.wheelDeltaY : Number.NaN;
+    const [x, y] = wheelCanvasPoint(h.canvas, sourceEvent);
     const queue = h.wheelMetaQueue;
     // Evict any earlier entries from finished wheel dispatches that never reached bubble phase
     // (e.g. stopped via `stopImmediatePropagation()` before winit's bubble listener).
@@ -4804,7 +5040,7 @@ function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
             clearWheelMetaEntry(dropped);
         }
     }
-    const entry = { mode, dx, dy, wdx, wdy, reached: false, event: dispatchEvent, timer: 0 };
+    const entry = { mode, dx, dy, wdx, wdy, x, y, reached: false, event: dispatchEvent, timer: 0 };
     queue.push(entry);
     queueMicrotask(() => {
         if (entry.reached) {
@@ -5027,6 +5263,7 @@ function syncHoverLink(h) {
 // Readies the browser's own menu for a right-click at (x, y), unless Rune's takes it. True when
 // the browser's will open.
 function armMenu(h, x, y, browser) {
+    const document = handleDoc(h);
     disarmMenu(h);
     if (h.secondary === 'primary') { h.secondary = ''; h.menu = 'rune'; return false; }
     const claim = h.secondary === 'app_field'
@@ -5060,7 +5297,7 @@ function armMenu(h, x, y, browser) {
         h.pick.style.cssText = `position:fixed;left:${x - 4}px;top:${y - 4}px;width:8px;height:8px;overflow:hidden;white-space:pre;color:transparent;forced-color-adjust:none;z-index:2;user-select:text;-webkit-user-select:text;`;
         const range = document.createRange();
         range.selectNodeContents(h.pick);
-        const selection = getSelection();
+        const selection = selectionOf(h);
         selection.removeAllRanges();
         selection.addRange(range);
         flushLayout(h.pick);
@@ -5095,7 +5332,7 @@ function disarmMenu(h) {
         h.armed = null;
     }
     if (h.pick?.textContent) {
-        const selection = getSelection();
+        const selection = selectionOf(h);
         if (selection.anchorNode && h.pick.contains(selection.anchorNode)) selection.removeAllRanges();
         h.pick.textContent = '';
         h.pick.style.left = '-10000px';
@@ -5113,7 +5350,11 @@ function webLink(url) {
     return url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:');
 }
 
-// Matches Rust's `open_url::check_href`: allows http:, https:, mailto:, or a relative
+function inPlaceSchemeLink(url) {
+    return url.startsWith('tel:') || url.startsWith('sms:');
+}
+
+// Matches Rust's `open_url::check_href`: allows http:, https:, mailto:, tel:, sms:, or a relative
 // path/query/fragment that isn't scheme-relative (`//`).
 function safeHref(url) {
     if (typeof url !== 'string') return null;
@@ -5141,6 +5382,13 @@ function safeHref(url) {
     }
     if (scheme === 'mailto') {
         if (!rest || rest.startsWith('//') || /[\[\]]/.test(rest)) return null;
+        return `${scheme}:${rest}`;
+    }
+    if (scheme === 'tel' || scheme === 'sms') {
+        if (!rest || rest.startsWith('//') || /[\[\]]/.test(rest)) return null;
+        const q = scheme === 'sms' ? rest.indexOf('?') : -1;
+        const target = q === -1 ? rest : rest.slice(0, q);
+        if (/[*#]|%2[aA3]/.test(target)) return null;
         return `${scheme}:${rest}`;
     }
     return null;
@@ -5174,6 +5422,7 @@ function firstItem(el) {
 }
 
 function runs(h, el, item) {
+    const document = handleDoc(h);
     const calRuns = [];
     const isCtrl = item.k === 'button' || item.k === 'link' || item.k === 'textbox';
     const baseFs = item.s > 0 ? item.s : 14;
@@ -5208,14 +5457,17 @@ function runs(h, el, item) {
             }
         }
         const posCss = pos ? (posLs !== null ? `${posBefore}${posLs}${posAfter}` : posBefore) : '';
+        const mkTag = run.mk ? 'mark' : 'span';
+        const mkCss = run.mk ? 'background:transparent;color:transparent;' : '';
         const appendPlain = () => {
             if (pos) {
-                const span = document.createElement('span');
+                const span = document.createElement(mkTag);
                 span.textContent = run.t;
                 if (run.lg !== undefined) span.setAttribute('lang', run.lg);
-                span.style.cssText = `${posCss}color:transparent;`;
+                const tail = run.mk ? mkCss : 'color:transparent;';
+                span.style.cssText = `${posCss}${tail}`;
                 if (posLs !== null) {
-                    calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}color:transparent;`, ls: posLs });
+                    calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}${tail}`, ls: posLs });
                 }
                 target.append(span);
             } else if (run.tw > 0 || run.sw > 0) {
@@ -5231,30 +5483,31 @@ function runs(h, el, item) {
                     }
                 }
                 if (body || !trail) {
-                    const span = document.createElement('span');
+                    const span = document.createElement(mkTag);
                     span.textContent = body;
                     if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                     if (run.tw > 0) {
                         const ls = calibrateLetterSpacing(h, body, baseFs, item.f, run.tw);
-                        const before = 'display:inline;letter-spacing:';
+                        const before = `display:inline;${mkCss}letter-spacing:`;
                         const after = sw > 0 && !trail ? `px;padding-right:${sw}px;` : 'px;';
                         span.style.cssText = `${before}${ls}${after}`;
                         calRuns.push({ node: span, text: body, fs: baseFs, font: item.f, targetW: run.tw, before, after, ls });
                     } else {
-                        span.style.cssText = `display:inline;padding-right:${sw}px;`;
+                        span.style.cssText = `display:inline;${mkCss}padding-right:${sw}px;`;
                     }
                     target.append(span);
                 }
                 if (trail) {
-                    const pad = document.createElement('span');
+                    const pad = document.createElement(mkTag);
                     pad.textContent = trail;
-                    pad.style.cssText = `display:inline;padding-right:${sw}px;`;
+                    pad.style.cssText = `display:inline;${mkCss}padding-right:${sw}px;`;
                     target.append(pad);
                 }
-            } else if (run.lg !== undefined) {
-                const span = document.createElement('span');
+            } else if (run.mk || run.lg !== undefined) {
+                const span = document.createElement(mkTag);
                 span.textContent = run.t;
-                span.setAttribute('lang', run.lg);
+                if (run.lg !== undefined) span.setAttribute('lang', run.lg);
+                if (run.mk) span.style.cssText = mkCss;
                 target.append(span);
             } else {
                 target.append(document.createTextNode(run.t));
@@ -5265,7 +5518,14 @@ function runs(h, el, item) {
         if (!href && !hasAction) { appendPlain(); continue; }
         const a = document.createElement('a');
         if (h.preserveHostFocus && !h.page) a.tabIndex = -1;
-        a.textContent = run.t;
+        if (run.mk) {
+            const mk = document.createElement('mark');
+            mk.textContent = run.t;
+            mk.style.cssText = mkCss;
+            a.append(mk);
+        } else {
+            a.textContent = run.t;
+        }
         if (run.d) a.setAttribute('aria-description', run.d);
         if (run.lg !== undefined) a.setAttribute('lang', run.lg);
         const linkTail = `color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
@@ -5280,6 +5540,8 @@ function runs(h, el, item) {
             a.href = href;
             a.target = '_blank';
             a.rel = 'noopener noreferrer';
+        } else if (href && inPlaceSchemeLink(href)) {
+            a.href = href;
         } else if (href && href !== '#') {
             a.href = href;
             a.addEventListener('click', ev => {
@@ -5367,6 +5629,7 @@ function itemStyle(h, item, origin) {
 // Wraps an app-mode scroll container's children in a translated content layer so scroll settle
 // updates one transform instead of rewriting `style.cssText` on every staying child.
 function syncScrollContent(el, sc, listTag = null) {
+    const document = ownerDoc(el);
     if (sc) {
         const wantTag = listTag || 'div';
         let wrap = el._scrollContent;
@@ -5406,6 +5669,7 @@ function needsListSeparatorWrap(parentEl, el) {
 }
 
 function placeA11yChild(h, parentEl, el, cursor, cursors) {
+    const document = handleDoc(h);
     let node = el;
     let oldWrap = null;
     if (needsListSeparatorWrap(parentEl, el)) {
@@ -5498,6 +5762,7 @@ function dropA11yCalibrated(h, el) {
 }
 
 function ensureA11yNode(h, item, tag, key, opts = null) {
+    const document = handleDoc(h);
     const cursors = opts?.cursors ?? null;
     const pendingReplace = opts?.pendingReplace ?? null;
     const keepKeys = opts?.keepKeys ?? null;
@@ -5601,7 +5866,9 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
             el.addEventListener('blur', ev => {
-                if (h.disposed || h.syncing || h.key !== el._a11yPath) return;
+                if (h.disposed || h.syncing) return;
+                if (!ownsFocusTarget(h, blurTarget(h, ev, el))) h.clearMods?.();
+                if (h.key !== el._a11yPath) return;
                 if (ev?.relatedTarget?.hasAttribute?.('data-rune-clipboard')) return;
                 if (ev?.relatedTarget?._autoTextbox || ev?.relatedTarget === h.canvas) return;
                 h.send({ kind: 'field_blur', key: el._a11yPath });
@@ -5738,7 +6005,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     syncScrollContent(el, item.k === 'group' ? item.sc : null, listTag);
     const semEl = listTag ? el._scrollContent : el;
     const semTag = listTag || tag;
-    if (item.i) semEl.id = item.i; else semEl.removeAttribute('id');
+    if (item.i) { semEl.id = item.i; delete semEl._autoFocusId; } else if (semEl._autoFocusId && h.focusMirrorEl === semEl) { semEl.id = semEl._autoFocusId; } else { delete semEl._autoFocusId; semEl.removeAttribute('id'); }
     if (listTag && el.getAttribute('id') !== null) el.removeAttribute('id');
     if (semTag === 'main' || item.o === 'main') {
         if (item.i) {
@@ -5894,7 +6161,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         if (href) {
             el.href = href;
             el._hashTarget = href.startsWith('#') && href.length > 1 ? href.slice(1) : '';
-            el._sameTabLink = !webLink(href) && (!h.page || !href.startsWith('#'));
+            el._sameTabLink = !webLink(href) && !inPlaceSchemeLink(href) && (!h.page || !href.startsWith('#'));
             if (el.getAttribute('role') === 'link') el.removeAttribute('role');
             if (!h.page && webLink(href)) { el.target = '_blank'; el.rel = 'noopener noreferrer'; }
             else { el.removeAttribute('target'); el.removeAttribute('rel'); }
@@ -5931,8 +6198,9 @@ function applyA11yItem(h, el, item, tag, origin) {
             if (el.type !== wantType) el.type = wantType;
         }
         el.readOnly = !!item.ro;
-        if (item.ph) {
-            if (el.getAttribute('placeholder') !== item.ph) el.setAttribute('placeholder', item.ph);
+        const autoPh = item.ph ?? item.iph;
+        if (autoPh) {
+            if (el.getAttribute('placeholder') !== autoPh) el.setAttribute('placeholder', autoPh);
         } else if (el.getAttribute('placeholder') !== null) {
             el.removeAttribute('placeholder');
         }
@@ -6128,6 +6396,7 @@ function syncA11yPatch(h, patch) {
     if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
+    resyncMirrorFocus(h);
 }
 
 function syncAutoTextboxHandoff(h) {
@@ -6153,11 +6422,27 @@ function syncAutoTextboxHandoff(h) {
     }
 }
 
+function markA11yFlushed(h) {
+    if (h.a11yFlushed) return;
+    h.a11yFlushed = true;
+    if (h.staticReady && !h.swapped) dropStatic(h);
+}
+
+// Holds `[data-rune-static]` in place after `runepresent` until the first `syncA11y` flush (or
+// until released with `hold = false`), so split-chunk mirror builds never leave a gap with neither
+// the static export nor the live mirror in the accessibility tree.
+export function holdStaticForA11y(h, hold) {
+    if (h.disposed) return;
+    h.holdStaticForA11y = !!hold;
+    if (!h.holdStaticForA11y && h.staticReady && !h.swapped) dropStatic(h);
+}
+
 export function syncA11y(h, json) {
     if (h.disposed) return;
     const payload = JSON.parse(json);
     if (payload && !Array.isArray(payload) && payload.p === 1) {
         syncA11yPatch(h, payload);
+        markA11yFlushed(h);
         return;
     }
     const items = payload;
@@ -6199,6 +6484,8 @@ export function syncA11y(h, json) {
     if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
+    resyncMirrorFocus(h);
+    markA11yFlushed(h);
 }
 
 // An app's focus (`Runtime::web_a11y_focus`), for a reader: the browser's own focus stays on the
@@ -6231,11 +6518,12 @@ function textPointAt(root, offset) {
 }
 
 function syncMirrorSelection(h, sel) {
-    if (h.key || typeof getSelection !== 'function') return;
+    const document = handleDoc(h);
+    if (h.key || !hasSelectionApi(h)) return;
     const anchorEl = h.a11yByPath.get(sel.ap);
     const focusEl = h.a11yByPath.get(sel.fp);
     if (!anchorEl || !focusEl) return;
-    const selection = getSelection();
+    const selection = selectionOf(h);
     if (!selection) return;
     const a = textPointAt(anchorEl, sel.a);
     const f = textPointAt(focusEl, sel.f);
@@ -6253,11 +6541,11 @@ function syncMirrorSelection(h, sel) {
 }
 
 function clearMirrorSelection(h) {
-    if (!h.mirrorSel || h.key || typeof getSelection !== 'function') {
+    if (!h.mirrorSel || h.key || !hasSelectionApi(h)) {
         h.mirrorSel = false;
         return;
     }
-    const selection = getSelection();
+    const selection = selectionOf(h);
     if (selection?.anchorNode && h.a11y.contains(selection.anchorNode)) {
         selection.removeAllRanges();
     }
@@ -6329,6 +6617,75 @@ function syncFocusOwnership(h, owner) {
         if (target !== owner) setOwnsToken(target, id, false);
     }
     if (owner) setOwnsToken(owner, id, true);
+}
+
+function isVisibleInA11yMirror(h, el) {
+    if (!el || !h.a11y || el === h.a11y) return false;
+    let cur = el;
+    while (cur && cur !== h.a11y) {
+        if (cur.getAttribute?.('aria-hidden') === 'true' || cur.hasAttribute?.('inert')) return false;
+        cur = cur.parentNode ?? cur.parentElement ?? null;
+    }
+    return cur === h.a11y;
+}
+
+function resolveMirrorFocusTarget(h, f, fieldOwns) {
+    if (fieldOwns || !f || typeof f.p !== 'string' || !f.p || f.sec || f.sel || f.o === 'textbox') {
+        return null;
+    }
+    const raw = h.a11yByPath.get(f.p);
+    if (!raw || raw._a11yAction) return null;
+    const target = raw._scrollContent || raw;
+    return isVisibleInA11yMirror(h, target) ? target : null;
+}
+
+function setMirrorFocusOwnership(h, active) {
+    if (!h.a11y) return;
+    if (active) {
+        if (!h.a11y.id) h.a11y.id = `rune-a11y-${h.instanceId}`;
+        setOwnsToken(h.canvas, h.a11y.id, true);
+    } else if (h.a11y.id) {
+        setOwnsToken(h.canvas, h.a11y.id, false);
+    }
+}
+
+function clearMirrorFocusTarget(h) {
+    const prev = h.focusMirrorEl;
+    if (prev) {
+        h.focusMirrorEl = null;
+        if (prev._autoFocusId && prev.id === prev._autoFocusId) {
+            prev.removeAttribute('id');
+        }
+        delete prev._autoFocusId;
+    }
+    setMirrorFocusOwnership(h, false);
+}
+
+function patchMirrorFocusRect(h, el, rect) {
+    if (!el || el.parentNode !== h.a11y || !Array.isArray(rect) || rect.length < 4) return;
+    const [rawX, rawY, rawW, rawH] = rect;
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawW) || !Number.isFinite(rawH)) return;
+    el.style.left = `${round1(rawX)}px`;
+    el.style.top = `${round1(rawY)}px`;
+    el.style.width = `${rawW > 0 ? round1(rawW) : 0}px`;
+    el.style.height = `${rawH > 0 ? round1(rawH) : 0}px`;
+    el._css = '';
+}
+
+function resyncMirrorFocus(h) {
+    if (!h.focusActive || !h.focusLastJson || !h.focusLastPath || h.focusOwner !== h.canvas) return;
+    const current = h.focusMirrorEl;
+    const mapped = h.a11yByPath.get(h.focusLastPath);
+    if (current) {
+        const stillSame = mapped === current || mapped?._scrollContent === current;
+        if (!stillSame || !isVisibleInA11yMirror(h, current)) {
+            focusA11y(h, h.focusLastJson);
+        } else if (current.id && h.canvas.getAttribute('aria-activedescendant') !== current.id) {
+            h.canvas.setAttribute('aria-activedescendant', current.id);
+        }
+    } else if (mapped) {
+        focusA11y(h, h.focusLastJson);
+    }
 }
 
 function focusSemanticSignature(f) {
@@ -6403,6 +6760,7 @@ function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.
 }
 
 export function focusA11y(h, json) {
+    const document = handleDoc(h);
     if (h.disposed || h.page) return;
     const f = json ? JSON.parse(json) : null;
     if (f && Array.isArray(f.fl)) applyFieldLabelDefaults(h, f.fl);
@@ -6462,10 +6820,13 @@ export function focusA11y(h, json) {
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
         syncFocusOwnership(h, null);
+        clearMirrorFocusTarget(h);
         h.focusActive = false;
         h.focusSemSig = '';
         h.focusOwner = null;
         h.focusFieldKey = '';
+        h.focusLastJson = null;
+        h.focusLastPath = '';
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         syncFieldA11y(h, h.textarea, null, h.textInputLabel);
@@ -6482,10 +6843,13 @@ export function focusA11y(h, json) {
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
         syncFocusOwnership(h, null);
+        clearMirrorFocusTarget(h);
         h.focusActive = false;
         h.focusSemSig = '';
         h.focusOwner = null;
         h.focusFieldKey = '';
+        h.focusLastJson = null;
+        h.focusLastPath = '';
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
@@ -6510,11 +6874,15 @@ export function focusA11y(h, json) {
     const owner = fieldOwns ? activeText : h.canvas;
     const focusFieldKey = fieldOwns ? (h.key || '') : '';
     const nextSemSig = focusSemanticSignature(f);
-    if (h.focusActive && h.focusSemSig === nextSemSig && h.focusOwner === owner && h.focusFieldKey === focusFieldKey) {
-        // Geometry-only movement (scroll, zoom, resize, live_offset): reposition the active proxy
+    const mirrorEl = resolveMirrorFocusTarget(h, f, fieldOwns);
+    h.focusLastJson = json;
+    h.focusLastPath = !fieldOwns && typeof f.p === 'string' ? f.p : '';
+    if (h.focusActive && h.focusSemSig === nextSemSig && h.focusOwner === owner && h.focusFieldKey === focusFieldKey && h.focusMirrorEl === mirrorEl) {
+        // Geometry-only movement (scroll, zoom, resize, live_offset): reposition the active target
         // in place without flipping focusTurn or rewriting aria-activedescendant so AT does not
         // re-announce the same focused control.
-        setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
+        if (mirrorEl) patchMirrorFocusRect(h, mirrorEl, f.r);
+        else setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
         return;
     }
     const inactiveText = activeText === h.input ? h.textarea : h.input;
@@ -6542,6 +6910,30 @@ export function focusA11y(h, json) {
             testId: f.fti || undefined,
         });
     }
+    if (mirrorEl) {
+        if (h.focusMirrorEl && h.focusMirrorEl !== mirrorEl) clearMirrorFocusTarget(h);
+        syncFocusWrappers(h, null);
+        for (const p of h.focusProxies) clearFocusProxy(p);
+        if (!mirrorEl.id) {
+            const autoId = `rune-a11y-node-${h.instanceId}-${++h.a11yAutoId}`;
+            mirrorEl.id = autoId;
+            mirrorEl._autoFocusId = autoId;
+        }
+        patchMirrorFocusRect(h, mirrorEl, f.r);
+        clearMirrorSelection(h);
+        inactiveText.removeAttribute('aria-activedescendant');
+        activeText.removeAttribute('aria-activedescendant');
+        syncFocusOwnership(h, null);
+        setMirrorFocusOwnership(h, true);
+        h.canvas.setAttribute('aria-activedescendant', mirrorEl.id);
+        h.focusMirrorEl = mirrorEl;
+        h.focusActive = true;
+        h.focusSemSig = nextSemSig;
+        h.focusOwner = owner;
+        h.focusFieldKey = focusFieldKey;
+        return;
+    }
+    clearMirrorFocusTarget(h);
     syncFocusWrappers(h, f);
     clearFocusProxy(h.focusProxies[h.focusTurn]);
     h.focusTurn ^= 1;
@@ -6625,7 +7017,7 @@ function attachLiveRegion(el, a11y) {
 }
 
 function createLiveRegion(kind, a11y) {
-    const el = document.createElement('div');
+    const el = ownerDoc(a11y).createElement('div');
     el.setAttribute('aria-live', kind);
     el.setAttribute('aria-atomic', 'true');
     el.setAttribute('aria-relevant', 'additions text');
@@ -6664,7 +7056,8 @@ export function announceA11y(h, text, assertive) {
     el._liveScheduled = true;
     const seq = (el._liveSeq = (el._liveSeq || 0) + 1);
     el.textContent = '';
-    el._liveRaf = requestAnimationFrame(() => {
+    const liveRafHost = rafHostOf(handleWin(h));
+    el._liveRaf = liveRafHost.requestAnimationFrame(() => {
         el._liveScheduled = false;
         el._liveRaf = 0;
         if (h.disposed || el._liveSeq !== seq) return;
@@ -6820,6 +7213,7 @@ export function performanceNow() {
 
 // Cancels any pending touch-hold confirmation frames or trailing macrotask.
 function ensureTouchHandles(h) {
+    const document = handleDoc(h);
     if (h.touchHandles) return h.touchHandles;
     const root = document.createElement('div');
     root.setAttribute('data-rune-touch-handles', '');
@@ -7009,11 +7403,13 @@ export function scheduleTouchHoldConfirm(h, attempt) {
         }
     };
     const armRaf = (cb) => {
-        const rafFn = globalThis.requestAnimationFrame;
+        const host = rafHostOf(handleWin(h));
+        const rafFn = host.requestAnimationFrame;
         if (typeof rafFn !== 'function') return false;
-        const cancelFn = typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame : null;
+        const rawCancel = typeof host.cancelAnimationFrame === 'function' ? host.cancelAnimationFrame : null;
+        const cancelFn = rawCancel && host !== globalThis ? rawCancel.bind(host) : rawCancel;
         let fired = false;
-        const id = rafFn.call(globalThis, () => { fired = true; cb(); });
+        const id = rafFn.call(host, () => { fired = true; cb(); });
         if (isCancelled()) cancelCaptured(id, cancelFn);
         else if (!fired) { token.cancelRaf = cancelFn; token.raf = id; }
         return true;
@@ -7075,8 +7471,11 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
     const idleTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
         ? timeoutMs
         : A11Y_IDLE_MIN_FALLBACK_MS;
-    const ricFn = typeof globalThis.requestIdleCallback === 'function' ? globalThis.requestIdleCallback : null;
-    const cancelIdle = ricFn && typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
+    const win = handleWin(h);
+    const ricHost = typeof win?.requestIdleCallback === 'function' ? win : globalThis;
+    const ricFn = typeof ricHost.requestIdleCallback === 'function' ? ricHost.requestIdleCallback : null;
+    const rawCancelIdle = ricFn && typeof ricHost.cancelIdleCallback === 'function' ? ricHost.cancelIdleCallback : null;
+    const cancelIdle = rawCancelIdle && ricHost !== globalThis ? rawCancelIdle.bind(ricHost) : rawCancelIdle;
     if (ricFn) {
         const backstopMs = Math.max(idleTimeoutMs + A11Y_IDLE_BACKSTOP_GRACE_MS, A11Y_IDLE_MIN_FALLBACK_MS);
         const setFn = globalThis.setTimeout;
@@ -7085,7 +7484,7 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
         if (h.a11yIdle !== entry) { cancelCaptured(timerId, cancelTimer); return; }
         entry.timerId = timerId;
         entry.cancelTimer = cancelTimer;
-        const idleId = ricFn.call(globalThis, due, { timeout: idleTimeoutMs });
+        const idleId = ricFn.call(ricHost, due, { timeout: idleTimeoutMs });
         if (h.a11yIdle !== entry) { cancelCaptured(idleId, cancelIdle); return; }
         entry.idleId = idleId;
         entry.cancelIdle = cancelIdle;
@@ -7120,6 +7519,31 @@ export function scheduleA11y(h, attempt = 0, delayMs = 150) {
     entry.cancel = cancelFn;
 }
 
+// Until the first frame presents, keep a page's canvas overlapping the viewport so
+// IntersectionObserver does not leave it stuck occluded while `sync_band` waits for a frame.
+function keepPageCanvasInView(h) {
+    if (!h.page || h.presented || h.disposed) return;
+    const win = handleWin(h);
+    const y = win?.scrollY;
+    const viewH = win?.innerHeight ?? globalThis.innerHeight;
+    if (!Number.isFinite(y) || !Number.isFinite(viewH) || viewH <= 0) return;
+    const r = h.canvas.getBoundingClientRect?.();
+    if (!r || !(r.bottom > r.top)) return;
+    const top = Math.max(0, y);
+    if (r.bottom <= 0 || r.top >= viewH) {
+        h.canvas.style.transform = `translate3d(0,${top}px,0)`;
+    }
+    // Before `syncPage` sizes the `overflow: clip` band wrapper (or when the static export is
+    // taller than the initial layout), keep it covering the scrolled viewport so it does not clip
+    // the canvas out of IntersectionObserver.
+    if (h.band && top > 0 && h.pageHeight <= top) {
+        const docH = handleDoc(h)?.documentElement?.scrollHeight;
+        const targetH = Number.isFinite(docH) && docH > top ? docH : top + viewH;
+        const curH = parseFloat(h.band.style.height) || 0;
+        if (targetH > curH) h.band.style.height = `${targetH}px`;
+    }
+}
+
 // A page's height and whether a Rune control has the keyboard (scroll keys are the page's
 // when none has).
 export function syncPage(h, height, focused) {
@@ -7133,10 +7557,12 @@ export function syncPage(h, height, focused) {
     // The clipper is as tall as the page, so the band's overscan past the document's end is
     // clipped instead of making the page scrollable past its foot.
     if (h.band && h.band.style.height !== `${height}px`) h.band.style.height = `${height}px`;
+    if (h.page && !h.presented) keepPageCanvasInView(h);
     if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
 }
 
 function ensureWebImagesLayer(h) {
+    const document = handleDoc(h);
     if (h.webImages) return h.webImages;
     const layer = document.createElement('div');
     layer.setAttribute('data-rune-web-images', '');
@@ -7164,6 +7590,7 @@ function ensureWebImagesLayer(h) {
 // Synchronizes display-only cross-origin `<img>` elements (`El::web_image`, `El::web_image_fit`)
 // with Rune's per-frame layout and nested clips without setting `crossOrigin` or reading pixels.
 export function syncWebImages(h, json) {
+    const document = handleDoc(h);
     if (h.disposed) return;
     const items = json ? JSON.parse(json) : [];
     if (!items.length) {
@@ -7263,6 +7690,143 @@ const NV_FLAG_CLIP_PATH_CHANGED = 8;
 const NV_FLAG_HIDE = 16;
 const NV_FLAG_UNDER = 32;
 const NATIVE_VIEW_FOCUSABLE_TAGS = new Set(['IFRAME', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
+const NATIVE_VIEW_IGNORED_KEYS = new Set(['Process', 'Dead', 'Unidentified', 'Shift', 'Control', 'Alt', 'Meta', 'AltGraph']);
+const activeNativeViewBridges = new Set();
+const nativeViewCanvasBridges = new WeakMap();
+// Maps `data-rune-slot` name -> ordered list of `{ h, slot }` currently mounted (last wins).
+const namedNativeViewSlots = new Map();
+let installedSlotLookup = null;
+
+function lookupNativeViewSlot(name) {
+    if (typeof name !== 'string' || name.length === 0) return null;
+    const list = namedNativeViewSlots.get(name);
+    if (!list || list.length === 0) return null;
+    return list[list.length - 1].slot.containerEl ?? null;
+}
+
+function ensureGlobalSlotLookup() {
+    if (!installedSlotLookup) installedSlotLookup = lookupNativeViewSlot;
+    try {
+        if (!globalThis.rune || typeof globalThis.rune !== 'object') {
+            globalThis.rune = {};
+        }
+        globalThis.rune.slot = installedSlotLookup;
+    } catch {}
+}
+
+function cleanupGlobalSlotLookupIfEmpty() {
+    if (activeNativeViewBridges.size !== 0 || namedNativeViewSlots.size !== 0 || !installedSlotLookup) return;
+    try {
+        if (globalThis.rune && globalThis.rune.slot === installedSlotLookup) {
+            delete globalThis.rune.slot;
+        }
+    } catch {}
+    installedSlotLookup = null;
+}
+
+function registerNativeViewBridge(h) {
+    activeNativeViewBridges.add(h);
+    if (h.canvas && (typeof h.canvas === 'object' || typeof h.canvas === 'function')) {
+        nativeViewCanvasBridges.set(h.canvas, h);
+    }
+    ensureGlobalSlotLookup();
+}
+
+function unregisterNativeViewBridge(h) {
+    activeNativeViewBridges.delete(h);
+    if (h.canvas && nativeViewCanvasBridges.get(h.canvas) === h) {
+        nativeViewCanvasBridges.delete(h.canvas);
+    }
+    cleanupGlobalSlotLookupIfEmpty();
+}
+
+function dispatchNativeViewSlotEvent(h, type, name) {
+    if (!name) return;
+    let target = h.canvas;
+    if (target && target.isConnected === false && h.nvSlotHost && h.nvSlotHost.isConnected !== false) {
+        target = h.nvSlotHost;
+    }
+    if (!target || typeof target.dispatchEvent !== 'function') return;
+    const EventCtor = target.ownerDocument?.defaultView?.CustomEvent ?? globalThis.CustomEvent;
+    if (typeof EventCtor !== 'function') return;
+    try {
+        const event = new EventCtor(type, { detail: { name }, bubbles: true, composed: true });
+        target.dispatchEvent(event);
+    } catch (err) {
+        globalThis.console?.error?.(err);
+    }
+}
+
+function unmountNamedNativeViewSlot(h, slot, pendingEvents) {
+    const name = slot.mountedName;
+    if (!name) return pendingEvents;
+    slot.mountedName = null;
+    const list = namedNativeViewSlots.get(name);
+    if (list) {
+        const idx = list.findIndex(entry => entry.slot === slot);
+        if (idx !== -1) list.splice(idx, 1);
+        if (list.length === 0) namedNativeViewSlots.delete(name);
+    }
+    const out = pendingEvents ?? [];
+    out.push(['runeslotunmount', name]);
+    return out;
+}
+
+function mountNamedNativeViewSlot(h, slot, pendingEvents) {
+    const raw = slot.containerEl?.getAttribute?.('data-rune-slot');
+    const name = typeof raw === 'string' && raw.length > 0 ? raw : null;
+    if (slot.mountedName === name) return pendingEvents;
+    let out = pendingEvents;
+    if (slot.mountedName) out = unmountNamedNativeViewSlot(h, slot, out);
+    if (!name) return out;
+    ensureGlobalSlotLookup();
+    let list = namedNativeViewSlots.get(name);
+    if (!list) {
+        list = [];
+        namedNativeViewSlots.set(name, list);
+    }
+    list.push({ h, slot });
+    slot.mountedName = name;
+    out = out ?? [];
+    out.push(['runeslotmount', name]);
+    return out;
+}
+
+function flushNativeViewSlotEvents(h, pendingEvents) {
+    if (!pendingEvents) return;
+    for (let i = 0; i < pendingEvents.length; i++) {
+        dispatchNativeViewSlotEvent(h, pendingEvents[i][0], pendingEvents[i][1]);
+    }
+}
+
+function isNativeViewEditableTarget(target, stopAt) {
+    let cur = target?.nodeType === 3 ? (target.parentElement ?? target.parentNode) : target;
+    if (!cur) return false;
+    const tag = cur.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    while (cur && cur !== stopAt) {
+        if (cur.isContentEditable) return true;
+        const ce = cur.getAttribute?.('contenteditable');
+        if (ce !== null && ce !== undefined) return String(ce).toLowerCase() !== 'false';
+        cur = cur.parentElement ?? cur.parentNode;
+    }
+    return false;
+}
+
+// Returns the currently mounted container `<div>` for a named `NativeView` slot, or `null`.
+export function getNativeViewSlot(name) {
+    return lookupNativeViewSlot(name);
+}
+
+// Synchronously detaches hosted native views and fires `runeslotunmount` for `canvas` before an
+// island's owned `<canvas>` is removed from its host container.
+export function detachNativeViewsForCanvas(canvas) {
+    if (!canvas) return;
+    const h = nativeViewCanvasBridges.get(canvas);
+    if (!h) return;
+    h.nvClosed = true;
+    detachNativeViews(h);
+}
 
 function isOwnedNativeViewLayer(h, node) {
     return !!node && ((h.nativeViews && node === h.nativeViews) || (h.nativeViewsUnder && node === h.nativeViewsUnder));
@@ -7414,7 +7978,7 @@ function firstNativeViewFocusable(root, backward = false) {
 function canScrollNativeViewAncestors(target, stopAt, dx, dy) {
     let cur = target;
     while (cur && cur !== stopAt) {
-        const cs = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
+        const cs = computedStyleOf(cur);
         const oy = cs?.overflowY || cur.style?.overflowY || cur.style?.overflow || '';
         const ox = cs?.overflowX || cur.style?.overflowX || cur.style?.overflow || '';
         if (dy !== 0 && (oy === 'auto' || oy === 'scroll') && typeof cur.scrollHeight === 'number' && typeof cur.clientHeight === 'number' && cur.scrollHeight > cur.clientHeight + 1) {
@@ -7451,6 +8015,7 @@ function restoreRuneFocusFromNativeView(h) {
 }
 
 function scheduleNativeViewReclaim(h, targetId, forceIfBody = false) {
+    const document = handleDoc(h);
     const gen = ++h.nvFocusGen;
     queueMicrotask(() => {
         if (h.disposed || h.nvFocusGen !== gen) return;
@@ -7475,6 +8040,7 @@ function scheduleNativeViewReclaim(h, targetId, forceIfBody = false) {
 }
 
 function ensureNativeViewStyle(h) {
+    const document = handleDoc(h);
     const target = shadowParentOf(h.canvas) || canvasStyleRoot(h.canvas);
     if (!h.nativeViewStyle && target) {
         const style = document.createElement('style');
@@ -7497,6 +8063,7 @@ function nativeViewLayerCss(h, zIndex, extra = '') {
 }
 
 function attachNativeViewLayerListeners(h, layer) {
+    const document = handleDoc(h);
     const listenLayer = (name, handler, options) => {
         layer.addEventListener(name, handler, options);
         h.nvListeners.push(() => layer.removeEventListener(name, handler, options));
@@ -7529,47 +8096,76 @@ function attachNativeViewLayerListeners(h, layer) {
         const related = event.relatedTarget;
         if (related && slot && (related === slot.clipEl || slot.clipEl.contains?.(related))) return;
         disarmNativeViewSentinels(h, id);
-        if (related && (ownsBridgeTarget(h, related) || isMenuTarget(h, related))) return;
+        if (ownsFocusTarget(h, related)) return;
+        if (!h.syncing && !ownsFocusTarget(h, blurTarget(h, event, event.target))) h.clearMods?.();
         queueMicrotask(() => {
             if (h.disposed || h.nvEntering || h.nvReclaiming) return;
             const active = activeElementIn(h);
-            if (active && (ownsBridgeTarget(h, active) || isMenuTarget(h, active))) return;
+            if (ownsFocusTarget(h, active)) return;
             if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
             h.send({ kind: 'native_view_focus', event: 'blurred', id });
         });
     });
     listenLayer('keydown', event => {
-        if (h.disposed || event.key !== 'Tab' || event.isComposing || event.keyCode === 229) return;
-        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        if (h.disposed || event.isComposing || event.keyCode === 229) return;
         const id = findNativeViewSlotId(h, event.target);
         if (!id) return;
         const slot = h.nativeViewSlots.get(id);
         if (!slot || !slot.visible || slot.inert || slot.fullyOccluded) return;
-        const boundary = firstNativeViewFocusable(slot.containerEl, !event.shiftKey);
-        if (!boundary) return;
-        const atBoundary = event.target === boundary || event.target === slot.containerEl;
-        if (!atBoundary) return;
-        if (!h.preserveHostFocus) event.preventDefault?.();
-        disarmNativeViewSentinels(h, id);
-        h.tabExiting = false;
-        h.send({ kind: 'native_view_focus', event: 'tabbed_out', id, backward: !!event.shiftKey });
-        if (h.preserveHostFocus) {
-            if (h.tabExiting) {
-                h.tabExiting = false;
-                handOffCanvasTabExit(h, event.target);
-            } else {
-                event.preventDefault?.();
+        if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            const boundary = firstNativeViewFocusable(slot.containerEl, !event.shiftKey);
+            if (!boundary) return;
+            const atBoundary = event.target === boundary || event.target === slot.containerEl;
+            if (!atBoundary) return;
+            if (!h.preserveHostFocus) event.preventDefault?.();
+            disarmNativeViewSentinels(h, id);
+            h.tabExiting = false;
+            h.send({ kind: 'native_view_focus', event: 'tabbed_out', id, backward: !!event.shiftKey });
+            if (h.preserveHostFocus) {
+                if (h.tabExiting) {
+                    h.tabExiting = false;
+                    handOffCanvasTabExit(h, event.target);
+                } else {
+                    event.preventDefault?.();
+                }
             }
+            return;
         }
+        if (event.defaultPrevented) return;
+        if (!slot.clipEl.hasAttribute?.('data-rune-forwards-keys')) return;
+        if (event.target?.hasAttribute?.('data-rune-nv-sentinel')) return;
+        if (typeof event.key !== 'string' || NATIVE_VIEW_IGNORED_KEYS.has(event.key)) return;
+        if (!h.mediaKeys && MEDIA_KEYS.includes(event.key)) return;
+        h.keyUsed = false;
+        h.tabExiting = false;
+        h.send({
+            kind: 'key',
+            key: event.key,
+            code: event.code ?? '',
+            shift: !!event.shiftKey,
+            ctrl: !!event.ctrlKey,
+            alt: !!event.altKey,
+            meta: !!event.metaKey,
+            repeat: !!event.repeat,
+            native_view: true,
+            editable: isNativeViewEditableTarget(event.target, slot.clipEl),
+        });
+        const used = h.keyUsed;
+        h.keyUsed = false;
+        h.tabExiting = false;
+        if (used) event.preventDefault?.();
     });
     listenLayer('wheel', event => {
         if (h.disposed || h.forwarding || event.defaultPrevented) return;
-        if (canScrollNativeViewAncestors(event.target, layer, event.deltaX ?? 0, event.deltaY ?? 0)) return;
+        const targetEl = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+        const passesScroll = !!(targetEl?.closest?.('[data-rune-passes-scroll]'));
+        if (!passesScroll && canScrollNativeViewAncestors(event.target, layer, event.deltaX ?? 0, event.deltaY ?? 0)) return;
         forwardWheelToCanvas(h, event);
     }, { passive: false });
 }
 
 function ensureNativeViewsLayer(h) {
+    const document = handleDoc(h);
     if (h.nativeViews) return h.nativeViews;
     const layer = document.createElement('div');
     layer.setAttribute('data-rune-native-views', '');
@@ -7595,6 +8191,7 @@ function ensureNativeViewsLayer(h) {
 }
 
 function ensureNativeViewsUnderLayer(h) {
+    const document = handleDoc(h);
     if (h.nativeViewsUnder) return h.nativeViewsUnder;
     const layer = document.createElement('div');
     layer.setAttribute('data-rune-native-views-under', '');
@@ -7620,7 +8217,7 @@ function ensureNativeViewsUnderLayer(h) {
     // container's own background and never slips behind surrounding host-page layers.
     const isoTarget = shadow ? shadow.host : parent;
     if (isoTarget && isoTarget.style && isoTarget.nodeType !== 11 && !h.nvIsoHost) {
-        const computed = typeof getComputedStyle === 'function' ? getComputedStyle(isoTarget) : null;
+        const computed = computedStyleOf(isoTarget);
         if (!computed || computed.isolation !== 'isolate') {
             h.nvIsoHost = isoTarget;
             h.nvIsoBefore = isoTarget.style.isolation ?? '';
@@ -7635,6 +8232,7 @@ function ensureNativeViewsUnderLayer(h) {
 }
 
 function ensureNativeViewsShield(h) {
+    const document = handleDoc(h);
     if (h.nativeViewsShield) return h.nativeViewsShield;
     const shield = document.createElement('div');
     shield.setAttribute('data-rune-native-views-shield', '');
@@ -7773,12 +8371,15 @@ function applyNativeViewsShield(h, clipPath) {
 // Attaches a Rust-owned `NativeView` slot's `(clipEl, containerEl)` pair into the canvas-aligned
 // `[data-rune-native-views]` overlay layer with Tab boundary sentinels.
 export function attachNativeView(h, id, clipEl, containerEl, under = false) {
-    if (h.disposed || !clipEl || !containerEl) return;
+    const document = handleDoc(h);
+    if (h.disposed || h.nvClosed || !clipEl || !containerEl) return;
     const key = String(id);
     const isUnder = !!under;
     const layer = isUnder ? ensureNativeViewsUnderLayer(h) : ensureNativeViewsLayer(h);
     const existing = h.nativeViewSlots.get(key);
+    let pendingSlotEvents = null;
     if (existing) {
+        pendingSlotEvents = unmountNamedNativeViewSlot(h, existing, pendingSlotEvents);
         existing.startSentinel.remove();
         existing.endSentinel.remove();
     }
@@ -7811,6 +8412,7 @@ export function attachNativeView(h, id, clipEl, containerEl, under = false) {
         inert: true,
         fullyOccluded: false,
         under: isUnder,
+        mountedName: null,
         cur: {
             display: 'none',
             vis: '',
@@ -7829,17 +8431,20 @@ export function attachNativeView(h, id, clipEl, containerEl, under = false) {
             r: '',
         },
     });
+    flushNativeViewSlotEvents(h, pendingSlotEvents);
 }
 
 // Synchronizes changed and hidden `El::native_view` DOM wrappers from a flat stride-14 `f64`
 // buffer (plus NUL-delimited changed `clip-path` strings) without reparenting live iframes or
 // rewriting `style.cssText`.
 export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChanged = false, shieldClipPath = '') {
-    if (h.disposed) return;
+    if (h.disposed || h.nvClosed) return;
+    let pendingSlotEvents = null;
     if (prune) {
         for (const [id, slot] of h.nativeViewSlots) {
             if (!isOwnedNativeViewLayer(h, slot.clipEl.parentElement)) {
                 if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
+                pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
                 h.nativeViewSlots.delete(id);
             }
         }
@@ -7847,11 +8452,13 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
     const len = updates ? updates.length : 0;
     if (len < NV_UPDATE_STRIDE || (!h.nativeViews && !h.nativeViewsUnder)) {
         if (shieldChanged) applyNativeViewsShield(h, shieldClipPath);
+        flushNativeViewSlotEvents(h, pendingSlotEvents);
         return;
     }
+    const winDpr = handleWin(h)?.devicePixelRatio ?? globalThis.devicePixelRatio;
     const s = (scale > 0 && Number.isFinite(scale))
         ? scale
-        : (globalThis.devicePixelRatio > 0 ? globalThis.devicePixelRatio : 1);
+        : (winDpr > 0 ? winDpr : 1);
     const snap = v => (Math.round(v * s) / s) || 0;
     const cpStr = clipPaths || '';
     let clipCursor = 0;
@@ -7880,6 +8487,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         if (!slot) continue;
         if (!isOwnedNativeViewLayer(h, slot.clipEl.parentElement)) {
             if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
+            pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
             h.nativeViewSlots.delete(id);
             continue;
         }
@@ -7897,6 +8505,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
                 slot.inert = true;
                 slot.fullyOccluded = false;
             }
+            pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
             continue;
         }
 
@@ -7967,6 +8576,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         slot.visible = true;
         slot.inert = inert;
         slot.fullyOccluded = occ;
+        pendingSlotEvents = mountNamedNativeViewSlot(h, slot, pendingSlotEvents);
     }
     if (shieldChanged) applyNativeViewsShield(h, shieldClipPath);
     else if (h.nvShieldActive && h.nativeViewsShield) {
@@ -7974,6 +8584,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         if (h.nativeViewsShield.style.cursor !== cursor) h.nativeViewsShield.style.cursor = cursor;
     }
     if (needsReclaim) scheduleNativeViewReclaim(h, null, true);
+    flushNativeViewSlotEvents(h, pendingSlotEvents);
 }
 
 // Executes a deferred Rune -> DOM focus command (`enter` or `reclaim`) on the next microtask.
@@ -8035,7 +8646,9 @@ export function detachNativeViews(h) {
     h.nativeViewFocusedId = null;
     for (const off of h.nvListeners) off();
     h.nvListeners.length = 0;
+    let pendingSlotEvents = null;
     for (const slot of h.nativeViewSlots.values()) {
+        pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
         slot.startSentinel.remove();
         slot.endSentinel.remove();
         if (isOwnedNativeViewLayer(h, slot.clipEl.parentElement)) slot.clipEl.remove();
@@ -8060,6 +8673,7 @@ export function detachNativeViews(h) {
     }
     h.nativeViewStyle?.remove();
     h.nativeViewStyle = null;
+    flushNativeViewSlotEvents(h, pendingSlotEvents);
 }
 
 // Detects how this browser represents `Element.scrollLeft` on a `direction: rtl` container:
@@ -8098,7 +8712,7 @@ function detectRtlScrollType() {
 function isRtl(el) {
     if (el.dir === 'rtl') return true;
     if (el.dir === 'ltr') return false;
-    return getComputedStyle(el).direction === 'rtl';
+    return computedStyleOf(el)?.direction === 'rtl';
 }
 
 // Normalizes `el.scrollLeft` into Rune's logical horizontal scroll offset (0 at the inline-start
@@ -8149,9 +8763,20 @@ export function syncScrollX(h, path, x, rtl) {
 export function presented(h) {
     if (h.disposed || h.presented) return;
     h.presented = true;
-    h.canvas.dispatchEvent(new CustomEvent('runepresent', { bubbles: true }));
-    const raf = globalThis.requestAnimationFrame;
-    if (typeof raf === 'function') raf(() => raf(() => { if (!h.disposed) dropStatic(h); }));
+    if (h.page && h.band && h.pageHeight > 0 && h.band.style.height !== `${h.pageHeight}px`) {
+        h.band.style.height = `${h.pageHeight}px`;
+    }
+    const win = handleWin(h);
+    const EventCtor = win?.CustomEvent ?? globalThis.CustomEvent;
+    if (typeof EventCtor === 'function') {
+        h.canvas.dispatchEvent(new EventCtor('runepresent', { bubbles: true }));
+    }
+    const rafHost = rafHostOf(win);
+    if (typeof rafHost.requestAnimationFrame === 'function') rafHost.requestAnimationFrame(() => rafHost.requestAnimationFrame(() => {
+        if (h.disposed) return;
+        h.staticReady = true;
+        dropStatic(h);
+    }));
 }
 
 // CSSOM `CSS.escape` for `#id` selectors (leading digits, `-<digit>`, lone `-`, etc.).
@@ -8187,8 +8812,20 @@ export function cssEscape(value) {
     return out;
 }
 
+function isPinnedInExport(el, exported) {
+    for (let cur = el; cur; cur = cur.parentElement) {
+        const pos = computedStyleOf(cur)?.position;
+        if (pos === 'sticky' || pos === 'fixed') return true;
+        if (cur === exported) break;
+    }
+    return false;
+}
+
 function dropStatic(h) {
+    const document = handleDoc(h);
+    const window = handleWin(h);
     if (h.disposed || h.swapped) return;
+    if (h.holdStaticForA11y && !h.a11yFlushed) return;
     const parts = [...document.querySelectorAll('[data-rune-static]')];
     const exported = parts.find((el) => el.tagName !== 'STYLE');
     if (!exported) {
@@ -8219,7 +8856,7 @@ function dropStatic(h) {
     if (h.page && window.scrollY > 0) {
         for (const el of exported.querySelectorAll('[id]')) {
             const r = el.getBoundingClientRect();
-            if (r.bottom > 0) { anchor = el.id; offset = r.top; break; }
+            if (r.bottom > 0 && !isPinnedInExport(el, exported)) { anchor = el.id; offset = r.top; break; }
         }
     }
     let focusedId = null;
@@ -8467,6 +9104,7 @@ function settlePickedFiles(offered) {
 }
 
 export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, title = "") {
+    const document = handleDoc(h);
     h.cancelFilePicker?.();
     let filters = [];
     try { filters = JSON.parse(filtersJson || "[]"); } catch { filters = []; }
@@ -8527,10 +9165,9 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
     input.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
     document.body?.append?.(input);
     let settled = false;
-    let focusTimer = 0;
     const cleanup = () => {
-        if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
-        globalThis.window?.removeEventListener?.("focus", onFocus);
+        input.removeEventListener?.("change", onChange);
+        input.removeEventListener?.("cancel", finishCancel);
         input.remove?.();
         if (h.cancelFilePicker === abort) h.cancelFilePicker = null;
     };
@@ -8544,15 +9181,7 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
         cleanup();
         if (!h.disposed) h.send({ kind: "file_dialog", id, cancel: true });
     };
-    const onFocus = () => {
-        if (settled) return;
-        if (focusTimer) clearTimeout(focusTimer);
-        focusTimer = setTimeout(() => {
-            focusTimer = 0;
-            if (!settled && !(input.files?.length)) finishCancel();
-        }, 300);
-    };
-    input.addEventListener("change", () => {
+    const onChange = () => {
         if (settled) return;
         settled = true;
         const list = [...(input.files ?? [])];
@@ -8564,9 +9193,12 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
         const offered = offerPickedFiles(list.map(file => ({ kind: "read", file, name: file.name ?? "" })));
         if (!h.disposed) h.send({ kind: "file_dialog", id, files: offered }, () => settlePickedFiles(offered));
         else settlePickedFiles(offered);
-    });
+    };
+    // Wait for the input's own `change` or `cancel` event (Chrome 113+, Firefox 91+, Safari 16.4+)
+    // instead of a window `focus` timer: focus can return well before `change` arrives while a
+    // dialog fades out, the main thread is busy, or a cloud/network file is being prepared.
+    input.addEventListener("change", onChange);
     input.addEventListener("cancel", finishCancel);
-    globalThis.window?.addEventListener?.("focus", onFocus);
     h.cancelFilePicker = abort;
     try {
         input.click();
@@ -8659,6 +9291,8 @@ export async function writePickedFile(id, bytes) {
     throw new Error("browser <input type=\"file\"> handles are read-only");
 }
 export function destroy(h) {
+    const document = handleDoc(h);
+    const cafHost = cafHostOf(handleWin(h));
     syncKeepAwake(h, false);
     syncInhibitShortcuts(h, false);
     h.cancelFilePicker?.();
@@ -8742,7 +9376,7 @@ export function destroy(h) {
             if (!el) continue;
             el._liveSeq = (el._liveSeq || 0) + 1;
             el._liveScheduled = false;
-            if (el._liveRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(el._liveRaf);
+            if (el._liveRaf && typeof cafHost.cancelAnimationFrame === 'function') cafHost.cancelAnimationFrame(el._liveRaf);
             el._liveRaf = 0;
             if (Array.isArray(el._livePending)) el._livePending.length = 0;
             el.remove();
@@ -8762,10 +9396,13 @@ export function destroy(h) {
         h.a11yStyle = null;
     }
     syncFocusOwnership(h, null);
+    clearMirrorFocusTarget(h);
     h.focusActive = false;
     h.focusSemSig = '';
     h.focusOwner = null;
     h.focusFieldKey = '';
+    h.focusLastJson = null;
+    h.focusLastPath = '';
     if (h.focusProxies) {
         for (const p of h.focusProxies) p.remove();
         h.focusProxies = null;
@@ -8797,6 +9434,7 @@ export function destroy(h) {
         h.docLangFallback = null;
     }
     detachNativeViews(h);
+    unregisterNativeViewBridge(h);
     h.webImageNodes.clear();
     h.webImages?.remove();
     h.webImages = null;

@@ -184,11 +184,11 @@ fn prune_hovered_unmounted_cold(
 }
 
 #[cold] #[inline(never)]
-fn apply_child_exit_transition_cold(scene: &mut Scene, old: &Node, vis: &Visual, is_exiting: bool) {
+fn apply_child_exit_transition_cold(scene: &mut Scene, old: &Node, vis: &Visual, is_exiting: bool, default_transition: Option<Transition>) {
     if let Some(t) = vis.child_exit.as_deref().copied() { scene.set_transition(old.id, t); }
     if is_exiting { return; }
     let default_enter = || {
-        let t = vis.child_exit.as_deref().copied().or_else(|| old.transition()).unwrap_or_else(Transition::opacity);
+        let t = vis.child_exit.as_deref().copied().unwrap_or_else(|| super::effective_transition(old, default_transition));
         Anim::from(t.springs.enter)
     };
     if let Some(exit) = vis.child_exit_motion.as_deref().copied() {
@@ -258,7 +258,7 @@ fn sanitize_retiring_secure_cold(old: &mut Node, text: &mut TextSystem, old_w: f
                 input.on_input_press = None;
                 input.field_menu = None;
                 if input.edit.focused { input.edit.focused = false; }
-                if input.edit.is_composing() { input.edit.cancel_composition(); }
+                if input.edit.is_composing() { if input.read_only { input.edit.cancel_composition(); } else { input.edit.finish_composition(); } }
                 if input.edit.is_secure() { input.edit.conceal(); }
                 if was_revealed && let Some(tn) = ex.text.as_mut() {
                     let spec = &mut tn.spec;
@@ -296,13 +296,13 @@ fn lay_out_retiring_text_cold(text: &mut TextSystem, old: &mut Node, tables: &ty
 }
 
 #[derive(Clone, Copy)]
-enum UndoRef {
+pub(super) enum UndoRef {
     Updated(usize),
     Removed(usize),
     None,
 }
 
-enum RetireAction {
+pub(super) enum RetireAction {
     Drop {
         oi: usize,
         was_removed: bool,
@@ -325,22 +325,19 @@ enum RetireAction {
     },
 }
 
-fn build_undo_ref_map(undo: &types::CommitUndo) -> HashMap<usize, UndoRef> {
-    let mut map: HashMap<usize, UndoRef> = HashMap::with_capacity_and_hasher(
-        undo.updated_nodes.len() + undo.removed.len(),
-        Default::default(),
-    );
+fn fill_undo_ref_map(undo: &types::CommitUndo, map: &mut HashMap<usize, UndoRef>) {
+    map.clear();
+    map.reserve(undo.updated_nodes.len() + undo.removed.len());
     for (idx, (s, _)) in undo.updated_nodes.iter().enumerate() {
         map.entry(*s).or_insert(UndoRef::Updated(idx));
     }
     for (idx, (s, _, _, _, _)) in undo.removed.iter().enumerate() {
         map.entry(*s).or_insert(UndoRef::Removed(idx));
     }
-    map
 }
 
 #[inline]
-fn find_undo_ref(undo: &types::CommitUndo, map: &Option<HashMap<usize, UndoRef>>, slot: usize) -> UndoRef {
+fn find_undo_ref(undo: &types::CommitUndo, map: Option<&HashMap<usize, UndoRef>>, slot: usize) -> UndoRef {
     if let Some(m) = map {
         return m.get(&slot).copied().unwrap_or(UndoRef::None);
     }
@@ -399,7 +396,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     reduced_motion: bool,
     has_sticky: bool,
     tx: &Tx,
-    instant: bool,
+    instant: bool, default_transition: Option<Transition>,
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
     park_scene_roots: &[u32],
@@ -422,16 +419,19 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     }
 
     let old_scratch = std::mem::take(&mut scratch.old_tree);
-    let mut actions: Vec<RetireAction> =
-        Vec::with_capacity(delta.removed.len() + delta.parked.len() + tree.exiting_count());
+    let mut retire_scratch = take_retire_scratch();
+    let RetireScratch {
+        actions, materialized_present_out, removed_sorted, raw, cand_idx, roots, ordered,
+        visited, stack, candidates, pending_exiting, dropped_exiting, reinserted_set,
+        parked_in_scene, undo_map,
+    } = &mut *retire_scratch;
+    actions.reserve(delta.removed.len() + delta.parked.len() + tree.exiting_count());
     let text_epoch = text.text_epoch();
-    let mut materialized_present_out: Vec<usize> = Vec::new();
 
     // Phase 1: inspect pre-commit state under `OldTreeView` without mutating `tree` or `undo`.
     {
         let old = tree.old_tree_view(&old_scratch, undo);
-        let mut removed_sorted: Vec<usize> =
-            Vec::with_capacity(delta.removed.len() + delta.parked.len());
+        removed_sorted.reserve(delta.removed.len() + delta.parked.len());
         removed_sorted.extend_from_slice(&delta.removed);
         removed_sorted.extend_from_slice(&delta.parked);
         if removed_sorted.len() > 1 {
@@ -443,9 +443,9 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         // Pre-commit DFS preorder (newly removed roots before previously exiting roots) keeps
         // `exiting_slots` in DFS preorder for `PaintKeep`. `(slot, was_exiting, seq, was_removed)`
         let cap_est = removed_sorted.len() + tree.exiting_count();
-        let mut raw: Vec<(usize, bool, usize, bool)> = Vec::with_capacity(cap_est);
-        let mut cand_idx: HashMap<usize, usize> = HashMap::with_capacity_and_hasher(cap_est, Default::default());
-        for &s in &removed_sorted {
+        raw.reserve(cap_est);
+        cand_idx.reserve(cap_est);
+        for &s in removed_sorted.iter() {
             if old.was_alive(s) {
                 let idx = raw.len();
                 cand_idx.insert(s, idx);
@@ -459,16 +459,13 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 raw.push((s, true, idx, false));
             }
         }
-        let mut roots: Vec<usize> = (0..raw.len())
-            .filter(|&i| old.old_parent_of(raw[i].0).is_none_or(|p| !cand_idx.contains_key(&p)))
-            .collect();
+        roots.extend((0..raw.len()).filter(|&i| old.old_parent_of(raw[i].0).is_none_or(|p| !cand_idx.contains_key(&p))));
         if roots.len() > 1 {
             roots.sort_unstable_by_key(|&i| (raw[i].1, raw[i].2));
         }
-        let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(raw.len());
-        let mut visited = vec![false; raw.len()];
-        let mut stack: Vec<usize> = Vec::new();
-        for start in roots.into_iter().chain(0..raw.len()) {
+        ordered.reserve(raw.len());
+        visited.resize(raw.len(), false);
+        for start in roots.iter().copied().chain(0..raw.len()) {
             if visited[start] { continue; }
             stack.push(start);
             while let Some(ci) = stack.pop() {
@@ -483,18 +480,11 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 }
             }
         }
-        let candidates: Vec<usize> = ordered.iter().map(|&(s, _)| s).collect();
+        candidates.extend(ordered.iter().map(|&(s, _)| s));
         plan_exit_slots(
-            &old,
-            tree,
-            scene,
-            &candidates,
-            &scratch.culled,
-            has_sticky,
-            !tree.exit_slots.is_empty(),
-            &mut scratch.exit_live_slots,
-            &mut scratch.exit_slot_parents,
-            &mut scratch.exit_next_ranked,
+            &old, tree, scene, candidates, &scratch.culled, has_sticky,
+            !tree.exit_slots.is_empty(), &mut scratch.exit_live_slots,
+            &mut scratch.exit_slot_parents, &mut scratch.exit_next_ranked,
         );
         let old_geom = tree.prev_geom(taffy);
         let new_geom = types::NodeGeom::curr(
@@ -506,11 +496,11 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         );
         let mut exits = take_exits_scratch();
         plan_hold_layout_collapses(
-            &old, tree, &candidates, old_geom, new_geom, scene, taffy, virtuals, flying,
-            reduced_motion, tx, instant, drew_nothing, &scratch.culled, exit_parents, &mut exits,
+            &old, tree, candidates, old_geom, new_geom, scene, taffy, virtuals, flying,
+            reduced_motion, tx, instant, drew_nothing, &scratch.culled, exit_parents, default_transition, &mut exits,
         );
         let ExitsScratch { plans: collapses, retiring_boxes, cut_unmounted, .. } = &mut *exits;
-        for &oi in &candidates {
+        for &oi in candidates.iter() {
             if let Some(old_n) = old.old_node(oi)
                 && !old_n.geom_flags.is_exiting()
                 && !tree.index_of_id(old_n.id).is_some_and(|i| tree.is_present(i))
@@ -522,20 +512,20 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
             }
         }
         let declared_cut_old = if landed.is_some() {
-            collect_cut_declared_cold(&old, &candidates, tree)
+            collect_cut_declared_cold(&old, candidates, tree)
         } else {
             HashSet::default()
         };
         let undo_entries = undo.updated_nodes.len().saturating_add(undo.removed.len());
-        let undo_map = (delta.removed.len().saturating_mul(undo_entries) > 4096)
-            .then(|| build_undo_ref_map(undo));
-        let mut pending_exiting: HashMap<NodeId, usize> = HashMap::default();
-        let mut dropped_exiting: HashSet<NodeId> = HashSet::default();
-        let mut reinserted_set: HashSet<usize> = HashSet::default();
-        let mut parked_in_scene: HashSet<usize> = HashSet::default();
+        let undo_map_ref = if delta.removed.len().saturating_mul(undo_entries) > 4096 {
+            fill_undo_ref_map(undo, undo_map);
+            Some(&*undo_map)
+        } else {
+            None
+        };
         let culled = &scratch.culled;
 
-        for &(oi, was_removed) in &ordered {
+        for &(oi, was_removed) in ordered.iter() {
             let Some(old_n) = old.old_node(oi) else { continue };
             let was_parked = was_removed && !tree.is_alive(oi) && tree.is_parked(oi);
             if was_parked
@@ -555,7 +545,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 continue;
             }
             let undo_ref = if was_removed && !was_parked {
-                find_undo_ref(undo, &undo_map, oi)
+                find_undo_ref(undo, undo_map_ref, oi)
             } else {
                 UndoRef::None
             };
@@ -572,6 +562,11 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
             }
             let old_parent_slot = old_n.parent();
             let old_parent_id = old_parent_slot.and_then(|p| old.old_node(p)).map(|n| n.id);
+            // `stage_park_subtree` detaches still-exiting children from the parked tree record,
+            // while `Scene::park_subtree` keeps and freezes them beneath the parked root.
+            if !was_parked && !parked_in_scene.is_empty() {
+                scene.unmount_parked_id(old_n.id);
+            }
             let old_in_scene = scene.contains(old_n.id);
             let old_implicit = !old_in_scene
                 && old_n.is_implicit_static()
@@ -653,7 +648,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 if old_implicit {
                     if let Some(ps) = parent_slot && tree.is_implicit_static(ps) {
                         scene_access::mount_implicit_present_in_retire(
-                            tree, scene, taffy, &old, ps, &mut materialized_present_out,
+                            tree, scene, taffy, &old, ps, materialized_present_out,
                         );
                     }
                     let old_rect = old_geom.local_of_old(&old, old_n);
@@ -669,16 +664,15 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                         old_n.vis.opacity,
                         Corners(old_n.vis.radii()),
                         rune_motion::Color::TRANSPARENT,
-                        None,
-                        false,
-                        0.0,
+                        default_transition,
+                        false, 0.0,
                     );
-                }
-                if let Some(vis) = parent_node.map(|p| &p.vis)
+                } else if !is_exiting { super::sync_default_exit_transition(scene, old_n, default_transition); }
+                if let Some(vis) = parent_node.map(|p| &p.vis) && !old_n.vis.keep_own_exit
                     && (vis.child_exit.is_some()
                         || (!is_exiting && (vis.child_exit_motion.is_some() || vis.child_exit_opacity_motion.is_some())))
                 {
-                    apply_child_exit_transition_cold(scene, old_n, vis, is_exiting);
+                    apply_child_exit_transition_cold(scene, old_n, vis, is_exiting, default_transition);
                 }
                 scene.remove_delayed(old_n.id, old_n.vis.exit_delay);
                 if !scene.contains(old_n.id) {
@@ -724,7 +718,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     old_n.vis.opacity,
                     Corners(old_n.vis.radii()),
                     rune_motion::Color::TRANSPARENT,
-                    None,
+                    default_transition,
                     false,
                     0.0,
                 );
@@ -776,7 +770,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     }
 
     // Clear IMPLICIT_STATIC on any surviving present ancestors materialized during Phase 1.
-    for s in materialized_present_out {
+    for s in materialized_present_out.drain(..) {
         if tree.is_present(s) && tree.is_implicit_static(s) {
             tree.set_implicit_static(s, false);
             tree.clear_implicit_unpresented(s);
@@ -804,7 +798,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         }
     };
     let mut need_compact_exiting = false;
-    for action in actions {
+    for action in actions.drain(..) {
         match action {
             RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park, retire_text_only } => {
                 if was_removed && was_parked {

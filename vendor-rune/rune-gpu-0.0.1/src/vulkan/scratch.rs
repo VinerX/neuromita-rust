@@ -50,6 +50,7 @@ pub(crate) struct SubresourceTransition {
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
     pub(crate) first_use_full_overwrite: bool,
+    pub(crate) skip_preamble_fixup: bool,
     pub(crate) required_aspects: vk::ImageAspectFlags,
     pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
@@ -63,13 +64,14 @@ pub(crate) type DeferredMapEntry = (
 );
 
 /// Local per-`(tex_ptr, mip, layer)` transition tracker map:
-/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite)`.
+/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup)`.
 pub(crate) type LocalImagesMap = FxHashMap<
     (usize, u32, u32),
     (
         VulkanTexture,
         ImageAccessState,
         ImageAccessState,
+        bool,
         bool,
         bool,
     ),
@@ -106,6 +108,10 @@ pub(crate) struct EncoderUses {
     pub(crate) touched_images: Vec<vk::Image>,
     pub(crate) deferred_maps: Vec<DeferredMapEntry>,
     pub(crate) work_done: Vec<Box<dyn FnOnce() + Send + Sync + 'static>>,
+    /// Earlier finished primary `VkCommandBuffer`s from the same pool, submitted before `raw`.
+    pub(crate) prefix_cbs: Vec<vk::CommandBuffer>,
+    /// Set on Mesa Lavapipe after binding a graphics pipeline with zero color targets.
+    pub(crate) needs_mrt_cb_split: bool,
     has_raw_vk_cmd: AtomicBool,
 }
 
@@ -173,6 +179,8 @@ impl EncoderUses {
             touched_images,
             deferred_maps,
             work_done,
+            prefix_cbs,
+            needs_mrt_cb_split,
             has_raw_vk_cmd,
         } = self;
         clear_and_cap_vec(buffers);
@@ -191,6 +199,8 @@ impl EncoderUses {
         clear_and_cap_vec(touched_images);
         clear_and_cap_vec(deferred_maps);
         clear_and_cap_vec(work_done);
+        clear_and_cap_vec(prefix_cbs);
+        *needs_mrt_cb_split = false;
         *has_raw_vk_cmd.get_mut() = false;
     }
 
@@ -212,6 +222,8 @@ impl EncoderUses {
             && self.touched_images.is_empty()
             && self.deferred_maps.is_empty()
             && self.work_done.is_empty()
+            && self.prefix_cbs.is_empty()
+            && !self.needs_mrt_cb_split
             && !self.has_raw_vk_cmd()
     }
 }

@@ -18,6 +18,7 @@ use super::*;
     n.text().is_none_or(|t| {
         t.cold.inline_boxes.is_empty()
             && t.cold.trailing_last_line.is_none()
+            && t.cold.ellipsis_el.is_none()
             && t.cold.line_widgets.is_empty()
     })
 }
@@ -178,6 +179,7 @@ fn node_is_parkable(
                 && r.aspect_fit.is_none()
                 && r.above.is_none()
                 && r.portal.is_none()
+                && !r.contents
                 && r.native_view.is_none()
                 && (r.growth.is_none() || is_vlist)
         })

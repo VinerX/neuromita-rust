@@ -182,6 +182,7 @@ fn ios_surface_config_propagates_frame_latency_and_wide_color_from_app_spec() {
     assert!(!default_cfg.wide_color);
     assert_eq!(default_cfg.wide_color_blend, WideColorBlend::Linear);
     assert_eq!(default_cfg.wide_color_depth, WideColorDepth::Float16);
+    assert_eq!(default_cfg.prewarm_effects, crate::PrewarmEffects::NONE);
 
     // Explicit requests clamp to 1..=2 and propagate alongside wide-color settings.
     for (input, expected) in [(0, 1), (1, 1), (2, 2), (3, 2), (u32::MAX, 2)] {
@@ -196,6 +197,10 @@ fn ios_surface_config_propagates_frame_latency_and_wide_color_from_app_spec() {
         assert_eq!(cfg.wide_color_blend, WideColorBlend::Srgb);
         assert_eq!(cfg.wide_color_depth, WideColorDepth::Compact);
     }
+
+    let wanted = crate::PrewarmEffects::ALL.with(crate::PrewarmEffects::SECONDARY);
+    let warm_cfg = IosSurfaceConfig::from_app(&App::new(make_spec()).prewarm_effects(wanted));
+    assert_eq!(warm_cfg.prewarm_effects, wanted);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -300,4 +305,92 @@ fn ios_frame_latency_maps_to_valid_metal_drawable_count_and_surface_config() {
     )
     .expect("iOS default Metal surface config");
     assert_eq!(default_surface.desired_maximum_frame_latency, 2);
+}
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+#[test]
+fn scene_delegate_class_registers_once_and_supports_extension_and_forwarding() {
+    use rune_objc::runtime::class_addMethod;
+    use rune_objc::{AnyObject, BOOL, Class, Imp, Retained, Sel, YES, from_objc_bool, msg_send, sel};
+
+    type ProbeFn = extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL;
+    type ContinueFn = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
+
+    extern "C-unwind" fn custom_scene_probe(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+        YES
+    }
+    extern "C-unwind" fn noop_continue_activity(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _scene: *mut AnyObject,
+        _activity: *mut AnyObject,
+    ) {
+    }
+
+    let raw = crate::ios::scene_delegate_class();
+    assert!(!raw.is_null());
+    assert_eq!(raw, crate::ios::scene_delegate_class());
+    assert_ne!(raw, crate::ios::app_delegate_class());
+
+    // SAFETY: `scene_delegate_class()` returns a registered `'static` Objective-C `Class`.
+    let cls: &Class = unsafe { &*raw.cast::<Class>() };
+    let owned = [
+        ("init", sel!(init)),
+        ("window", sel!(window)),
+        ("setWindow:", sel!(setWindow:)),
+        ("scene:willConnectToSession:options:", sel!(scene:willConnectToSession:options:)),
+        ("sceneDidDisconnect:", sel!(sceneDidDisconnect:)),
+        ("sceneDidBecomeActive:", sel!(sceneDidBecomeActive:)),
+        ("sceneWillResignActive:", sel!(sceneWillResignActive:)),
+        ("sceneWillEnterForeground:", sel!(sceneWillEnterForeground:)),
+        ("sceneDidEnterBackground:", sel!(sceneDidEnterBackground:)),
+        ("scene:openURLContexts:", sel!(scene:openURLContexts:)),
+        ("scene:continueUserActivity:", sel!(scene:continueUserActivity:)),
+        ("dealloc", sel!(dealloc)),
+    ];
+    for (name, selector) in owned {
+        // SAFETY: `instancesRespondToSelector:` is a standard `NSObject` class method.
+        let responds: BOOL = unsafe { msg_send![cls, instancesRespondToSelector: selector] };
+        assert!(from_objc_bool(responds), "missing owned selector {name}");
+    }
+
+    // SAFETY: `class_addMethod` receives a registered class and matching ABI encoding; it must
+    // return `NO` and leave Rune's existing selector implementation intact.
+    let replaced_owned = unsafe {
+        let imp: ContinueFn = noop_continue_activity;
+        class_addMethod(
+            raw.cast::<Class>().cast_mut(),
+            sel!(scene:continueUserActivity:),
+            core::mem::transmute::<ContinueFn, Imp>(imp),
+            c"v@:@@".as_ptr(),
+        )
+    };
+    assert!(!from_objc_bool(replaced_owned));
+
+    // SAFETY: `class_addMethod` receives a registered class, a fresh selector, and matching ABI
+    // encoding (`B@:`).
+    let added_custom = unsafe {
+        let imp: ProbeFn = custom_scene_probe;
+        class_addMethod(
+            raw.cast::<Class>().cast_mut(),
+            sel!(runeTestCustomSceneProbe),
+            core::mem::transmute::<ProbeFn, Imp>(imp),
+            c"B@:".as_ptr(),
+        )
+    };
+    assert!(from_objc_bool(added_custom));
+
+    // Forwarding delegates instantiate the class via `[[cls alloc] init]` and query `window`.
+    // SAFETY: `cls` is a registered `NSObject` subclass implementing `init`, `window`, `dealloc`,
+    // and the probe selector added above.
+    unsafe {
+        let alloc: *mut AnyObject = msg_send![cls, alloc];
+        let init: *mut AnyObject = msg_send![alloc, init];
+        let instance = Retained::from_retained(init).expect("scene delegate init");
+        let window: *mut AnyObject = msg_send![&*instance, window];
+        assert!(window.is_null());
+        let probed: BOOL = msg_send![&*instance, runeTestCustomSceneProbe];
+        assert!(from_objc_bool(probed));
+    }
 }

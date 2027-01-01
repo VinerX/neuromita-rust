@@ -11,7 +11,6 @@ use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use rune_alloc::SmallBuf;
-use rune_objc::NSRange;
 use rune_objc::metal::MTLEvent;
 
 use crate::types::{
@@ -321,36 +320,16 @@ impl CommandEncoder {
         copy_size: impl Into<Option<BufferAddress>>,
     ) {
         if !self.ensure_unlocked("copy_buffer_to_buffer") { return; }
-        self.track_buffer(source);
-        self.track_buffer(destination);
-        let size = copy_size
-            .into()
-            .unwrap_or_else(|| source.size().saturating_sub(source_offset));
-        if size == 0 {
-            return;
+        if self.raw.copy_buffer_to_buffer_direct(
+            &source.raw,
+            source_offset,
+            &destination.raw,
+            destination_offset,
+            copy_size.into(),
+        ) {
+            self.track_buffer(source);
+            self.track_buffer(destination);
         }
-        self.raw.with_rec(|rec| {
-            if rec.cb().is_none() {
-                return;
-            }
-            let (Some(src), Some(dst)) = (source.raw.raw(), destination.raw.store.gpu_write()) else {
-                return;
-            };
-            let Some(blit) = rec.blit("copy_buffer_to_buffer") else {
-                return;
-            };
-            // SAFETY: caller bounds validated against Metal buffer sizes.
-            unsafe {
-                blit.copy_from_buffer_to_buffer(
-                    &src.raw,
-                    source_offset as usize,
-                    &dst.raw,
-                    destination_offset as usize,
-                    size as usize,
-                );
-            }
-            rec.keep([src as _, dst as _]);
-        });
     }
 
     pub fn copy_buffer_to_texture(
@@ -414,20 +393,7 @@ impl CommandEncoder {
     pub fn clear_buffer(&mut self, buffer: &Buffer, offset: BufferAddress, size: Option<BufferAddress>) {
         if !self.ensure_unlocked("clear_buffer") { return; }
         self.track_buffer(buffer);
-        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
-        if len == 0 {
-            return;
-        }
-        let Some(raw) = buffer.raw.store.gpu_write() else {
-            return;
-        };
-        self.raw.with_rec(|rec| {
-            let Some(blit) = rec.blit("clear_buffer") else {
-                return;
-            };
-            blit.fill_buffer(&raw.raw, NSRange::new(offset as usize, len as usize), 0);
-            rec.keep([raw as _]);
-        });
+        self.raw.clear_buffer_direct(&buffer.raw, offset, size);
     }
 
     pub fn clear_texture(&mut self, texture: &Texture, range: &ImageSubresourceRange) {
@@ -452,22 +418,14 @@ impl CommandEncoder {
         destination_offset: BufferAddress,
     ) {
         if !self.ensure_unlocked("resolve_query_set") { return; }
-        self.track_buffer(destination);
-        let count = query_range.end.saturating_sub(query_range.start);
-        if count == 0 || !query_set.raw.raw.is_valid() || !destination.raw.store.is_valid() {
-            return;
+        if self.raw.resolve_query_set_direct(
+            &query_set.raw,
+            query_range,
+            &destination.raw,
+            destination_offset,
+        ) {
+            self.track_buffer(destination);
         }
-        let set = query_set.raw.raw.clone();
-        let Some(dst) = destination.raw.store.gpu_write() else {
-            return;
-        };
-        self.raw.with_rec(|rec| {
-            let Some(blit) = rec.blit("resolve_query_set") else {
-                return;
-            };
-            super::super::query::resolve_on_blit(blit, &set, query_range.start, count, &dst.raw, destination_offset);
-            rec.keep([set as _, dst as _]);
-        });
     }
 
     pub fn map_buffer_on_submit<S: RangeBounds<BufferAddress>>(
@@ -654,19 +612,23 @@ impl RenderPass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        if let Some(p) = &mut self.raw { match pipeline.raw() { Some(pl) => p.set_pipeline_raw(&pl.raw), None => p.clear_pipeline_raw() } }
+        if let Some(p) = &mut self.raw { match pipeline.raw() { Some(pl) => p.set_pipeline_raw(&pl.raw), None => p.clear_pipeline_for_device(pipeline.device_id()) } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let group = bind_group.into().and_then(|b| b.raw.as_ref());
-        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
+        if let (Some(g), Some(p)) = (group, &self.raw) && g.device_id == p.device_id() {
+            self.track_buffers(&g.bound_buffers);
+        }
         if let Some(p) = &mut self.raw {
             p.set_bind_group_raw(index, group, offsets);
         }
     }
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        self.track_buffer(buffer_slice.buffer);
+        if let Some(p) = &self.raw && buffer_slice.buffer.raw.shared.device_id() == p.device_id() {
+            self.track_buffer(buffer_slice.buffer);
+        }
         if let Some(p) = &mut self.raw {
-            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw), buffer_slice.offset);
+            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw), buffer_slice.offset, buffer_slice.size);
         }
     }
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
@@ -698,6 +660,10 @@ impl RenderPass<'_> {
     }
     pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::draw_indirect", crate::indirect::IndirectDrawKind::Draw, &b.store, b.usage, b.shared.device_id(), indirect_offset, 1); } }
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::draw_indexed_indirect", crate::indirect::IndirectDrawKind::DrawIndexed, &b.store, b.usage, b.shared.device_id(), indirect_offset, 1); } }
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::multi_draw_indirect", crate::indirect::IndirectDrawKind::Draw, &b.store, b.usage, b.shared.device_id(), indirect_offset, count); } }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress, count: u32) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::multi_draw_indexed_indirect", crate::indirect::IndirectDrawKind::DrawIndexed, &b.store, b.usage, b.shared.device_id(), indirect_offset, count); } }
+    pub fn multi_draw_indirect_count(&mut self, _indirect_buffer: &Buffer, _indirect_offset: BufferAddress, _count_buffer: &Buffer, _count_buffer_offset: BufferAddress, _max_count: u32) { if let Some(p) = &self.raw { p.shared_arc().error_hub.report_validation("RenderPass::multi_draw_indirect_count requires Features::MULTI_DRAW_INDIRECT_COUNT".to_owned()); } }
+    pub fn multi_draw_indexed_indirect_count(&mut self, _indirect_buffer: &Buffer, _indirect_offset: BufferAddress, _count_buffer: &Buffer, _count_buffer_offset: BufferAddress, _max_count: u32) { if let Some(p) = &self.raw { p.shared_arc().error_hub.report_validation("RenderPass::multi_draw_indexed_indirect_count requires Features::MULTI_DRAW_INDIRECT_COUNT".to_owned()); } }
     #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn bundle_target(&self) -> Option<(crate::types::DeviceKey, crate::bundle::PassContext)> { self.raw.as_ref()?.bundle_target() }
     #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn reset_bundle_state(&mut self) { if let Some(p) = &mut self.raw { p.reset_bundle_state(); } }
     #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn report_bundle_error(&self, msg: String) { if let Some(p) = &self.raw { p.shared_arc().error_hub.report_validation(msg); } }
@@ -751,11 +717,13 @@ impl ComputePass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_direct() } }
+        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_for_device(pipeline.device_id) } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let group = bind_group.into().and_then(|b| b.raw.as_ref());
-        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
+        if let (Some(g), Some(p)) = (group, &self.raw) && g.device_id == p.device_id() {
+            self.track_buffers(&g.bound_buffers);
+        }
         if let Some(p) = &mut self.raw {
             p.set_bind_group_direct(index, group, offsets);
         }

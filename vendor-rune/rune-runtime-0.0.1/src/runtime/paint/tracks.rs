@@ -74,7 +74,8 @@ impl Finder {
         )
     }
 
-    /// Resolves `id` in a pre-commit [`types::OldTreeView`] without building a map.
+    /// Resolves `id` in a pre-commit [`types::OldTreeView`], checking `hint` in O(1) and lazily
+    /// indexing the undo journal on the first miss so replacing a long list stays linear.
     #[inline]
     #[doc(hidden)] pub fn find_old(
         &mut self,
@@ -82,7 +83,68 @@ impl Finder {
         hint: Option<usize>,
         id: NodeId,
     ) -> Option<usize> {
-        old.old_slot_by_id(id, hint)
+        if let Some(s) = hint
+            && old.old_node(s).is_some_and(|n| n.id == id)
+        {
+            return Some(s);
+        }
+        let undo = old.undo();
+        let undo_len = undo
+            .removed
+            .len()
+            .saturating_add(undo.updated_nodes.len())
+            .saturating_add(undo.parked_staged.len());
+        if !self.built {
+            if undo_len <= 8 {
+                return old.old_slot_by_id(id, None);
+            }
+            self.build_old_map(old, undo, undo_len);
+        } else {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                undo_len == self.old_len
+                    && (undo_len == 0 || std::ptr::from_ref(undo).addr() == self.old_ptr),
+                "Finder reused across distinct OldTreeView journals without reset()",
+            );
+        }
+        self.map.get(&id).copied()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_old_map(
+        &mut self,
+        old: &types::OldTreeView<'_>,
+        undo: &types::CommitUndo,
+        undo_len: usize,
+    ) {
+        self.map.clear();
+        let sparse = undo_len.saturating_mul(4).max(128);
+        if self.map.capacity() > sparse {
+            self.map.shrink_to(undo_len.max(64));
+        }
+        self.map.reserve(undo_len);
+        let slots = undo
+            .removed
+            .iter()
+            .map(|r| r.0)
+            .chain(undo.updated_nodes.iter().map(|u| u.0))
+            .chain(undo.parked_staged.iter().copied());
+        for s in slots {
+            if let Some(n) = old.old_node(s) {
+                self.map.entry(n.id).or_insert(s);
+                #[cfg(any(test, feature = "test-helpers"))]
+                { self.indexed += 1; }
+            }
+        }
+        self.built = true;
+        #[cfg(debug_assertions)]
+        {
+            self.old_ptr = std::ptr::from_ref(undo).addr();
+            self.old_len = undo_len;
+        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        { self.builds += 1; }
     }
 
     #[inline]
@@ -339,6 +401,38 @@ impl LiveColors {
     }
 }
 
+/// Like [`commit_paint`], driving the change with an explicit [`rune_motion::Anim`] (such as a
+/// timed [`rune_motion::Curve`]).
+#[inline]
+#[doc(hidden)] pub fn commit_paint_anim<T: rune_motion::Animatable + PartialEq>(
+    scene: &mut Scene,
+    id: NodeId,
+    p: Prop<T>,
+    from: Option<T>,
+    to: T,
+    anim: rune_motion::Anim,
+    instant: bool,
+) {
+    if !instant && from == Some(to) {
+        return;
+    }
+    let tracked = scene.store().has(id, p);
+    if from == Some(to) && !tracked {
+        return;
+    }
+    if !tracked {
+        match from {
+            Some(from) if !instant => scene_access::set_mounted(scene, id, p, from),
+            _ => return,
+        }
+    }
+    if instant {
+        scene_access::set_mounted(scene, id, p, to);
+    } else {
+        scene_access::animate_mounted(scene, id, p, to, anim);
+    }
+}
+
 /// [`commit_cold_paint`] variant reading the pre-commit [`Visual`] from [`types::OldTreeView`].
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn commit_cold_paint_old(
@@ -553,7 +647,8 @@ fn commit_cold_paint_with_prev(
     let Some(o_idx) = old_slot else { return false };
     let Some(o) = old.old_node(o_idx) else { return false };
     let n = tree.node(i);
-    if o.deferred_offscreen() != n.deferred_offscreen() {
+    let same_ptr = std::ptr::eq(n, o);
+    if !same_ptr && o.deferred_offscreen() != n.deferred_offscreen() {
         return false;
     }
     let plain_cold = |nd: &Node| {
@@ -574,27 +669,27 @@ fn commit_cold_paint_with_prev(
                 })
             })
     };
-    new_geom.local_tree(tree, i) == old_geom.local_old(old, o_idx)
-        && n.hidden() == o.hidden()
+    let old_local = old_geom.local_old(old, o_idx);
+    new_geom.local_tree(tree, i) == old_local
+        && (same_ptr || n.hidden() == o.hidden())
         && !n.vis_flags.ride_trailing()
-        && !o.vis_flags.ride_trailing()
+        && (same_ptr || !o.vis_flags.ride_trailing())
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
         && n.parent().map(|p| tree.node(p).id) == o.parent().and_then(|p| old.old_node(p).map(|pn| pn.id))
         && plain_cold(n)
-        && plain_cold(o)
+        && (same_ptr || plain_cold(o))
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))
         && !motion.has_retreating_shadows(n.id)
         && (tree.aspect_snap.is_empty() || !tree.aspect_snap.contains(&n.id))
         && !parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::replaced_view)
-        && memo_reuse::same_visual(&n.vis, &o.vis)
-        && text_color(n) == text_color(o)
+        && (same_ptr || (memo_reuse::same_visual(&n.vis, &o.vis) && text_color(n) == text_color(o)))
         && n.text().is_none_or(|t| {
-            t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
+            if t.reveal < 0.0 { !motion.has_reveal(n.id) } else { motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref())) }
         })
         && if tree.is_implicit_static(i) && o.is_implicit_static() && !n.geom_flags.has_local_override() {
-            old_geom.local_old(old, o_idx) == scene_rect
+            old_local == scene_rect
                 && !scene.store().has_node_tracks(n.id)
                 && (scene.store().active_len() == 0 || !scene.store().is_node_animating(n.id))
         } else {

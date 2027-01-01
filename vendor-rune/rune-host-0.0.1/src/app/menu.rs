@@ -55,7 +55,7 @@ impl<S: 'static> AppHandle<S> {
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         items::handle_set_menu(&self.shared, items)?;
-        self.shared.core.wake();
+        self.shared.wake_menu_peers();
         Ok(())
     }
 
@@ -81,8 +81,17 @@ impl<S: 'static> AppHandle<S> {
     /// unchanged with no duplication. Safe to call from any thread.
     pub fn set_app_menu_title(&self, title: Option<String>) {
         if super::shell_hooks::menu_set_app_menu_title(&self.shared.menus, title) {
-            self.shared.core.wake();
+            self.shared.wake_menu_peers();
         }
+    }
+
+    /// Sets (or clears when `None`) the app-wide fallback state for the standard macOS
+    /// `Edit > Undo` and `Edit > Redo` menu items when no editable text field is focused and the
+    /// key window has no per-window `Tx::set_standard_undo_state` override. Safe to call from any
+    /// thread; no-op off macOS.
+    pub fn set_standard_undo_state(&self, state: Option<StandardUndoState>) {
+        undo::set_app_standard_undo_state(state);
+        self.shared.core.wake();
     }
 
     #[inline]
@@ -94,8 +103,13 @@ impl<S: 'static> AppHandle<S> {
 mod edit_actions;
 mod erased;
 mod items;
+#[cfg(test)]
+mod items_tests;
+
+#[doc(hidden)] pub mod undo;
 
 pub use edit_actions::StandardEditAction;
+pub use rune_el::{StandardUndoItem, StandardUndoState};
 pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
 pub use items::{MenuItem, MenuItemAction, MenuLocation};
 #[doc(hidden)] pub use items::{

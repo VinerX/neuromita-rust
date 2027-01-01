@@ -160,6 +160,7 @@ fn same_visual_rare_extra(
         grid_caret_color,
         grid_color,
         dot_cycle,
+        glyph_run,
         pixels,
         pixels_fit,
         pixels_wrap,
@@ -179,12 +180,14 @@ fn same_visual_rare_extra(
         group_motion,
         cache_key,
         scale_motion,
+        text_color_motion,
         rotate_motion,
         rotate_y_motion,
         rotate_x_motion,
         child_exit,
         child_exit_motion,
         child_exit_opacity_motion,
+        keep_own_exit,
         enter_delay,
         exit_delay,
         flight_fit,
@@ -206,9 +209,11 @@ fn same_visual_rare_extra(
         brightness_motion,
         color_matrix,
         ignores_invert_colors,
+        font_smoothing,
         blend_mode,
         layer_filter,
         layer_mips,
+        layer_isolated,
         paint_contain,
         motion_snaps,
         reflow_motion,
@@ -222,11 +227,13 @@ fn same_visual_rare_extra(
         rotate_y,
         rotate_x,
         perspective,
+        perspective_origin,
         slant,
         affine,
         transform_3d,
         mask,
         motion_blur,
+        render_effect,
         mark,
         screen_units,
         screen_box,
@@ -265,6 +272,7 @@ fn same_visual_rare_extra(
             _ => false,
         }
         && opt_box_eq(&a.dot_cycle, dot_cycle)
+        && opt_box_eq(&a.glyph_run, glyph_run)
         && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
         && match (&a.hover_within, hover_within) {
             (None, None) => true,
@@ -280,8 +288,9 @@ fn same_visual_rare_extra(
         }
         && a.cache_key == *cache_key
         && opt_box_eq(&a.scale_motion, scale_motion)
+        && opt_box_eq(&a.text_color_motion, text_color_motion)
         && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion) && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
-        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
+        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.keep_own_exit == *keep_own_exit && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
         && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
         && a.launch_fill == *launch_fill
@@ -292,11 +301,11 @@ fn same_visual_rare_extra(
         && a.hover_scale == *hover_scale && a.group_scale == *group_scale
         && a.hover_radius == *hover_radius && a.group_radius == *group_radius
         && opt_box_eq(&a.brightness_motion, brightness_motion)
-        && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.blend_mode == *blend_mode && a.layer_filter == *layer_filter && a.layer_mips == *layer_mips
+        && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.font_smoothing == *font_smoothing && a.blend_mode == *blend_mode && a.layer_filter == *layer_filter && a.layer_mips == *layer_mips && a.layer_isolated == *layer_isolated
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn) && a.glide_wrap == *glide_wrap && a.hairline == *hairline && a.growth_card == *growth_card
         && a.paint_alpha == *paint_alpha
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
+        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.perspective_origin == *perspective_origin && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && opt_box_eq(&a.render_effect, render_effect) && a.mark == *mark && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
 }
 
 #[doc(hidden)] pub fn same_visual(a: &Visual, b: &Visual) -> bool {
@@ -376,16 +385,22 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         animated_changes,
         unmirrored,
         lang,
+        text_wrap,
+        font_synthesis,
+        calibrate_baseline,
         width_leads,
         instant_entrances,
         mount_whole,
         modal_exempt,
+        contents,
         option_as_alt,
         ime_purpose,
+        private_input,
         window_drag_cold,
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
+        opacity_in_unprompted,
         matched,
         matched_motion,
         sticky,
@@ -427,7 +442,11 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         list_disc,
         wheel_scrolls,
         stick_bottom_stop,
+        maintain_visible,
         scroll_snap,
+        scroll_physics,
+        key_scroll,
+        focus_reveal,
         on_path,
         data,
         expanded_memo: _,
@@ -461,16 +480,22 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.animated_changes == *animated_changes
         && a.unmirrored == *unmirrored
         && a.lang == *lang
+        && a.text_wrap == *text_wrap
+        && a.font_synthesis == *font_synthesis
+        && a.calibrate_baseline == *calibrate_baseline
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.mount_whole == *mount_whole
         && a.modal_exempt == *modal_exempt
+        && a.contents == *contents
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
+        && a.private_input == *private_input
         && a.window_drag_cold == *window_drag_cold
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
+        && a.opacity_in_unprompted == *opacity_in_unprompted
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
         && opt_box_eq(&a.sticky, sticky)
@@ -529,7 +554,11 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.aspect_fit == *aspect_fit
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop
+        && a.maintain_visible == *maintain_visible
         && a.scroll_snap == *scroll_snap
+        && a.scroll_physics == *scroll_physics
+        && a.key_scroll == *key_scroll
+        && a.focus_reveal == *focus_reveal
         && opt_rc_eq(&a.on_path, on_path)
         && crate::el::data::same_el_data(&a.data, data)
 }
@@ -583,6 +612,8 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 on_drop,
                 on_drop_handles,
                 on_drop_text,
+                on_drop_offer,
+                preview_uri_list_bytes,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -597,6 +628,8 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
             opt_rc_eq(on_drop, &y.on_drop)
                 && opt_rc_eq(on_drop_handles, &y.on_drop_handles)
                 && opt_rc_eq(on_drop_text, &y.on_drop_text)
+                && opt_rc_eq(on_drop_offer, &y.on_drop_offer)
+                && *preview_uri_list_bytes == y.preview_uri_list_bytes
                 && opt_rc_eq(accepts, &y.accepts)
                 && opt_rc_eq(accepts_drag, &y.accepts_drag)
                 && opt_rc_eq(feedback, &y.feedback)

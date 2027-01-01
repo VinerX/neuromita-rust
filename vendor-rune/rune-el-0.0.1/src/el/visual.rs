@@ -265,6 +265,12 @@ impl Visual {
         self.cold.rare_get().is_some_and(|r| r.layer_mips)
     }
 
+    /// Whether this element explicitly isolates its subtree offscreen ([`El::layer_isolated`](crate::El::layer_isolated), default `false`).
+    #[inline]
+    #[doc(hidden)] pub fn layer_isolated(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.layer_isolated)
+    }
+
     /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
     /// `inherited`), returning `None` when the result is identity.
     #[inline]
@@ -461,6 +467,13 @@ impl Visual {
             .map(|c| c.perspective)
             .filter(|&d| d.is_finite() && d > 0.0)
             .unwrap_or(DEFAULT_PERSPECTIVE_PT)
+    }
+
+    /// Explicit perspective vanishing point (`El::perspective_origin`) in normalized element-size
+    /// units, or `None` when unset (meaning perspective follows [`El::origin`]).
+    #[inline]
+    #[doc(hidden)] pub fn perspective_origin(&self) -> Option<[f32; 2]> {
+        self.cold.rare_extra_get().and_then(|e| e.perspective_origin)
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

@@ -50,6 +50,7 @@ use super::*;
     #[doc(hidden)] pub drawn: Vec<[f32; 4]>,
     /// Gamma-space (sRGB) blending for translucent fills, shadows and blurs (on by default).
     #[doc(hidden)] pub srgb_blend: bool,
+    #[doc(hidden)] pub dither: bool,
     #[doc(hidden)] pub wide_color_depth: crate::WideColorDepth,
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
@@ -102,7 +103,7 @@ use super::*;
     #[doc(hidden)] pub layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    #[doc(hidden)] pub layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>, #[doc(hidden)] pub presence_blur_cohort: Vec<crate::render::BlurCohortSlot>, #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
+    #[doc(hidden)] pub layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>, #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>, #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>, #[doc(hidden)] pub presence_blur_cohort: Vec<crate::render::BlurCohortSlot>, #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     #[doc(hidden)] pub open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -336,6 +337,7 @@ impl PaintState {
         sp.layer_motion_blurs.clear();
         sp.layer_scroll_fade_blurs.clear();
         sp.layer_drop_shadows.clear();
+        sp.layer_render_effects.clear();
         sp.backdrop_filters.clear();
         sp.effect_backdrops.clear();
         if self
@@ -361,7 +363,7 @@ impl PaintState {
             inh_mods: Vec::new(),
             inh_mods_anim_base: None,
             drawn: Vec::new(),
-            srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
+            srgb_blend: true, dither: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
             native_dot_cycles: false,
             native_carets: false,
@@ -381,7 +383,7 @@ impl PaintState {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(), effect_backdrops: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), layer_drop_shadows: Vec::new(), layer_render_effects: Vec::new(), backdrop_filters: Vec::new(), presence_blur_cohort: Vec::new(), effect_backdrops: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -598,8 +600,7 @@ impl PaintState {
     #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))] #[inline]
     #[doc(hidden)] pub fn set_windows_acrylic_materials(&mut self, on: bool) { self.windows_acrylic_materials = on; }
     #[inline] #[doc(hidden)] pub fn suppress_under_punch(&self) -> bool { self.suppress_under_punch }
-    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown")))] #[inline]
-    #[doc(hidden)] pub fn set_suppress_under_punch(&mut self, suppress: bool) { self.suppress_under_punch = suppress; }
+    #[inline] #[doc(hidden)] pub fn set_suppress_under_punch(&mut self, suppress: bool) { self.suppress_under_punch = suppress; }
 
     #[inline]
     #[doc(hidden)] pub fn set_wayland_blur_materials(&mut self, on: bool) -> bool {
@@ -671,6 +672,8 @@ impl PaintState {
     #[doc(hidden)] pub fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
     #[inline]
     #[doc(hidden)] pub fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] { &self.layer_drop_shadows }
+    #[inline]
+    #[doc(hidden)] pub fn layer_render_effects(&self) -> &[crate::render::LayerRenderEffectDraw] { &self.layer_render_effects }
     #[doc(hidden)] pub fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
     #[doc(hidden)] pub fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] { &self.effect_backdrops }
     #[inline]
@@ -685,6 +688,7 @@ impl PaintState {
             || !self.layer_motion_blurs.is_empty()
             || !self.layer_scroll_fade_blurs.is_empty()
             || !self.layer_drop_shadows.is_empty()
+            || !self.layer_render_effects.is_empty()
             || !self.backdrop_filters.is_empty()
             || !self.effect_backdrops.is_empty()
     }

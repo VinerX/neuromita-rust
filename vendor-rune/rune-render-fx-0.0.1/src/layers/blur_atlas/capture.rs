@@ -153,6 +153,7 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
             let (disp_tag, disp_rect) = match disp {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),
+                Disposition::InlineErase => (9u32, [0.0; 4]),
                 Disposition::Render { rect, cache } => {
                     needs_tile_slot = true;
                     (if cache.is_some() { 2u32 } else { 3u32 }, rect)
@@ -219,6 +220,11 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
             );
             if let Some(ds_idx) = cl.drop_shadow
                 && let Some(d) = self.layers.pending_drop_shadows.get(ds_idx)
+            {
+                mix_words(&mut h1, &mut h2, &[d.state_hash as u32, (d.state_hash >> 32) as u32]);
+            }
+            if let Some(re_idx) = cl.render_effect
+                && let Some(d) = self.layers.pending_render_effects.get(re_idx)
             {
                 mix_words(&mut h1, &mut h2, &[d.state_hash as u32, (d.state_hash >> 32) as u32]);
             }

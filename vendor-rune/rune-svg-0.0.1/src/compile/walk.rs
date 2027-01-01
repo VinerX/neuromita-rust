@@ -182,7 +182,39 @@ pub(super) fn compile_tree_with(
     initial_vp: [f32; 2],
     options: &SvgOptions,
     budget: &mut CompileBudget,
-) -> Result<Vec<DrawCmd>, SvgError> {
+) -> Result<(Vec<DrawCmd>, bool), SvgError> {
+    #[cfg(feature = "animated")]
+    {
+        compile_tree_with_anim(root_doc, scratch, initial_ctm, initial_vp, options, budget, None)
+    }
+    #[cfg(not(feature = "animated"))]
+    {
+        compile_tree_inner(root_doc, scratch, initial_ctm, initial_vp, options, budget)
+    }
+}
+
+#[cfg(feature = "animated")]
+pub(crate) fn compile_tree_with_anim(
+    root_doc: OwnedDoc,
+    scratch: &mut SvgCompileScratch,
+    initial_ctm: Transform,
+    initial_vp: [f32; 2],
+    options: &SvgOptions,
+    budget: &mut CompileBudget,
+    anim_snap: Option<crate::anim::AnimSnapshot>,
+) -> Result<(Vec<DrawCmd>, bool), SvgError> {
+    compile_tree_inner(root_doc, scratch, initial_ctm, initial_vp, options, budget, anim_snap)
+}
+
+fn compile_tree_inner(
+    root_doc: OwnedDoc,
+    scratch: &mut SvgCompileScratch,
+    initial_ctm: Transform,
+    initial_vp: [f32; 2],
+    options: &SvgOptions,
+    budget: &mut CompileBudget,
+    #[cfg(feature = "animated")] anim_snap: Option<crate::anim::AnimSnapshot>,
+) -> Result<(Vec<DrawCmd>, bool), SvgError> {
     let root_node = root_doc.doc.root;
     let mut docs = std::mem::take(&mut scratch.docs);
     docs.clear();
@@ -218,17 +250,24 @@ pub(super) fn compile_tree_with(
         css_scratch,
         xml_scratch: std::mem::take(&mut scratch.xml),
         spare_id_keys: std::mem::take(&mut scratch.spare_id_keys),
+        dropped_text: false,
         #[cfg(feature = "text")]
         text_scratch: crate::text::TextCompileScratch::new(),
+        #[cfg(feature = "animated")]
+        anim_snap,
     };
 
     let res = engine.compile_root(root_node, initial_ctm, initial_vp, options, budget);
+    let dropped_text = engine.dropped_text;
     let cmds = match res {
-        Ok(true) => Ok(engine
-            .sinks
-            .first_mut()
-            .map_or_else(Vec::new, |s| std::mem::take(&mut s.cmds))),
-        Ok(false) => Ok(Vec::new()),
+        Ok(true) => Ok((
+            engine
+                .sinks
+                .first_mut()
+                .map_or_else(Vec::new, |s| std::mem::take(&mut s.cmds)),
+            dropped_text,
+        )),
+        Ok(false) => Ok((Vec::new(), false)),
         Err(err) => Err(err),
     };
     engine.return_to_scratch(scratch);
@@ -247,8 +286,11 @@ pub(super) struct CompileEngine {
     pub(super) css_scratch: CssScratch,
     xml_scratch: XmlParseScratch,
     spare_id_keys: Vec<String>,
+    pub(super) dropped_text: bool,
     #[cfg(feature = "text")]
     pub(super) text_scratch: crate::text::TextCompileScratch,
+    #[cfg(feature = "animated")]
+    pub(super) anim_snap: Option<crate::anim::AnimSnapshot>,
 }
 
 impl CompileEngine {
@@ -467,7 +509,14 @@ impl CompileEngine {
             budget,
             std::mem::take(&mut self.css_scratch),
         )?;
-        let local = style.apply_props(&props, None, vp);
+        #[cfg_attr(not(feature = "animated"), allow(unused_mut))]
+        let mut local = style.apply_props(&props, None, vp);
+        #[cfg(feature = "animated")]
+        if doc_idx == 0
+            && let Some(ov) = self.anim_snap.as_ref().and_then(|s| s.get(root_node))
+        {
+            crate::anim::apply::apply_root_style_override(&mut style, &mut local, ov);
+        }
         self.css_scratch = props.into_scratch();
         if local.display_none {
             return Ok(None);

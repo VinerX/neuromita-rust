@@ -8,15 +8,21 @@ use rune_objc::app_kit::{
 use rune_objc::foundation::{
     NSAttributedString, NSMutableAttributedString, NSMutableDictionary, NSNumber,
 };
-use rune_objc::{NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send};
+use rune_objc::{
+    AnyObject, NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send,
+};
 
+use crate::filter::{VisibleClip, visible_clip_rect};
 use crate::long_text::{
     DrawnLine, Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text,
 };
 use crate::text::{TextPosition as ResolvedPosition, TextRange};
-use crate::{Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection};
+use crate::{
+    Action, ActionData, ActionRequest, NodeId, NodeRef, Point, Rect, TextPosition, TextSelection,
+    common_filter as filter,
+};
 
-use super::super::ns_string;
+use super::super::{is_kind_of, ns_string};
 use super::PlatformNode;
 
 pub(crate) fn from_ns_range<'a>(node: &'a NodeRef<'a>, ns_range: NSRange) -> Option<TextRange<'a>> {
@@ -94,19 +100,23 @@ struct LongStyleSpan<'a> {
     start: usize,
     end: usize,
     is_spelling_error: bool,
+    is_highlighted: bool,
     language: Option<&'a str>,
 }
 
 fn attributed_text_part_with_lang(
     text: &str,
     is_spelling_error: bool,
+    is_highlighted: bool,
     language: Option<&str>,
 ) -> Retained<NSAttributedString> {
     let ns_text = NSString::from_str(text);
-    if !is_spelling_error && language.is_none() {
+    if !is_spelling_error && !is_highlighted && language.is_none() {
         return NSAttributedString::from_nsstring(&ns_text);
     }
-    let capacity = usize::from(is_spelling_error) * 2 + usize::from(language.is_some());
+    let capacity = usize::from(is_spelling_error) * 2
+        + usize::from(is_highlighted)
+        + usize::from(language.is_some());
     let attrs = NSMutableDictionary::with_capacity(capacity);
     if is_spelling_error {
         let yes = NSNumber::new_bool(true);
@@ -118,6 +128,14 @@ fn attributed_text_part_with_lang(
                 NSAccessibilityMarkedMisspelledTextAttribute,
             );
             attrs.set_object_for_key(yes.as_any_object(), NSAccessibilityMisspelledTextAttribute);
+        }
+    }
+    if is_highlighted {
+        let yes = NSNumber::new_bool(true);
+        // SAFETY: `ns_string!("AXHighlight")` is a process-lifetime non-null `NSString *` key
+        // conforming to `NSCopying`, and `yes` is a live `NSNumber` boolean.
+        unsafe {
+            attrs.set_object_for_key(yes.as_any_object(), ns_string!("AXHighlight"));
         }
     }
     if let Some(tag) = language {
@@ -137,12 +155,13 @@ fn attributed_text_part(
     node: &NodeRef<'_>,
     text: &str,
     is_spelling_error: bool,
+    is_highlighted: bool,
 ) -> Retained<NSAttributedString> {
-    attributed_text_part_with_lang(text, is_spelling_error, node.language())
+    attributed_text_part_with_lang(text, is_spelling_error, is_highlighted, node.language())
 }
 
-/// Merged contiguous UTF-8 byte spans of drawn segments whose spelling or resolved language
-/// differs from the field's default `(false, field_lang)`.
+/// Merged contiguous UTF-8 byte spans of drawn segments whose spelling, highlight, or resolved
+/// language differs from the field's default `(false, false, field_lang)`.
 fn long_style_spans<'a>(
     drawn: &[DrawnLine<'a>],
     field_lang: Option<&'a str>,
@@ -153,13 +172,15 @@ fn long_style_spans<'a>(
             continue;
         }
         let is_spelling_error = d.node.data().is_spelling_error();
+        let is_highlighted = d.node.data().is_highlighted();
         let language = d.node.language();
-        if !is_spelling_error && language == field_lang {
+        if !is_spelling_error && !is_highlighted && language == field_lang {
             continue;
         }
         if let Some(last) = out.last_mut()
             && last.end == d.start
             && last.is_spelling_error == is_spelling_error
+            && last.is_highlighted == is_highlighted
             && last.language == language
         {
             last.end = d.end;
@@ -168,6 +189,7 @@ fn long_style_spans<'a>(
                 start: d.start,
                 end: d.end,
                 is_spelling_error,
+                is_highlighted,
                 language,
             });
         }
@@ -221,6 +243,43 @@ fn long_char(text: Text<'_>, index: usize, key: u64) -> NSRange {
     long_ns_range(text, at, text.next(at, Unit::Character), key)
 }
 
+fn is_run_visible(run: &NodeRef<'_>, root_id: NodeId, doc_clip: Option<Rect>) -> bool {
+    if run.is_hidden() {
+        return false;
+    }
+    let Some(bounds) = run.bounding_box() else {
+        return false;
+    };
+    if bounds.is_empty() {
+        return false;
+    }
+    let mut visible = match doc_clip {
+        Some(clip) => bounds.intersect(clip),
+        None => bounds,
+    };
+    if visible.is_empty() {
+        return false;
+    }
+    let mut cur = run.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.id() == root_id {
+            break;
+        }
+        if ancestor.is_hidden() {
+            return false;
+        }
+        if ancestor.clips_children()
+            && let Some(clip) = ancestor.bounding_box()
+        {
+            visible = visible.intersect(clip);
+            if visible.is_empty() {
+                return false;
+            }
+        }
+        cur = ancestor.parent();
+    }
+    true
+}
 impl PlatformNode {
     pub(super) fn text_number_of_characters(&self) -> NSInteger {
         self.resolve(|node| {
@@ -244,9 +303,7 @@ impl PlatformNode {
                     text.slice(s.anchor.character_index, s.focus.character_index),
                 ));
             }
-            if node.supports_text_ranges()
-                && let Some(range) = node.text_selection()
-            {
+            if let Some(range) = node.text_selection() {
                 let text = range.text();
                 return Some(NSString::from_str(&text));
             }
@@ -266,9 +323,7 @@ impl PlatformNode {
                     state.content_key,
                 );
             }
-            if node.supports_text_ranges()
-                && let Some(range) = node.text_selection()
-            {
+            if let Some(range) = node.text_selection() {
                 return to_ns_range(&range);
             }
             NSRange::new(0, 0)
@@ -383,7 +438,7 @@ impl PlatformNode {
                         continue;
                     }
                     if cursor < ov_start {
-                        let part = attributed_text_part(node, text.slice(cursor, ov_start), false);
+                        let part = attributed_text_part(node, text.slice(cursor, ov_start), false, false);
                         // SAFETY: `result` and `part` are valid attributed strings.
                         unsafe {
                             let (): () =
@@ -393,6 +448,7 @@ impl PlatformNode {
                     let part = attributed_text_part_with_lang(
                         text.slice(ov_start, ov_end),
                         span.is_spelling_error,
+                        span.is_highlighted,
                         span.language,
                     );
                     // SAFETY: `result` and `part` are valid attributed strings.
@@ -402,7 +458,7 @@ impl PlatformNode {
                     cursor = ov_end;
                 }
                 if cursor < b {
-                    let part = attributed_text_part(node, text.slice(cursor, b), false);
+                    let part = attributed_text_part(node, text.slice(cursor, b), false, false);
                     // SAFETY: `result` and `part` are valid attributed strings.
                     unsafe {
                         let (): () = msg_send![&result, appendAttributedString: part.as_ptr()];
@@ -428,6 +484,7 @@ impl PlatformNode {
                         run_node,
                         slice,
                         run_node.data().is_spelling_error(),
+                        run_node.is_marked_text(),
                     );
                     // SAFETY: `result` and `part` are valid attributed strings.
                     unsafe {
@@ -538,6 +595,7 @@ impl PlatformNode {
                 let mut run_end = end.to_global_utf16_index();
                 let cur = pos.to_global_utf16_index();
                 let want_spelling = pos.inner_node().data().is_spelling_error();
+                let want_highlighted = pos.inner_node().is_marked_text();
                 let want_lang = pos.inner_node().language();
                 let mut at = run_start;
                 let mut past_cur = false;
@@ -545,6 +603,7 @@ impl PlatformNode {
                     let len = slice.encode_utf16().count();
                     let next = at + len;
                     let matches = run_node.data().is_spelling_error() == want_spelling
+                        && run_node.is_marked_text() == want_highlighted
                         && run_node.language() == want_lang;
                     if !past_cur {
                         if next <= cur {
@@ -576,6 +635,83 @@ impl PlatformNode {
         .unwrap_or_else(|| NSRange::new(0, 0))
     }
 
+    pub(super) fn text_visible_character_range(&self) -> NSRange {
+        self.resolve(|node| {
+            let doc_clip = match visible_clip_rect(node) {
+                VisibleClip::Hidden => return NSRange::new(0, 0),
+                VisibleClip::Unbounded => None,
+                VisibleClip::Rect(rect) => Some(rect),
+            };
+            let root_id = node.id();
+            if let Some((text, _)) = long_text(node) {
+                if text.is_empty() {
+                    return NSRange::new(0, 0);
+                }
+                let state = drawn_state(node, text);
+                let mut first = None;
+                let mut last = None;
+                for line in &state.lines {
+                    if line.start < line.end && is_run_visible(&line.node, root_id, doc_clip) {
+                        first.get_or_insert(line.start);
+                        last = Some(line.end);
+                    }
+                }
+                return match (first, last) {
+                    (Some(a), Some(b)) => long_ns_range(text, a, b, state.content_key),
+                    _ => NSRange::new(0, 0),
+                };
+            }
+            if node.supports_text_ranges() {
+                let mut at = 0usize;
+                let mut first = None;
+                let mut last = None;
+                node.document_range().traverse_text::<_, ()>(|run_node, slice| {
+                    let len = slice.encode_utf16().count();
+                    let next = at + len;
+                    if len > 0 && is_run_visible(run_node, root_id, doc_clip) {
+                        first.get_or_insert(at);
+                        last = Some(next);
+                    }
+                    at = next;
+                    None
+                });
+                if let (Some(start), Some(end)) = (first, last) {
+                    return NSRange::new(start, end.saturating_sub(start));
+                }
+            }
+            NSRange::new(0, 0)
+        })
+        .unwrap_or_else(|| NSRange::new(0, 0))
+    }
+
+    pub(super) fn text_set_selected_text(&self, value: Option<&AnyObject>) {
+        if !self.on_main_thread() {
+            return;
+        }
+        let Some(value) = value else {
+            return;
+        };
+        if !is_kind_of(value, rune_objc::class!(NSString)) {
+            return;
+        }
+        // SAFETY: Verified above via `isKindOfClass:` that `value` is an `NSString`.
+        let text = unsafe { NSString::read_ptr(std::ptr::from_ref(value)) };
+        let _ = self.resolve_action(|node, tree| {
+            if node.is_disabled()
+                || node.is_read_only()
+                || !node.supports_action(Action::ReplaceSelectedText, &filter)
+            {
+                return None;
+            }
+            let (target_node, target_tree) = tree.locate_node(node.id())?;
+            Some(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Value(text.into())),
+            })
+        });
+    }
     pub(super) fn text_set_selected_text_range(&self, range: NSRange) {
         let _ = self.resolve_action(|node, tree| {
             if let Some((text, _)) = long_text(node) {
@@ -611,3 +747,9 @@ impl PlatformNode {
 #[cfg(test)]
 #[path = "../text_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../text_edit_tests.rs"]
+mod edit_tests;
+#[cfg(test)]
+#[path = "../mark_tests.rs"]
+mod mark_tests;

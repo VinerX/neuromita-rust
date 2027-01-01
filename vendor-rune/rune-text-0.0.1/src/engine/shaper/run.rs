@@ -148,7 +148,7 @@ impl Shaper {
     ) -> bool {
         let blob = ctx.selected.as_ref(self.face_buckets.first_face()).face.blob();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        if crate::fonts::platform_face::is_blob(blob.id()) {
+        if cfg!(feature = "web-platform-text") || crate::fonts::platform_face::is_blob(blob.id()) {
             let (_, metrics, _) = resolve_metrics_in(
                 &mut self.metrics_cache, &mut self.ascii_hot, blob, ctx.face_index,
                 ctx.style.font_size, &[], grew,
@@ -338,12 +338,48 @@ impl Shaper {
             self.last_ascii_table = Some((Arc::clone(table), ctx.style.font_size / upem));
         }
         let metrics_index = builder.intern_metrics(metrics);
+        let letter_spacing = if super::is_cursive_script(ctx.script) { 0.0 } else { ctx.style.letter_spacing };
+        let prev_runs = builder.runs.len();
         emit_shaped_run(
             builder, ctx.text, ctx.byte_range.clone(), ctx.char_range.clone(),
             ctx.analysis.char_info(), ctx.flattened.char_style_indices, ctx.style,
+            letter_spacing, self.per_glyph_letter_spacing,
             ctx.run_style_idx, ctx.face_id, metrics_index, upem, ctx.bidi_level, ctx.is_emoji,
             gbuf.glyph_infos(), gbuf.glyph_positions(), coords, &mut self.char_bytes_scratch,
         );
+        if builder.runs.len() > prev_runs
+            && let Some(last) = builder.runs.last_mut()
+        {
+            let sc = ctx.script.to_bytes();
+            let is_cjk_common = &sc == b"Zyyy"
+                && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, rune_unicode::Script::Common));
+            if matches!(&sc, b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo" | b"Yiii") || is_cjk_common {
+                last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;
+            }
+            last.flags |= crate::atlas::baseline_cal::ScriptClass::from_iso15924(&sc, is_cjk_common).to_run_flag_bits();
+            // Skip the post-shaping bbox mark-stacking guard when the plan already carries both
+            // GPOS mark-to-base/ligature and mark-to-mark lookups, or for Thai/Lao/Myanmar (where
+            // marks sit beside tall stems such as ป ฝ ฟ or tuck under descenders such as ฎ ฏ and ည
+            // via GPOS, GSUB, AAT morx/kerx, or legacy PUA glyphs, including decomposed SARA AM).
+            // Gate Latn/Zyyy on non-ASCII combining marks so ASCII and UI-punct runs keep identical
+            // flags to the ASCII and segmented fast paths.
+            let has_mark_pos = matches!(&sc, b"Thai" | b"Laoo" | b"Mymr")
+                || (plan.has_mark_positioning()
+                    && (!matches!(&sc, b"Latn" | b"Zyyy")
+                        || (ctx.byte_range.len() != ctx.char_range.len()
+                            && gbuf.glyph_positions().iter().any(|p| p.x_advance == 0)
+                            && run_text.chars().any(|c| {
+                                !c.is_ascii()
+                                    && matches!(
+                                        rune_unicode::general_category(c),
+                                        rune_unicode::GeneralCategory::NonspacingMark
+                                            | rune_unicode::GeneralCategory::EnclosingMark
+                                    )
+                            }))));
+            if has_mark_pos {
+                last.flags |= super::super::shaped::RUN_FLAG_HAS_MARK_POS;
+            }
+        }
         self.buffer = Some(gbuf.clear());
         true
     }
@@ -386,6 +422,7 @@ fn emit_platform_run(
         style.locale.as_ref().map(|l| l.as_str()), &units, &graphemes,
     );
     let (cluster_start, glyph_start) = (builder.clusters.len() as u32, builder.glyphs.len() as u32);
+    let letter_spacing = if super::is_cursive_script(ctx.script) { 0.0 } else { style.letter_spacing };
     let (mut run_advance, mut run_multi_span) = (0.0_f32, false);
     for (gi, &g_rel) in graphemes.iter().enumerate() {
         let b_start = byte_range.start + g_rel as usize;
@@ -400,7 +437,7 @@ fn emit_platform_run(
         super::cluster_map::record_cluster_l1(builder, builder.clusters.len() as u32, info, first_ch);
         let spacing_extra = if is_nl { 0.0 } else {
             let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !super::super::unicode::is_zero_width_format_control(first_ch) { extra += style.letter_spacing; }
+            if letter_spacing != 0.0 && !super::super::unicode::is_zero_width_format_control(first_ch) { extra += letter_spacing; }
             if style.word_spacing != 0.0 && info.whitespace.is_space_or_nbsp() { extra += style.word_spacing; }
             extra
         };

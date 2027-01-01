@@ -126,6 +126,12 @@ impl ID3D12CommandAllocator {
 }
 
 impl ID3D12Fence {
+    pub unsafe fn GetDevice<T: DxWrapper>(&self, out: &mut Option<T>) -> ComResult<()> {
+        let mut raw = ptr::null_mut();
+        unsafe { (self.vtbl().base.base.GetDevice)(self.as_raw(), &T::IID, &mut raw) }.ok()?;
+        *out = unsafe { T::from_raw_opt(raw) };
+        Ok(())
+    }
     pub unsafe fn GetCompletedValue(&self) -> u64 { unsafe { (self.vtbl().GetCompletedValue)(self.as_raw()) } }
     pub unsafe fn SetEventOnCompletion(&self, value: u64, event: HANDLE) -> ComResult<()> {
         unsafe { (self.vtbl().SetEventOnCompletion)(self.as_raw(), value, event) }.ok()
@@ -162,6 +168,17 @@ impl ID3D12CommandQueue {
         let mut freq = 0u64;
         unsafe { (self.vtbl().GetTimestampFrequency)(self.as_raw(), &mut freq) }.ok()?;
         Ok(freq)
+    }
+    pub unsafe fn GetDevice<T: DxWrapper>(&self, out: &mut Option<T>) -> ComResult<()> {
+        let mut raw = ptr::null_mut();
+        unsafe { (self.vtbl().base.base.GetDevice)(self.as_raw(), &T::IID, &mut raw) }.ok()?;
+        *out = unsafe { T::from_raw_opt(raw) };
+        Ok(())
+    }
+    pub unsafe fn GetDesc(&self) -> D3D12_COMMAND_QUEUE_DESC {
+        let mut out = D3D12_COMMAND_QUEUE_DESC::default();
+        let _ = unsafe { (self.vtbl().GetDesc)(self.as_raw(), &mut out) };
+        out
     }
 }
 

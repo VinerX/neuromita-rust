@@ -281,33 +281,36 @@ fn vector_scene_hierarchy_fast_paths_stroke_order_fit_and_custom_sink() {
     let init_cap = shape.ops.capacity();
     scene.sample_into(0.0, &mut shape);
     assert_eq!(shape.view_box, Some([100.0, 100.0]));
-    assert_eq!(shape.ops.len(), 3);
+    assert_eq!(shape.ops.len(), 5);
     assert!(shape.ops.capacity() >= init_cap);
 
-    // 1. Stroke emitted before fill (`stroke_first`), non-scaling width stays 2.0, alpha = 0.25.
-    match &shape.ops[0] {
+    // Multi-op translucent group (opacity 0.5) isolates its children so stroke and fill blend once.
+    assert!(matches!(shape.ops[0], Op::BeginGroup { opacity } if approx(opacity, 0.5, 1e-4)));
+    // 1. Stroke emitted before fill (`stroke_first`), non-scaling width stays 2.0, local alpha = 0.5.
+    match &shape.ops[1] {
         Op::Stroke { width, color, .. } => {
             assert!(approx(*width, 2.0, 1e-5));
-            assert!(approx(color.a, 0.25, 1e-4));
+            assert!(approx(color.a, 0.5, 1e-4));
         }
         other => panic!("expected Op::Stroke first, got {other:?}"),
     }
     // 2. Axis-aligned positive transform takes Op::RectGradient fast path.
-    match &shape.ops[1] {
+    match &shape.ops[2] {
         Op::RectGradient { rect, radii, gradient } => {
             assert_eq!(*rect, [10.0, 20.0, 40.0, 20.0]);
             assert_eq!(*radii, [8.0; 4]);
-            assert!(approx(shape.gradient(*gradient).stops()[0].1.a, 0.25, 1e-4));
+            assert!(approx(shape.gradient(*gradient).stops()[0].1.a, 0.5, 1e-4));
         }
         other => panic!("expected Op::RectGradient fast path, got {other:?}"),
     }
+    assert!(matches!(shape.ops[3], Op::EndGroup));
     // 3. Rotated rect falls back to polygon Op::Fill.
-    assert!(matches!(shape.ops[2], Op::Fill { .. }));
+    assert!(matches!(shape.ops[4], Op::Fill { .. }));
 
     // VectorFit::Contain centers 100x100 scene inside 400x200 viewport at x=100..300.
     let fit_shape = scene.sample_shape_in([400.0, 200.0], 0.0, VectorFit::Contain);
     assert_eq!(fit_shape.view_box, None);
-    match &fit_shape.ops[1] {
+    match &fit_shape.ops[2] {
         Op::RectGradient { rect, .. } => {
             assert!(approx(rect[0], 120.0, 1e-4));
             assert!(approx(rect[1], 40.0, 1e-4));
@@ -565,4 +568,49 @@ fn color_vector_lerp_sanitizes_non_finite_channels_and_alpha() {
     let p3_mix = p3_red.lerp(&Color::WHITE, 0.05);
     assert!(finite_color(p3_mix) && p3_mix.r > 1.0, "got {p3_mix:?}");
     assert_eq!(p3_red.lerp(&Color::WHITE, 0.0), p3_red);
+}
+
+#[test]
+fn deep_vector_group_drop_clone_eq_and_debug_do_not_overflow_stack() {
+    use std::fmt::Write as _;
+
+    struct CountSink(usize);
+    impl std::fmt::Write for CountSink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let depth = 10_000usize;
+            let mut g = VectorGroup::new().name("leaf");
+            for _ in 0..depth {
+                g = VectorGroup::new().node(g);
+            }
+            let cloned = g.clone();
+            assert_eq!(g, cloned);
+
+            let mut other = VectorGroup::new().name("other");
+            for _ in 0..depth {
+                other = VectorGroup::new().node(other);
+            }
+            assert_ne!(g, other);
+
+            let mut sink = CountSink(0);
+            write!(&mut sink, "{g:?}").unwrap();
+            assert!(sink.0 > depth);
+
+            let node = VectorNode::Group(cloned);
+            let node_copy = node.clone();
+            assert_eq!(node, node_copy);
+            drop(node_copy);
+            drop(node);
+            drop(other);
+            drop(g);
+        })
+        .unwrap();
+    handle.join().unwrap();
 }

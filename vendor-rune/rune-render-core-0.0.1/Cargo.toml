@@ -29,6 +29,7 @@ alloc-sites = [
     "rune-gpu/test-gpu-counters",
 ]
 default = [
+    "dx12-backend",
     "media",
     "metal-backend",
     "metal-wgsl-compiler",
@@ -40,9 +41,13 @@ default = [
     "rune-image/default",
     "rune-present/default",
 ]
-direct-dx12 = ["rune-gpu/direct-dx12"]
+direct-dx12 = [
+    "dx12-backend",
+    "rune-gpu/direct-dx12",
+]
 direct-metal = ["metal-backend"]
 direct-vulkan = []
+dx12-backend = ["rune-gpu/dx12-backend"]
 frame-profile = []
 gles = []
 media = []
@@ -135,6 +140,8 @@ path = '..\rune-objc'
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -175,4 +182,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

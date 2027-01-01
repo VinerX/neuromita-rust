@@ -54,6 +54,11 @@ pub fn vertex() -> Option<&'static [u8]> {
     lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_VS_KEY)
 }
 
+/// Precompiled 14-vertex core-and-rim vertex stage for `PINNED_SLOT_RECT` (`pinned_classic` `k0`).
+pub fn vertex_pinned_rect() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::PINNED_RECT_DXBC_VS_KEY)
+}
+
 /// Precompiled Windfoil uber fragment stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
 pub fn fragment() -> Option<&'static [u8]> {
     lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_FS_KEY)
@@ -104,6 +109,8 @@ pub use stub::{
     RenderPipelineSpec, create_render_pipeline_pair, create_render_pipeline_with_shader,
     shader_from_wgsl,
 };
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(unused_imports))]
+pub(crate) use stub::compile_windfoil;
 pub use stub::{Shaders, pinned_spec_index};
 
 /// What a caller does when its precompiled shader is refused: makes it from WGSL.
@@ -154,18 +161,66 @@ impl Layout<false> {
     const fn check() {}
 }
 
+/// Whether a Windows DX12 device should skip the shipped monolithic Windfoil `uber` DXBC and
+/// compile it from WGSL at runtime instead.
+///
+/// Windows' inbox `d3d10warp.dll` (10.0.26100.x) and WARP 1.0.13 overflow their
+/// `ShaderJIT::ReadPointerOperand` table when translating the offline Naga-generated Windfoil
+/// `uber.fs` bytecode, reading out of bounds on every draw and crashing with `0xC0000005`.
+/// Compiling only `uber` at runtime avoids the overflow while keeping every other precompiled
+/// DXBC shader (pinned per-kind fragments, compact/LCD glyphs, and built-in passes) enabled.
+#[inline]
+pub const fn should_skip_precompiled_uber(is_dx12_warp: bool, can_compile_wgsl: bool) -> bool {
+    is_dx12_warp && can_compile_wgsl
+}
+
+/// Runtime [`should_skip_precompiled_uber`] check for `device`.
+///
+/// Returns `false` on hardware DX12 GPUs, non-DX12 backends, and lean builds without both
+/// `wgsl-compiler` and `uber-shaders` (where `windfoil_wgsl()` is a `b3:` sentinel or absent).
+#[inline]
+pub fn skips_precompiled_uber(device: &rune_gpu::Device) -> bool {
+    #[cfg(all(feature = "wgsl-compiler", any(feature = "uber-shaders", test)))]
+    {
+        if !rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()) {
+            return false;
+        }
+        let wgsl = super::uber_wgsl::windfoil();
+        should_skip_precompiled_uber(true, !wgsl.is_empty() && !wgsl.starts_with("b3:"))
+    }
+    #[cfg(not(all(feature = "wgsl-compiler", any(feature = "uber-shaders", test))))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// Cold WARP-only path that installs the runtime WGSL compiler hook and marks Windfoil's WGSL
+/// module to bypass `rune_gpu::builtin_dxbc` lookups on every pipeline creation.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+fn windfoil_wgsl_for_warp(device: &rune_gpu::Device, wgsl: &str) -> Shaders {
+    crate::register_wgsl_compiler();
+    let mut shaders = Shaders::from_wgsl(device, Some("uber"), wgsl);
+    shaders.bypass_dxbc_archive = true;
+    shaders
+}
+
 /// The precompiled Windfoil uber shader and its pipeline on a DX12 device, when the bytecode
-/// matches Windfoil's WGSL and layout and the driver takes it.
+/// matches Windfoil's WGSL and layout and the driver takes it (skipped on WARP when runtime WGSL
+/// compilation is available; see [`skips_precompiled_uber`]).
 pub fn uber<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    if !enabled() {
+    if !enabled() || skips_precompiled_uber(device) {
         return None;
     }
     load(device, (vertex()?, fragment()?), "uber", uber_fresh, WGSL, make_pipeline)
 }
 
-/// [`uber`] for the subpixel variant.
+/// [`uber`] for the subpixel variant (also skipped on WARP when runtime WGSL compilation is
+/// available; see [`skips_precompiled_uber`]).
 pub fn uber_dual<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    if !enabled() {
+    if !enabled() || skips_precompiled_uber(device) {
         return None;
     }
     load(device, (vertex_dual()?, fragment_dual()?), "subpixel uber", uber_fresh, WGSL, make_pipeline)
@@ -185,7 +240,11 @@ pub fn uber_pinned_slot<T>(
     }
     let at = pinned_spec_index(slot)?;
     let spec = super::variant::DXBC_PINNED[at];
-    let vs = vertex()?;
+    let vs = if slot == super::variant::PINNED_SLOT_RECT {
+        vertex_pinned_rect()?
+    } else {
+        vertex()?
+    };
     let fragment = fragment_pinned(at).filter(|f| !f.is_empty())?;
     load(
         device,
@@ -283,7 +342,7 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
             let msg = format!(
                 "the precompiled DX12 fragment pinned to {tag} (uber.fs-{tag}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
             );
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             emit_precompiled_fallback(&msg);
         }
     }
@@ -314,6 +373,7 @@ fn load_pair_inner(
                 vertex: vs.clone(),
                 fragment: fs.clone(),
                 precompiled: true,
+                bypass_dxbc_archive: false,
             };
             make_pipeline(&shaders);
             shaders_out = Some(shaders);
@@ -420,7 +480,7 @@ fn checked_inner(
         None => true,
         Some(error) => {
             let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             emit_precompiled_fallback(&msg);
             false
         }
@@ -462,7 +522,7 @@ pub fn stale() {
         };
         let msg = format!("the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
             which takes seconds on every launch; rebuild the bytecode with `cargo run -p rune --example regen_dxbc` on Windows");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         diag = Some(msg);
     });
     if let Some(msg) = diag {

@@ -120,6 +120,10 @@ pub(super) fn push_spans(edits: &mut EditActs, spans: Vec<rune::Span>) {
     edits.visual(move |e| e.spans(spans));
 }
 #[inline(never)]
+pub(super) fn push_spans_with_preedit(edits: &mut EditActs, spans: Vec<rune::Span>) {
+    edits.visual(move |e| e.spans_with_preedit(spans));
+}
+#[inline(never)]
 pub(super) fn push_replace_range(edits: &mut EditActs, range: std::ops::Range<usize>, replacement: String) {
     edits.visual(move |e| e.replace_range(range, replacement));
 }
@@ -138,6 +142,10 @@ pub(super) fn push_line_fills(edits: &mut EditActs, fills: Vec<rune::LineFill>) 
 #[inline(never)]
 pub(super) fn push_no_wrap_ranges(edits: &mut EditActs, ranges: Vec<std::ops::Range<usize>>) {
     edits.visual(move |e| e.no_wrap_ranges(ranges));
+}
+#[inline(never)]
+pub(super) fn push_span_boxes(edits: &mut EditActs, boxes: Vec<(std::ops::Range<usize>, rune::SpanBox)>) {
+    edits.visual(move |e| e.span_boxes(boxes));
 }
 
 /// Shared declarative setters and `self.edits.*` forwarders for `TextInput`, `TextArea`, and `TextField`.
@@ -332,6 +340,13 @@ macro_rules! rich_forwarders {
             super::push_spans(&mut self.edits, spans.into());
             self
         }
+        /// Like [`Self::spans`], taking byte offsets into `TextEdit::text_with_preedit` so an
+        /// active IME composition can be styled ([`El::spans_with_preedit`](rune::El::spans_with_preedit)).
+        #[inline]
+        pub fn spans_with_preedit(mut self, spans: impl Into<Vec<Span>>) -> Self {
+            super::push_spans_with_preedit(&mut self.edits, spans.into());
+            self
+        }
         #[inline]
         pub fn decorations(self, spans: impl Into<Vec<Span>>) -> Self {
             self.spans(spans)
@@ -362,6 +377,12 @@ macro_rules! rich_forwarders {
             [vis] code_spacing(margin_y: f32);
             [vis] code_line_number_color(color: Color);
             [vis] code_gutter_divider(color: Color);
+            /// See [`El::inline_code_box`](rune::El::inline_code_box).
+            [vis] inline_code_box(style: rune::SpanBox);
+            /// See [`El::span_box`](rune::El::span_box).
+            [vis] span_box(range: std::ops::Range<usize>, style: rune::SpanBox);
+            /// See [`El::span_boxes`](rune::El::span_boxes).
+            [vis_iter] span_boxes(boxes: impl IntoIterator<Item = (std::ops::Range<usize>, rune::SpanBox)>) => push_span_boxes;
             /// See [`El::line_fill`](rune::El::line_fill).
             [vis] line_fill(fill: rune::LineFill);
             /// See [`El::line_fills`](rune::El::line_fills).
@@ -416,6 +437,9 @@ macro_rules! rich_forwarders {
             /// Override virtual keyboard autocorrection, suggestions, and smart punctuation
             /// ([`El::autocorrect`](rune::El::autocorrect), HTML `autocorrect`).
             [vis] autocorrect(on: bool);
+            /// Ask the platform input method not to learn from text typed into this field without
+            /// masking it ([`El::private_input`](rune::El::private_input)).
+            [vis] private_input(on: bool);
             /// The most characters this field takes ([`El::max_len`](rune::El::max_len), Unicode
             /// scalar values): typing past it does nothing, and a paste or IME commit is cut to fit
             /// at a grapheme's edge.

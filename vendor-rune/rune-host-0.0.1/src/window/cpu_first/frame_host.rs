@@ -378,6 +378,7 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
             if self.host.app.rt().has_pending_subtree_captures() {
                 let rt = self.host.app.rt_mut();
                 let requests = rt.take_subtree_captures();
+                let detached = rt.take_detached_captures();
                 let mut painter = (self.policy.painter_of)(l);
                 for (id, key, options) in requests {
                     let res = match (painter.as_deref_mut(), options) {
@@ -385,6 +386,13 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
                         (Some(p), None) => p.capture_subtree_core(rt, &key),
                         (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
                         (None, None) => rt.capture_subtree_pixels_core(&key),
+                    };
+                    rt.resolve_subtree_capture(id, res);
+                }
+                for (id, root, size, opts) in detached {
+                    let res = match painter.as_deref_mut() {
+                        Some(p) => p.capture_el_with_core(rt, *root, size, opts),
+                        None => rt.capture_el_pixels_with_core(*root, size, opts),
                     };
                     rt.resolve_subtree_capture(id, res);
                 }
@@ -544,8 +552,9 @@ fn build_cpu_scene(rt: &RuntimeCore, size: (u32, u32), has_gpu_only_comp: bool) 
     let mut scene = Scene::new(&rt.instances, atlas, &rt.images, size, clear)
         .lcd(!rt.transparent && atlas.lcd)
         .srgb_blend(rt.srgb_blend())
+        .dither(rt.dither())
         .fade_stops(rt.fade_stops())
-        .backdrop_filters(rt.backdrop_filters())
+        .backdrop_filters(rt.backdrop_filters()).layer_render_effects(rt.layer_render_effects())
         .effect_backdrops(rt.effect_backdrops())
         .native_surfaces(!rt.surfaces.is_empty())
         .compositor(has_gpu_only_comp)

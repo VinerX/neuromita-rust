@@ -122,6 +122,24 @@ pub(crate) unsafe extern "C" fn raw_dispatcher(
     }
 }
 
+/// Closes any valid (`>= 0`) file descriptors remaining in `args` when aborting event parsing.
+///
+/// # Safety
+/// `args` must point to at least `remaining.len()` `WlArgument` entries matching `remaining`.
+pub(crate) unsafe fn close_remaining_fds(remaining: &[ArgType], args: *const WlArgument) {
+    for (offset, typ) in remaining.iter().enumerate() {
+        if matches!(typ, ArgType::Fd) {
+            // SAFETY: `args` has at least `remaining.len()` entries matching `remaining`.
+            let raw_fd = unsafe { (*args.add(offset)).h };
+            if raw_fd >= 0 {
+                // SAFETY: `raw_fd >= 0` and `libwayland-client` transfers ownership of received
+                // FDs to the dispatcher; dropping `OwnedFd` closes it once.
+                drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            }
+        }
+    }
+}
+
 /// # Safety
 /// Must only be called from `raw_dispatcher` with valid `libwayland-client` pointers.
 unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument) -> c_int {
@@ -144,7 +162,7 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
 
     let mut parsed = RawArgs::with_capacity(desc.signature.len());
     let mut arg_ifaces = desc.arg_interfaces.iter().copied();
-    let mut created: Option<(*mut WlProxy, *mut ProxyUserData)> = None;
+    let mut created: Option<(*mut WlProxy, *mut ProxyUserData, Arc<AtomicBool>)> = None;
 
     for (i, typ) in desc.signature.iter().enumerate() {
         // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
@@ -157,8 +175,16 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
             // SAFETY: Union field matches `desc.signature[i]`.
             ArgType::Fixed => parsed.push(Arg::Fixed(unsafe { arg.f })),
             ArgType::Fd => {
-                // SAFETY: `libwayland-client` transfers ownership of received FDs to the dispatcher.
-                parsed.push(Arg::Fd(unsafe { OwnedFd::from_raw_fd(arg.h) }));
+                // SAFETY: Union field matches `desc.signature[i]`.
+                let raw_fd = unsafe { arg.h };
+                if raw_fd < 0 {
+                    // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
+                    unsafe { close_remaining_fds(&desc.signature[i + 1..], args.add(i + 1)) };
+                    return -1;
+                }
+                // SAFETY: `raw_fd >= 0` and `libwayland-client` transfers ownership of received
+                // FDs to the dispatcher.
+                parsed.push(Arg::Fd(unsafe { OwnedFd::from_raw_fd(raw_fd) }));
             }
             ArgType::Array(_) => {
                 // SAFETY: `arg.a` points to a valid `WlArray` (or null) provided by libwayland.
@@ -205,6 +231,8 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                     backend.clone_proxy_meta(obj)
                 {
                     if !same_interface(expected, interface) {
+                        // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
+                        unsafe { close_remaining_fds(&desc.signature[i + 1..], args.add(i + 1)) };
                         return -1;
                     }
                     ObjectId {
@@ -220,6 +248,8 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                     if ptr::eq(listener, (&raw const RUNE_MANAGED).cast()) {
                         if let Some((alive, iface, version)) = lookup_live_proxy(obj) {
                             if !same_interface(expected, iface) {
+                                // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
+                                unsafe { close_remaining_fds(&desc.signature[i + 1..], args.add(i + 1)) };
                                 return -1;
                             }
                             ObjectId {
@@ -272,7 +302,7 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                     interface: child_iface,
                 };
                 let child_udata = Box::into_raw(Box::new(ProxyUserData {
-                    alive: child_alive,
+                    alive: child_alive.clone(),
                     data: Arc::new(UninitObjectData),
                     interface: child_iface,
                     version: child_version,
@@ -287,7 +317,7 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                     );
                 }
                 backend.register_known_proxy(obj);
-                created = Some((obj, child_udata));
+                created = Some((obj, child_udata, child_alive));
                 parsed.push(Arg::NewId(child_id));
             }
         }
@@ -312,11 +342,11 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
     let ret = udata.data.event(backend, msg);
 
     match (created, ret) {
-        (Some((child_ptr, child_udata_ptr)), Some(child_data)) => {
-            // SAFETY: `child_udata_ptr` is updated under the backend state lock only if
-            // `child_ptr` is still registered in `known_proxies`.
+        (Some((child_ptr, child_udata_ptr, child_alive)), Some(child_data)) => {
+            // SAFETY: `child_udata_ptr` was attached to `child_ptr` with `child_alive`, and
+            // `install_child_data` checks liveness, ownership, and matching user data under lock.
             unsafe {
-                backend.install_child_data(child_ptr, child_udata_ptr, child_data);
+                backend.install_child_data(child_ptr, child_udata_ptr, &child_alive, child_data);
             }
         }
         (Some(_), None) => return -1,

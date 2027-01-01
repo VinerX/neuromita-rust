@@ -175,7 +175,7 @@ pub(super) fn msl_type_from_resolved_with(
         Type::Atomic(s) => msl_scalar(*s).to_owned(),
         Type::Vec(n, s) => format!("{}{n}", msl_scalar(*s)),
         Type::Mat(c, r, s) => format!("{}{c}x{r}", msl_scalar(*s)),
-        Type::Array { elem, len: Some(n), .. } => {
+        Type::Array { elem, len: Some(n), .. } | Type::BindingArray { elem, len: n } => {
             format!("metal::array<{}, {n}>", msl_type_from_resolved_with(elem, idents))
         }
         Type::Array { elem, len: None, .. } => msl_type_from_resolved_with(elem, idents),
@@ -214,6 +214,10 @@ pub(super) fn msl_scalar(s: Scalar) -> &'static str {
     }
 }
 
+/// Tier 2 argument-buffer wrapper for fixed-size `binding_array<T, N>` (MSL forbids bare
+/// `metal::array<texture*, N>` as a `[[buffer(k)]]` pointee type).
+pub(super) const MSL_BINDING_ARRAY_HELPER: &str = "template <typename T, size_t N> struct _rune_binding_array { metal::array<T, N> inner; T operator[](uint i) const constant { return inner[i]; } T operator[](int i) const constant { return inner[i]; } };\n\n";
+
 pub(super) fn msl_global_param(
     g: &GlobalSlot,
     emitted_name: &str,
@@ -249,6 +253,14 @@ pub(super) fn msl_global_param(
                 .and_then(|te| msl_texture_type_from_ast(module, te))
                 .unwrap_or_else(|| msl_type_from_resolved_with(&g.ty, Some(idents)));
             format!("{ty} {emitted_name}{attr}")
+        }
+        Type::BindingArray { elem, len } => {
+            let elem_ty = msl_type_from_resolved_with(elem, Some(idents));
+            if g.slot.texture.is_some() {
+                format!("metal::array<{elem_ty}, {len}> {emitted_name}{attr}")
+            } else {
+                format!("constant _rune_binding_array<{elem_ty}, {len}>& {emitted_name}{attr}")
+            }
         }
         Type::Sampler | Type::SamplerComparison => {
             format!("{} {emitted_name}{attr}", msl_type_from_resolved_with(&g.ty, Some(idents)))
@@ -309,6 +321,8 @@ pub(super) fn msl_builtin_attr(b: &str) -> &'static str {
         "workgroup_id" => " [[threadgroup_position_in_grid]]",
         "local_invocation_index" => " [[thread_index_in_threadgroup]]",
         "num_workgroups" => " [[threadgroups_per_grid]]",
+        "subgroup_invocation_id" => " [[thread_index_in_simdgroup]]",
+        "subgroup_size" => " [[threads_per_simdgroup]]",
         // Unreachable for modules returned by `check::validate_module`.
         _ => "",
     }
@@ -400,6 +414,14 @@ pub(super) fn infer_msl_elem_type(first: Option<&Expr>) -> String {
         Some(Expr::Lit(Literal::Int(_, _))) => "int".to_owned(),
         _ => "float".to_owned(),
     }
+}
+
+/// In MSL (C++14), `2147483648` promotes to 64-bit `long`, so `-2147483648` becomes `long`
+/// instead of `int`; emit `(-2147483647 - 1)` to preserve 32-bit `int` type and value.
+pub(super) const MSL_I32_MIN: &str = "(-2147483647 - 1)";
+
+pub(super) fn format_msl_i32(v: i32) -> String {
+    if v == i32::MIN { MSL_I32_MIN.to_owned() } else { v.to_string() }
 }
 
 pub(super) fn format_msl_float(v: f64, suffix: Option<char>) -> String {

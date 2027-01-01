@@ -11,6 +11,7 @@
 
 [package]
 edition = "2024"
+rust-version = "1.99"
 name = "rune"
 version = "0.0.1"
 build = false
@@ -19,7 +20,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
+description = "GPU-rendered Rust UI framework with keyed element trees, rune-layout Flexbox/Grid layout, analytic springs, and headless tooling."
 readme = "README.md"
 license = "MIT"
 
@@ -82,7 +83,7 @@ cpu-boot = [
     "full-runtime",
     "dep:rune-cpu-boot",
     "rune-host/cpu-boot",
-    "rune-devtools/cpu-boot",
+    "rune-devtools?/cpu-boot",
 ]
 css-grid = [
     "full-runtime",
@@ -109,6 +110,8 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "dx12-backend",
+    "eager-scroll-cull",
     "embedded-fonts",
     "full-runtime",
     "gif",
@@ -120,6 +123,7 @@ default = [
     "jpeg",
     "json",
     "jspi",
+    "kde-blur",
     "layer-effects",
     "macos-media",
     "macos-standard-menus",
@@ -131,6 +135,7 @@ default = [
     "pdf-preview",
     "png",
     "retained-paint",
+    "retained-region",
     "spellcheck",
     "svg",
     "svg-raster",
@@ -167,6 +172,8 @@ desktop-shell = [
     "animated-icons",
     "app-drag",
     "css-grid",
+    "eager-scroll-cull",
+    "retained-region",
     "terminal-grid",
     "memory-inspect",
     "rune-el/desktop-shell",
@@ -176,6 +183,7 @@ desktop-shell = [
     "rune-shell/desktop-shell",
 ]
 devtools = [
+    "dep:rune-devtools",
     "headless",
     "json",
     "rune-el/devtools",
@@ -187,6 +195,7 @@ devtools = [
     "rune-devtools/devtools",
 ]
 direct-dx12 = [
+    "dx12-backend",
     "rune-gpu/direct-dx12",
     "rune-render-core?/direct-dx12",
     "rune-render-fx?/direct-dx12",
@@ -200,6 +209,18 @@ direct-vulkan = [
     "rune-gpu/direct-vulkan",
     "rune-render-core?/direct-vulkan",
     "rune-render-fx?/direct-vulkan",
+]
+dx12-backend = [
+    "rune-gpu/dx12-backend",
+    "rune-media-surface?/dx12-backend",
+    "rune-media-av?/dx12-backend",
+    "rune-render-core?/dx12-backend",
+    "rune-render-fx?/dx12-backend",
+    "rune-host?/dx12-backend",
+]
+eager-scroll-cull = [
+    "full-runtime",
+    "rune-runtime/eager-scroll-cull",
 ]
 embedded-fonts = [
     "text-full",
@@ -235,7 +256,6 @@ frame-profile = [
 full-runtime = [
     "dep:procwatch",
     "dep:raw-window-handle",
-    "dep:rune-devtools",
     "dep:rune-el",
     "dep:rune-host",
     "dep:rune-image",
@@ -264,7 +284,7 @@ headless = [
     "rune-runtime-a11y/headless",
     "rune-runtime-paint/headless",
     "rune-host/headless",
-    "rune-devtools/headless",
+    "rune-devtools?/headless",
 ]
 heif = ["rune-image?/heif"]
 hot = [
@@ -302,11 +322,15 @@ json = [
     "rune-runtime-paint/json",
     "rune-host/json",
     "rune-shell/json",
-    "rune-devtools/json",
+    "rune-devtools?/json",
     "rune-vector/json",
 ]
 jspi = ["rune-core/jspi"]
 jxl = ["rune-image?/jxl"]
+kde-blur = [
+    "rune-wayland/kde-blur",
+    "rune-host?/kde-blur",
+]
 keys-overlay = [
     "tooling",
     "rune-host/keys-overlay",
@@ -339,7 +363,7 @@ media = [
     "native-surface",
     "dep:rune-media-av",
     "rune-host/media",
-    "rune-devtools/media",
+    "rune-devtools?/media",
 ]
 memory-inspect = ["full-runtime"]
 metal-backend = [
@@ -375,10 +399,11 @@ native-surface = [
     "rune-runtime/media",
     "rune-runtime-paint/media",
     "rune-host/native-surface",
-    "rune-devtools/native-surface",
+    "rune-devtools?/native-surface",
 ]
 ogg-audio = [
     "macos-media",
+    "windows-media",
     "rune-media-av?/ogg-audio",
 ]
 partial-damage = [
@@ -386,6 +411,7 @@ partial-damage = [
     "rune-render-core/partial-damage",
     "rune-host/partial-damage",
 ]
+pay = ["full-runtime"]
 pdf-preview = ["rune-image?/pdf-preview"]
 png = [
     "text-full",
@@ -395,13 +421,17 @@ png = [
     "dep:rune-codecs",
     "rune-host/png",
     "rune-shell/png",
-    "rune-devtools/png",
+    "rune-devtools?/png",
 ]
 retained-paint = [
     "full-runtime",
     "rune-runtime/retained-paint",
     "rune-runtime-paint/retained-paint",
     "rune-host/retained-paint",
+]
+retained-region = [
+    "full-runtime",
+    "rune-runtime/retained-region",
 ]
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 speech = ["dep:rune-speech"]
@@ -509,6 +539,7 @@ uber-shaders = [
 ]
 virtual-list = [
     "full-runtime",
+    "css-grid",
     "rune-runtime/virtual-list",
     "rune-host/virtual-list",
 ]
@@ -520,6 +551,10 @@ wayland-hdr10 = [
     "rune-gpu/effects-shaders",
     "rune-host/wayland-hdr10",
 ]
+web-a11y-split = [
+    "full-runtime",
+    "rune-runtime-a11y/web-a11y-split",
+]
 web-audio = [
     "media",
     "rune-media-av?/web-audio",
@@ -530,6 +565,10 @@ web-browser = [
     "uber-shaders",
     "rune-image/web-browser",
     "rune-text/web-browser",
+]
+web-platform-text = [
+    "web-browser",
+    "rune-text/web-platform-text",
 ]
 web-surface = [
     "native-surface",
@@ -547,6 +586,7 @@ web-video = [
     "rune-host/web-video",
 ]
 webgl = []
+webm = ["rune-image?/webm"]
 webp = ["rune-image?/webp"]
 wgpu-metal-fallback = ["rune-host?/wgpu-metal-fallback"]
 wgsl-compiler = [
@@ -747,7 +787,10 @@ required-features = ["full-runtime"]
 [[example]]
 name = "regen_dxbc"
 path = "examples/regen_dxbc.rs"
-required-features = ["media"]
+required-features = [
+    "dx12-backend",
+    "media",
+]
 
 [[example]]
 name = "rewind_cost"
@@ -1414,6 +1457,7 @@ optional = true
 [dependencies.rune-a11y]
 path = '..\rune-a11y'
 optional = true
+default-features = false
 
 [dependencies.rune-codecs]
 path = '..\rune-codecs'
@@ -1556,6 +1600,7 @@ default-features = false
 
 [dev-dependencies.rune-a11y]
 path = '..\rune-a11y'
+default-features = false
 
 [dev-dependencies.rune-cpu-boot]
 path = '..\rune-cpu-boot'
@@ -1641,9 +1686,17 @@ default-features = false
 
 [dev-dependencies.rune-wgsl]
 path = '..\rune-wgsl'
+features = [
+    "hlsl",
+    "msl",
+    "spv",
+]
+default-features = false
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.rune-wayland]
 path = '..\rune-wayland'
@@ -1723,6 +1776,8 @@ features = [
 
 [target.'cfg(target_os = "linux")'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.rune-dbus]
 path = '..\rune-dbus'
@@ -1797,4 +1852,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

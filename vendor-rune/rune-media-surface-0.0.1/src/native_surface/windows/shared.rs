@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use super::format;
+use super::{direct, format};
 use crate::native_surface::{ColorInfo, Format, ProducerFence, fence, hdr, release};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex};
@@ -37,10 +37,17 @@ pub struct SharedTexture {
     array_slice: u32,
     color: ColorInfo,
     hdr_peak_nits: Option<f32>,
+    direct_sample: bool,
+    /// False when a D3D11 constructor already knows the source cannot be direct-sampled (for
+    /// example `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` or missing `D3D11_BIND_SHADER_RESOURCE`).
+    direct_eligible_hint: bool,
     acquire: Option<fence::WinFence>,
     release: Option<(String, u64)>,
-    on_release: Option<Arc<Mutex<Option<Arc<release::ReleaseGuard>>>>>,
+    // Drop order matters for direct-sampled frames: signal the armed release fence first, then
+    // release any internal `D3d11FrameBridge` slot lease, and finally fire `on_release`.
+    direct_state: direct::PerFrameDirectState,
     slot_lease: Option<Arc<Mutex<Option<Arc<()>>>>>,
+    on_release: Option<Arc<Mutex<Option<Arc<release::ReleaseGuard>>>>>,
 }
 
 impl std::fmt::Debug for SharedTexture {
@@ -59,6 +66,7 @@ impl std::fmt::Debug for SharedTexture {
             .field("array_slice", &self.array_slice)
             .field("color", &self.color)
             .field("hdr_peak_nits", &self.hdr_peak_nits)
+            .field("direct_sample", &self.direct_sample)
             .field("acquire", &self.acquire)
             .field("release", &self.release)
             .field("has_on_release", &self.has_release())
@@ -86,10 +94,13 @@ impl SharedTexture {
             array_slice: 0,
             color: ColorInfo::default(),
             hdr_peak_nits: None,
+            direct_sample: false,
+            direct_eligible_hint: true,
             acquire: None,
             release: None,
-            on_release: None,
+            direct_state: direct::PerFrameDirectState::default(),
             slot_lease: None,
+            on_release: None,
         }
     }
 
@@ -97,33 +108,26 @@ impl SharedTexture {
     /// `IDXGIResource1::CreateSharedHandle`, `ID3D12Device::CreateSharedHandle`, or
     /// `DuplicateHandle`), closed automatically on `Drop`.
     ///
-    /// Validates the handle (rejecting null and `INVALID_HANDLE_VALUE`) and dimensions (`1..=16384`,
-    /// even for `NV12`/`P010`). Defaults color metadata from `format` (`Transfer::Bt709` for
-    /// `NV12`/`P010`, `Transfer::Linear` for `Rgba16Float`, `Transfer::Srgb` for `Bgra`); override
-    /// with [`Self::with_color`] and [`Self::with_hdr_peak_nits`].
+    /// Validates the handle (rejecting null and `INVALID_HANDLE_VALUE`), format (rejecting
+    /// CPU-only `Rgbx` / `Bgrx`), and dimensions (`1..=16384`, even for `NV12`/`P010`). Defaults
+    /// color metadata from `format` (`Transfer::Bt709` for `NV12`/`P010`, `Transfer::Linear` for
+    /// `Rgba16Float`, `Transfer::Srgb` for `Bgra`); override with [`Self::with_color`] and
+    /// [`Self::with_hdr_peak_nits`].
     pub fn from_nt_handle(
         handle: OwnedHandle,
         width: u32,
         height: u32,
         format: Format,
     ) -> Result<Self, String> {
-        if !format::is_valid_win_handle_raw(handle.as_raw_handle()) {
-            return Err("invalid D3D12 shared texture handle".into());
-        }
-        if matches!(format, Format::Rgbx | Format::Bgrx) {
-            return Err(format!(
-                "shared texture format {} is only supported for CPU ByteFrame uploads",
-                format::dxgi_format_label(format)
-            ));
-        }
-        format::validate_dimensions([width, height], format)?;
+        format::validate_nt_handle_texture(handle.as_raw_handle(), [width, height], format)?;
         Ok(Self::from_shared_nt_handle(Arc::new(handle), [width, height], format, 0, None))
     }
 
     /// Takes ownership of a raw Windows NT shared texture `HANDLE`, closed via `CloseHandle` on
     /// `Drop`.
     ///
-    /// Returns `Err` when `handle` is null or `INVALID_HANDLE_VALUE`, or when dimensions fail
+    /// Returns `Err` without closing `handle` when `handle` is null or `INVALID_HANDLE_VALUE`,
+    /// when `format` is CPU-only (`Format::Rgbx` or `Format::Bgrx`), or when dimensions fail
     /// validation for `format`.
     ///
     /// # Safety
@@ -136,13 +140,12 @@ impl SharedTexture {
         height: u32,
         format: Format,
     ) -> Result<Self, String> {
-        if !format::is_valid_win_handle_raw(handle) {
-            return Err("invalid D3D12 shared texture handle".into());
-        }
-        format::validate_dimensions([width, height], format)?;
-        // SAFETY: caller transfers unique ownership of a valid non-null, non-invalid Win32 handle.
+        format::validate_nt_handle_texture(handle, [width, height], format)?;
+        // SAFETY: `validate_nt_handle_texture` verified `handle` is non-null and not
+        // `INVALID_HANDLE_VALUE`, and all subsequent construction is infallible so `handle` is
+        // only ever owned (and closed on `Drop`) when returning `Ok`.
         let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Self::from_nt_handle(owned, width, height, format)
+        Ok(Self::from_shared_nt_handle(Arc::new(owned), [width, height], format, 0, None))
     }
 
     pub(super) fn from_shared_nt_handle(
@@ -159,22 +162,26 @@ impl SharedTexture {
             array_slice,
             color: format::default_color(format),
             hdr_peak_nits: None,
+            direct_sample: false,
+            direct_eligible_hint: true,
             acquire: None,
             release: None,
-            on_release: None,
+            direct_state: direct::PerFrameDirectState::default(),
             slot_lease: slot_lease.map(|l| Arc::new(Mutex::new(Some(l)))),
+            on_release: None,
         }
     }
 
     /// Sets the texture's [`Format`] (`Bgra`, `Rgba16Float`, `Nv12Video`, `Nv12Full`, `P010Video`,
-    /// or `P010Full`). Must match the resource's underlying `DXGI_FORMAT` when imported.
+    /// `P010Full`, `AyuvVideo`, `AyuvFull`, `Y410Video`, or `Y410Full`). Must match the resource's
+    /// underlying `DXGI_FORMAT` when imported.
     pub fn with_format(mut self, format: Format) -> Self {
         self.format = format;
         self
     }
 
     /// Selects full-range (`true`) vs limited/video-range (`false`, default) quantization for
-    /// biplanar YCbCr formats (`NV12`, `P010`). Ignored for RGB formats.
+    /// YCbCr formats (`NV12`, `P010`, `AYUV`, `Y410`). Ignored for RGB formats.
     pub fn with_full_range(mut self, full_range: bool) -> Self {
         self.format = format::with_full_range(self.format, full_range);
         self
@@ -203,6 +210,55 @@ impl SharedTexture {
         self
     }
 
+    /// Requests sampling this shared texture directly on Rune's D3D12 device without copying it
+    /// into Rune's pooled copy ring (defaults to `false`).
+    ///
+    /// This is a **preference, not a guarantee**. Rune direct-samples single-slice 2D
+    /// (`DepthOrArraySize == 1`, `MipLevels == 1`, `SampleDesc.Count == 1`,
+    /// `D3D12_TEXTURE_LAYOUT_UNKNOWN`) `BGRA8`, `RGBA16F`, `NV12`, and `P010` resources without
+    /// `D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE`, `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`, or
+    /// `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER` (and, for [`Self::from_d3d11_texture`], created
+    /// with `D3D11_BIND_SHADER_RESOURCE` and without `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`).
+    /// Ineligible resources (including multi-slice arrays and packed 4:4:4 `AYUV`/`Y410`) fall back
+    /// transparently to the pooled GPU copy path.
+    ///
+    /// # Synchronization prerequisite
+    ///
+    /// Direct sampling (like the existing copy path) is **fence-only**: synchronize producer
+    /// writes with a shared `ID3D11Fence`/`ID3D12Fence` ([`Self::acquire_fence`] /
+    /// [`Self::with_producer_fence`] and [`Self::release_fence`]) or ensure writes are already
+    /// complete before pushing, and leave the resource in `D3D12_RESOURCE_STATE_COMMON`. Native
+    /// D3D12 does not acquire `IDXGIKeyedMutex` on either path, so keyed-mutex-only producers
+    /// without additional cross-device synchronization are not safe on either the direct or copy
+    /// path.
+    ///
+    /// # Release timing and producer ring discipline
+    ///
+    /// Release timing depends on the path actually taken:
+    /// - **Direct-sampled frames** stay retained so Rune can redraw them across UI repaints.
+    ///   [`Self::release_fence`] and [`Self::on_release`] fire once only after the frame is
+    ///   retired (replaced, cleared, or dropped along with the renderer/importer and any
+    ///   `ImportedSurface`) **and** the last GPU submission sampling it has completed.
+    /// - **Copy-fallback frames** (and the `direct_sample(false)` default) keep copy-then-release
+    ///   timing: [`Self::release_fence`] is signaled on Rune's queue after the copy submission,
+    ///   and [`Self::on_release`] fires after that copy completes on the GPU.
+    ///
+    /// Producers opting in should keep a 2–3 texture ring (drop a new frame rather than blocking a
+    /// render callback when all slots are in use), use strictly monotonic 64-bit fence values
+    /// (never slot indices or modulo values), signal on the same D3D11 immediate context after
+    /// rendering, and hold NT handles via RAII. Composes with
+    /// [`GpuFrame`](crate::native_surface::GpuFrame) and
+    /// [`NativeSurface::push_gpu_frame`](crate::NativeSurface::push_gpu_frame).
+    pub fn direct_sample(mut self, enabled: bool) -> Self {
+        self.direct_sample = enabled;
+        self
+    }
+
+    /// Whether direct sampling was requested via [`Self::direct_sample`].
+    pub fn is_direct_sample(&self) -> bool {
+        self.direct_sample
+    }
+
     /// Wait on the fence shared under `name` (`ID3D11Fence`/`ID3D12Fence`) reaching `value` before
     /// copying this texture on Rune's D3D12 queue (see [`ProducerFence`]).
     pub fn acquire_fence(mut self, name: impl Into<String>, value: u64) -> Self {
@@ -229,8 +285,10 @@ impl SharedTexture {
         self
     }
 
-    /// Runs `f` once after Rune's D3D12 copy of this shared texture has finished executing on the
-    /// GPU — or immediately when the frame is dropped, fails validation, fails to import, is
+    /// Runs `f` once after Rune is done reading this shared texture on the GPU — after the pooled
+    /// D3D12 copy completes (default and copy fallback), or, when actually direct-sampled via
+    /// [`Self::direct_sample`], after the frame is retired and its last GPU sampling submission
+    /// completes — or immediately when the frame is dropped, fails validation, fails to import, is
     /// cleared, or is superseded before ever being drawn.
     ///
     /// Replaces any callback previously attached to this handle: when no other clone shares the
@@ -270,6 +328,25 @@ impl SharedTexture {
 
     pub(super) fn set_acquire(&mut self, fence: fence::WinFence) {
         self.acquire = Some(fence);
+    }
+
+    pub(super) fn set_direct_eligible_hint(&mut self, eligible: bool) {
+        self.direct_eligible_hint = eligible;
+    }
+
+    pub(super) fn wants_direct_sample(&self) -> bool {
+        self.direct_sample
+            && self.direct_eligible_hint
+            && self.array_slice == 0
+            && format::supports_direct_sample_format(self.format)
+    }
+
+    pub(super) fn mark_direct_sampled(&self, fence: Option<direct::DirectReleaseFence>) {
+        self.direct_state.arm(fence);
+    }
+
+    pub(crate) fn is_direct_sampled(&self) -> bool {
+        self.direct_state.is_active()
     }
 
     pub(super) fn source(&self) -> &SharedSource {

@@ -356,6 +356,8 @@ pub struct InputSpec {
     /// [`El::viewport_text_fill`]: override for viewport-bounded background shaping and off-screen eviction (`None` auto-enables at `>= 64 KiB`).
     #[doc(hidden)] pub viewport_text_fill: Option<bool>,
     pub decorations: SharedSpans,
+    /// Whether [`Self::decorations`] byte offsets index `TextEdit::text_with_preedit`.
+    #[doc(hidden)] pub decorations_with_preedit: bool,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     #[doc(hidden)] pub decoration_strikes: Vec<(u32, u32, Option<Color>)>,
     /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
@@ -366,6 +368,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     #[doc(hidden)] pub decoration_lines: Vec<crate::text::TextDecoration>,
+    /// [`El::span_box`] / [`El::span_boxes`] ranges over `edit.text`, mapped onto the drawn text.
+    #[doc(hidden)] pub decoration_span_boxes: Vec<crate::text::SpanBoxRun>,
     /// [`El::text_highlight`] ranges and collapsed caret markers over `edit.text`, shifted across
     /// concealed ranges and active IME preedit.
     #[doc(hidden)] pub highlights: Vec<crate::text::TextHighlight>,
@@ -381,6 +385,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub span_styles: Vec<crate::text::SpanStyle>,
     pub rich_style: crate::edit::RichStyle,
     #[doc(hidden)] pub code_block_style: crate::edit::CodeBlockStyle,
+    /// Optional [`SpanBox`](crate::SpanBox) drawn around [`Mark::Code`](crate::Mark::Code) ranges.
+    #[doc(hidden)] pub inline_code_box: Option<crate::text::SpanBox>,
     pub pill_icon: Option<PillIconFn>,
     #[doc(hidden)] pub pill_image: Option<PillImageFn>,
     pub pill_inline_image: Option<PillInlineImageFn>,
@@ -441,6 +447,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub autocapitalize: Option<Autocapitalize>,
     /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
     #[doc(hidden)] pub autocorrect: Option<bool>,
+    /// [`El::private_input`]: ask the input method not to learn from typed text (mirrored for offscreen virtual inputs).
+    #[doc(hidden)] pub private_input: bool,
     /// [`El::writing_tools`]: system Writing Tools (proofread, rewrite, summarize) behavior.
     #[doc(hidden)] pub writing_tools: WritingTools,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
@@ -636,11 +644,13 @@ impl InputSpec {
             byte_order_override: None,
             viewport_text_fill: None,
             decorations: SharedSpans::EMPTY,
+            decorations_with_preedit: false,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
             decoration_double_underlines: Vec::new(),
             decoration_overlines: Vec::new(),
             decoration_lines: Vec::new(),
+            decoration_span_boxes: Vec::new(),
             highlights: Vec::new(),
             line_fills: Vec::new(),
             line_widgets: Vec::new(),
@@ -649,6 +659,7 @@ impl InputSpec {
             span_styles: Vec::new(),
             rich_style: crate::edit::RichStyle::default(),
             code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
+            inline_code_box: None,
             pill_icon: None,
             pill_image: None,
             pill_inline_image: None,
@@ -686,6 +697,7 @@ impl InputSpec {
             autofill: None,
             autocapitalize: None,
             autocorrect: None,
+            private_input: false,
             writing_tools,
             substitutions_override: None,
             text_replacements: None,

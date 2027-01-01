@@ -7,7 +7,14 @@ use crate::vulkan::command::{CommandPoolRecycler, VulkanCommandPool};
 use crate::vulkan::pipeline::PoolTrimState;
 use crate::vulkan::{VulkanError, lock_unpoison, vk_ffi as vk};
 
-use super::{DescriptorArena, MAX_SETS_PER_CHUNK, PoolChunk};
+use super::{
+    DescriptorArena, MAX_SETS_PER_CHUNK, PoolChunk, plan_bind_group_layout_bindings,
+};
+use crate::types::{
+    BindGroupLayoutEntry, BindingType, BufferBindingType, ShaderStages, TextureSampleType,
+    TextureViewDimension,
+};
+use core::num::NonZeroU32;
 
 fn seed_chunks(arena: &DescriptorArena, specs: &[(u64, u64, u32)], next_id: u64) {
     let mut state = lock_unpoison(&arena.state);
@@ -18,6 +25,7 @@ fn seed_chunks(arena: &DescriptorArena, specs: &[(u64, u64, u32)], next_id: u64)
             id,
             raw: vk::DescriptorPool::from_raw(raw),
             live_sets,
+            has_combined: false,
         })
         .collect();
 }
@@ -53,7 +61,7 @@ fn allocate_scans_reverse_skips_full_and_reuses_earlier_chunk_id() {
 
     let mut visited = Vec::new();
     let got = arena
-        .try_allocate_existing_with(|pool| {
+        .try_allocate_existing_with(false, |pool| {
             visited.push(pool.as_raw());
             Ok(vk::DescriptorSet::from_raw(777))
         })
@@ -73,7 +81,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
     let mut visited = Vec::new();
     assert_eq!(
         empty
-            .try_allocate_existing_with(|pool| {
+            .try_allocate_existing_with(false, |pool| {
                 visited.push(pool.as_raw());
                 Ok(vk::DescriptorSet::from_raw(1))
             })
@@ -87,7 +95,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
 
     let mut visited = Vec::new();
     let got = arena
-        .try_allocate_existing_with(|pool| {
+        .try_allocate_existing_with(false, |pool| {
             let raw = pool.as_raw();
             visited.push(raw);
             match raw {
@@ -106,7 +114,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
     // so `allocate` creates a fresh `VkDescriptorPool` outside `self.state`.
     let mut visited = Vec::new();
     let exhausted = arena
-        .try_allocate_existing_with(|pool| {
+        .try_allocate_existing_with(false, |pool| {
             visited.push(pool.as_raw());
             Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY)
         })
@@ -117,7 +125,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
 
     // Fatal driver errors stop the scan immediately without probing older chunks.
     let mut visited = Vec::new();
-    let fatal = arena.try_allocate_existing_with(|pool| {
+    let fatal = arena.try_allocate_existing_with(false, |pool| {
         let raw = pool.as_raw();
         visited.push(raw);
         if raw == 33 {
@@ -129,6 +137,38 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
     assert!(matches!(fatal, Err(VulkanError::OutOfMemory)));
     assert_eq!(visited, vec![33, 22]);
     assert_eq!(chunk_live_counts(&arena), vec![(1, 6), (2, 4), (3, 3)]);
+}
+
+#[test]
+fn allocate_isolates_combined_image_sampler_chunks() {
+    let arena = DescriptorArena::new();
+    {
+        let mut state = lock_unpoison(&arena.state);
+        state.next_id = 3;
+        state.chunks = vec![
+            PoolChunk { id: 1, raw: vk::DescriptorPool::from_raw(10), live_sets: 0, has_combined: false },
+            PoolChunk { id: 2, raw: vk::DescriptorPool::from_raw(20), live_sets: 0, has_combined: true },
+        ];
+    }
+    let mut visited = Vec::new();
+    let got_std = arena
+        .try_allocate_existing_with(false, |pool| {
+            visited.push(pool.as_raw());
+            Ok(vk::DescriptorSet::from_raw(101))
+        })
+        .expect("standard allocation");
+    assert_eq!(got_std, Some((1, vk::DescriptorSet::from_raw(101))));
+    assert_eq!(visited, vec![10]);
+
+    visited.clear();
+    let got_comb = arena
+        .try_allocate_existing_with(true, |pool| {
+            visited.push(pool.as_raw());
+            Ok(vk::DescriptorSet::from_raw(202))
+        })
+        .expect("combined allocation");
+    assert_eq!(got_comb, Some((2, vk::DescriptorSet::from_raw(202))));
+    assert_eq!(visited, vec![20]);
 }
 
 #[test]
@@ -213,4 +253,102 @@ fn command_pool_recycler_take_excess_trims_to_keep_and_releases_lock() {
     let rest_ids: Vec<u64> = rest.iter().map(|p| p.raw.as_raw()).collect();
     assert_eq!(rest_ids, vec![1]);
     drop(rest);
+}
+
+fn uniform_entry(binding: u32, has_dynamic_offset: bool) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn external_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::ExternalTexture,
+        count: None,
+    }
+}
+
+#[test]
+fn plan_bind_group_layout_rejects_duplicates_and_synthetic_overflow() {
+    // Adjacent and non-adjacent duplicate bindings are rejected.
+    let dup_adj = plan_bind_group_layout_bindings(&[uniform_entry(0, false), uniform_entry(0, false)], false);
+    assert!(matches!(dup_adj, Err(VulkanError::InvalidArgument(_))));
+
+    let dup_non_adj = plan_bind_group_layout_bindings(
+        &[uniform_entry(2, false), uniform_entry(5, false), uniform_entry(2, true)],
+        false,
+    );
+    assert!(matches!(dup_non_adj, Err(VulkanError::InvalidArgument(_))));
+
+    // `u32::MAX` without ExternalTexture needs no synthetic binding and succeeds.
+    let max_no_ext = plan_bind_group_layout_bindings(&[uniform_entry(0, true), uniform_entry(u32::MAX, false)], false)
+        .expect("u32::MAX without ExternalTexture should succeed");
+    assert_eq!(max_no_ext.dynamic_offset_count, 1);
+    assert_eq!(max_no_ext.vk_bindings.len(), 2);
+    assert!(max_no_ext.external_params_bindings.is_empty());
+
+    // `u32::MAX` with ExternalTexture (either as the ExternalTexture or as a sibling) overflows.
+    let ext_at_max = plan_bind_group_layout_bindings(&[external_entry(u32::MAX)], false);
+    assert!(matches!(ext_at_max, Err(VulkanError::InvalidArgument(_))));
+
+    let sibling_at_max =
+        plan_bind_group_layout_bindings(&[external_entry(0), uniform_entry(u32::MAX, false)], false);
+    assert!(matches!(sibling_at_max, Err(VulkanError::InvalidArgument(_))));
+
+    // Single ExternalTexture with max == u32::MAX - 1 fits its companion buffer at u32::MAX.
+    let one_at_max_minus_1 = plan_bind_group_layout_bindings(&[external_entry(u32::MAX - 1)], false)
+        .expect("single ExternalTexture at u32::MAX - 1 should fit companion at u32::MAX");
+    assert_eq!(one_at_max_minus_1.external_params_bindings.as_slice(), &[(u32::MAX - 1, u32::MAX)]);
+    assert_eq!(one_at_max_minus_1.vk_bindings.len(), 2);
+    assert_eq!(one_at_max_minus_1.vk_bindings[0].binding, u32::MAX - 1);
+    assert_eq!(one_at_max_minus_1.vk_bindings[0].descriptor_count, 3);
+    assert_eq!(one_at_max_minus_1.vk_bindings[1].binding, u32::MAX);
+    assert_eq!(one_at_max_minus_1.vk_bindings[1].descriptor_type, vk::DescriptorType::UNIFORM_BUFFER);
+
+    // Two ExternalTexture entries with max == u32::MAX - 1 overflow on the second companion slot.
+    let two_at_max_minus_1 =
+        plan_bind_group_layout_bindings(&[external_entry(0), external_entry(u32::MAX - 1)], false);
+    assert!(matches!(two_at_max_minus_1, Err(VulkanError::InvalidArgument(_))));
+
+    // Two ExternalTexture entries with max == u32::MAX - 2 allocate distinct companion slots.
+    let two_at_max_minus_2 =
+        plan_bind_group_layout_bindings(&[external_entry(0), external_entry(u32::MAX - 2)], false)
+            .expect("two ExternalTextures at u32::MAX - 2 should allocate u32::MAX - 1 and u32::MAX");
+    assert_eq!(
+        two_at_max_minus_2.external_params_bindings.as_slice(),
+        &[(0, u32::MAX - 1), (u32::MAX - 2, u32::MAX)],
+    );
+
+    // Binding arrays of ExternalTexture are rejected, while normal texture arrays still gate PARTIALLY_BOUND.
+    let ext_array = plan_bind_group_layout_bindings(
+        &[BindGroupLayoutEntry { count: NonZeroU32::new(2), ..external_entry(0) }],
+        true,
+    );
+    assert!(matches!(ext_array, Err(VulkanError::InvalidArgument(_))));
+
+    let tex_array = plan_bind_group_layout_bindings(
+        &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: true },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: NonZeroU32::new(4),
+        }],
+        true,
+    )
+    .expect("texture array should still succeed");
+    assert!(tex_array.needs_indexing_flags);
+    assert_eq!(tex_array.binding_flags[0], vk::DescriptorBindingFlags::PARTIALLY_BOUND);
 }

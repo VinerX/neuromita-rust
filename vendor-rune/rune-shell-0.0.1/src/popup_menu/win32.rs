@@ -32,7 +32,7 @@ use winit::window::Window;
 use super::{PopupEntry, PopupMenu, Session, Show};
 use crate::native_menu::win32::escape_title;
 use crate::runtime::Waker;
-#[doc(hidden)] pub use crate::native_menu::win32::{OwnedMenu, format_item_label_with_access_key, format_title_with_access_key, wide};
+#[doc(hidden)] pub use crate::native_menu::win32::{OwnedMenu, format_item_label_with_access_key, format_item_label_with_hint, format_title_with_access_key, wide};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use crate::platform::win32::frame::menu::turn;
 use crate::platform::win32::frame::menu::{enter_menu_loop, set_turn_waker};
@@ -189,7 +189,7 @@ use crate::platform::win32::frame::menu::{enter_menu_loop, set_turn_waker};
                     let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED } | if item.checked { MF_CHECKED } else { 0 };
                     // Match mnemonics strictly against the original title, then append the
                     // separately escaped `" (badge)"` suffix before any `'\t'` shortcut column.
-                    let mut label = format_item_label_with_access_key(&item.title, item.access_key, item.key_equivalent.as_ref());
+                    let mut label = format_item_label_with_hint(&item.title, item.access_key, item.key_equivalent.as_ref(), item.shortcut_hint_text());
                     if let Some(badge) = item.badge_text() {
                         let suffix = format!(" ({})", escape_title(badge));
                         let at = label.find('\t').unwrap_or(label.len());
@@ -203,7 +203,10 @@ use crate::platform::win32::frame::menu::{enter_menu_loop, set_turn_waker};
                 PopupEntry::Submenu { title, menu, enabled } => {
                     let Some(submenu) = build(menu, ids) else { continue };
                     let flags = MF_STRING | MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
-                    let label = format_title_with_access_key(title, menu.access_key);
+                    let mut label = format_title_with_access_key(title, menu.access_key);
+                    if let Some(badge) = menu.badge_text() {
+                        label.push_str(&format!(" ({})", escape_title(badge)));
+                    }
                     if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&label).as_ptr()) != 0 {
                         std::mem::forget(submenu);
                     }

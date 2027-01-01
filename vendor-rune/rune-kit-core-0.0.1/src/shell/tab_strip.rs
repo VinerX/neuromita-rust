@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, PointerHandler, PointerPress, Spring, Tx, TxHandler};
+use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, PointerHandler, PointerPress, Spring, TextStyle, Tx, TxHandler};
 
 use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
@@ -162,6 +162,8 @@ impl<'a, S: 'static> TabItem<'a, S> {
         [set] closable(closable: bool) => core.closable;
         /// Highlights the tab while its context menu is open.
         [set] marked(marked: bool) => core.marked;
+        /// Draws and measures the title in italics (for example, a preview tab that the next open replaces). Default `false`.
+        [set] italic(italic: bool) => core.italic;
         /// Raise it to ring a background tab once (900 ms), as a prompt arriving does.
         [set] pulse(seq: u32) => core.pulse_seq;
         /// A field in place of the title while renaming in place. The tab doesn't drag meanwhile.
@@ -648,6 +650,10 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         self.core.tab_radius = Some(crate::tokens::metrics::non_neg(radius));
         self
     }
+    /// Overrides the font used to draw and measure tab titles (defaults to the kit's compact UI
+    /// type at medium weight with zero tracking). [`TabItem::italic`] still applies on top of it;
+    /// vertical subtitles keep `k.ty.ui_compact`.
+    pub fn title_font(mut self, font: TextStyle) -> Self { self.core.title_font = Some(font); self }
     crate::containers::scroll_bar_setters!(core.scroll_bar);
     /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
     /// as [`El::click_slop`] on tabs and group headers and [`El::drag_threshold`] for orthogonal

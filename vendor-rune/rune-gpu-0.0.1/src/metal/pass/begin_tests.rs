@@ -48,6 +48,17 @@ fn with_no_errors<R>(device: &exports::Device, f: impl FnOnce() -> R) -> R {
     out
 }
 
+fn with_validation_error<R>(device: &exports::Device, context: &str, f: impl FnOnce() -> R) -> R {
+    let val = device.push_error_scope(ErrorFilter::Validation);
+    let internal = device.push_error_scope(ErrorFilter::Internal);
+    let out = f();
+    let int_err = rune_core::task::block_on(internal.pop());
+    let val_err = rune_core::task::block_on(val.pop());
+    assert!(int_err.is_none(), "{context}: unexpected Metal internal error: {int_err:?}");
+    assert!(val_err.is_some(), "{context}: expected Metal validation error");
+    out
+}
+
 fn make_tex_2d(
     device: &exports::Device,
     label: &str,
@@ -529,4 +540,285 @@ fn dropped_unsubmitted_encoder_and_buffer_keep_shared_resolve_target_uninit() {
             assert_shared_r8_in_range(&device, &queue, &r8, 0..=0, &format!("unsubmitted shared finish={finish_before_drop}"));
         }
     });
+}
+
+#[test]
+fn render_pass_validates_scissor_rect_and_viewport_bounds() {
+    let Some((device, queue)) = open_metal() else { return };
+    let tex = make_tex_2d(
+        &device,
+        "scissor_viewport_rt",
+        64,
+        64,
+        2,
+        1,
+        1,
+        TextureFormat::Rgba8Unorm,
+        TextureUsages::RENDER_ATTACHMENT,
+    );
+    let mip0 = tex.create_view(&TextureViewDescriptor {
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let mip1 = tex.create_view(&TextureViewDescriptor {
+        base_mip_level: 1,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(mip0.raw.raw.extent, (64, 64));
+    assert_eq!(mip1.raw.raw.extent, (32, 32));
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("scissor_viewport_mip0"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &mip0,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        // (a) Out-of-bounds scissor (#12174 repro) emits Validation and must not pollute DynamicState.
+        with_validation_error(&device, "scissor 32+64 > 64", || rp.set_scissor_rect(32, 32, 64, 64));
+        with_validation_error(&device, "repeated invalid scissor", || rp.set_scissor_rect(32, 32, 64, 64));
+        // (b) Full-extent and zero-sized edge scissor rects succeed.
+        with_no_errors(&device, || rp.set_scissor_rect(0, 0, 64, 64));
+        with_no_errors(&device, || rp.set_scissor_rect(64, 64, 0, 0));
+        // (d) Invalid viewports emit Validation; negative-origin and zero-sized viewports succeed.
+        with_validation_error(&device, "viewport NaN x", || {
+            rp.set_viewport(f32::NAN, 0.0, 64.0, 64.0, 0.0, 1.0);
+        });
+        with_validation_error(&device, "viewport negative width", || {
+            rp.set_viewport(0.0, 0.0, -1.0, 64.0, 0.0, 1.0);
+        });
+        with_validation_error(&device, "viewport min_depth > max_depth", || {
+            rp.set_viewport(0.0, 0.0, 64.0, 64.0, 0.8, 0.2);
+        });
+        with_no_errors(&device, || rp.set_viewport(-12.0, -20.0, 128.0, 96.0, 0.0, 1.0));
+        with_no_errors(&device, || rp.set_viewport(0.0, 0.0, 0.0, 0.0, 0.0, 1.0));
+    }
+    {
+        // (c) Mip-1 pass uses 32x32 extent, not mip-0's 64x64.
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("scissor_viewport_mip1"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &mip1,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        with_no_errors(&device, || rp.set_scissor_rect(0, 0, 32, 32));
+        with_validation_error(&device, "mip1 scissor 33 > 32", || rp.set_scissor_rect(0, 0, 33, 32));
+    }
+    with_no_errors(&device, || {
+        queue.submit([enc.finish()]);
+        device.poll(PollType::wait_indefinitely()).expect("poll scissor_viewport pass");
+    });
+}
+
+fn expect_validation_error(device: &exports::Device, ctx: &str, f: impl FnOnce()) {
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    f();
+    let err = rune_core::task::block_on(scope.pop());
+    assert!(err.is_some(), "{ctx}: expected ErrorFilter::Validation error");
+}
+
+#[test]
+fn begin_render_pass_validates_attachment_invariants() {
+    let Some((device, _queue)) = open_metal() else { return };
+    let color_ops = Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store };
+    let ds_ops = Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store });
+
+    let rt = make_tex_2d(&device, "rt", 4, 4, 1, 1, 1, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let rt_view = rt.create_view(&TextureViewDescriptor::default());
+    let rt_big = make_tex_2d(&device, "rt_big", 8, 4, 1, 1, 1, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let rt_big_view = rt_big.create_view(&TextureViewDescriptor::default());
+    let sampled = make_tex_2d(&device, "sampled_only", 4, 4, 1, 1, 1, TextureFormat::Rgba8Unorm, TextureUsages::TEXTURE_BINDING);
+    let sampled_view = sampled.create_view(&TextureViewDescriptor::default());
+    let msaa = make_tex_2d(&device, "msaa4", 4, 4, 1, 1, 4, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let msaa_view = msaa.create_view(&TextureViewDescriptor::default());
+    let bgra = make_tex_2d(&device, "bgra", 4, 4, 1, 1, 1, TextureFormat::Bgra8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let bgra_view = bgra.create_view(&TextureViewDescriptor::default());
+    let depth = make_tex_2d(&device, "depth", 4, 4, 1, 1, 1, TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT);
+    let depth_view = depth.create_view(&TextureViewDescriptor::default());
+    let multi_mip = make_tex_2d(&device, "multi_mip", 4, 4, 2, 1, 1, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let multi_mip_view = multi_mip.create_view(&TextureViewDescriptor::default());
+    let array_tex = make_tex_2d(&device, "array_tex", 4, 4, 1, 2, 1, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+    let array_single_layer_view = array_tex.create_view(&TextureViewDescriptor {
+        base_array_layer: 1,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    let array_multi_layer_view = array_tex.create_view(&TextureViewDescriptor::default());
+    let tex3d = device.create_texture(&exports::TextureDescriptor {
+        label: Some("tex3d"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view3d = tex3d.create_view(&TextureViewDescriptor::default());
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+
+    // 1. Missing RENDER_ATTACHMENT usage (repro #1 from #12208).
+    expect_validation_error(&device, "TEXTURE_BINDING-only color view", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &sampled_view, depth_slice: None, resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+
+    // 2. depth_slice on 2D view (repro #2 from #12208) and missing / OOB depth_slice on 3D view.
+    expect_validation_error(&device, "depth_slice Some(99) on 2D view", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &rt_view, depth_slice: Some(99), resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "3D view missing depth_slice", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &view3d, depth_slice: None, resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "3D view OOB depth_slice", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &view3d, depth_slice: Some(2), resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    with_no_errors(&device, || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &view3d, depth_slice: Some(1), resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+
+    // 3. Empty pass, format class mismatch, multi-mip view, extent/sample mismatches, resolve rules.
+    expect_validation_error(&device, "empty render pass", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor::default()));
+    });
+    expect_validation_error(&device, "depth texture in color slot", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &depth_view, depth_slice: None, resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "color texture in depth-stencil slot", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            depth_stencil_attachment: Some(exports::RenderPassDepthStencilAttachment {
+                view: &rt_view, depth_ops: ds_ops, stencil_ops: None,
+            }),
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "multi-mip color attachment", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &multi_mip_view, depth_slice: None, resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    with_no_errors(&device, || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &array_single_layer_view, depth_slice: None, resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "multi-layer D2Array color attachment", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &array_multi_layer_view, depth_slice: None, resolve_target: None, ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "mismatched color extents", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[
+                Some(exports::RenderPassColorAttachment { view: &rt_view, depth_slice: None, resolve_target: None, ops: color_ops }),
+                Some(exports::RenderPassColorAttachment { view: &rt_big_view, depth_slice: None, resolve_target: None, ops: color_ops }),
+            ],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "mismatched color sample counts", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[
+                Some(exports::RenderPassColorAttachment { view: &rt_view, depth_slice: None, resolve_target: None, ops: color_ops }),
+                Some(exports::RenderPassColorAttachment { view: &msaa_view, depth_slice: None, resolve_target: None, ops: color_ops }),
+            ],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "resolve on single-sample color", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &rt_view, depth_slice: None, resolve_target: Some(&rt_view), ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "resolve format mismatch", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &msaa_view, depth_slice: None, resolve_target: Some(&bgra_view), ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "resolve extent mismatch", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &msaa_view, depth_slice: None, resolve_target: Some(&rt_big_view), ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+    expect_validation_error(&device, "resolve missing RENDER_ATTACHMENT", || {
+        drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &msaa_view, depth_slice: None, resolve_target: Some(&sampled_view), ops: color_ops,
+            })],
+            ..Default::default()
+        }));
+    });
+
+    // 4. Cross-device view ownership.
+    if let Some((other_device, _)) = open_metal() {
+        let foreign = make_tex_2d(&other_device, "foreign", 4, 4, 1, 1, 1, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT);
+        let foreign_view = foreign.create_view(&TextureViewDescriptor::default());
+        expect_validation_error(&device, "cross-device color view", || {
+            drop(enc.begin_render_pass(&exports::RenderPassDescriptor {
+                color_attachments: &[Some(exports::RenderPassColorAttachment {
+                    view: &foreign_view, depth_slice: None, resolve_target: None, ops: color_ops,
+                })],
+                ..Default::default()
+            }));
+        });
+    }
 }

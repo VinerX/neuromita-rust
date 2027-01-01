@@ -147,11 +147,11 @@ fn avif_ftyp_brand(bytes: &[u8]) -> Option<AvifBrand> {
     }
 }
 
-/// Whether `bytes` begin with an ISO-BMFF `ftyp` box of an AVIF brand (major or first 32
-/// compatible brands).
-pub(crate) fn is_avif(bytes: &[u8]) -> bool {
-    avif_ftyp_brand(bytes).is_some()
-}
+/// Whether `bytes` begin with an AVIF `ftyp` brand (major or first 32 compatible brands).
+pub(crate) fn is_avif(bytes: &[u8]) -> bool { avif_ftyp_brand(bytes).is_some() }
+
+/// Whether `bytes` begin with an `avis` sequence `ftyp` brand (major or first 32 compatible).
+pub(crate) fn is_avif_sequence(bytes: &[u8]) -> bool { avif_ftyp_brand(bytes) == Some(AvifBrand::Sequence) }
 
 /// Whether `bytes` begin with a well-formed ISO-BMFF `ftyp` box advertising a HEIF/HEIC brand
 /// without advertising `avif` or `avis`.
@@ -293,10 +293,6 @@ pub(crate) fn heif_parse_at_depth_for_test(bytes: &[u8], depth: usize) -> Result
     scan_summary(bytes, Mode::Heif, depth).map(|_| ()).map_err(BmffErr::into_heif)
 }
 
-/// Validates a HEIF/HEIC container header against `limits` and returns its primary `(width, height)`.
-pub(crate) fn heif_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
-    heif_parse_with_limits(bytes, limits).map_err(Into::into)
-}
 
 fn parse_heif_dims(bytes: &[u8], limits: ImageLimits) -> Res<(u32, u32)> {
     let s = scan_summary(bytes, Mode::Heif, 0)?;

@@ -104,8 +104,8 @@ unsafe impl<T> Sync for SyncSlice<T> {}
 /// Sized to 16 entries so expanded untyped `new_id` signatures (`usun`) stay strictly in bounds.
 pub static TYPES_NULL: SyncSlice<[*const WlInterface; 16]> = SyncSlice([ptr::null(); 16]);
 
-/// Stub C interface descriptor for `zwp_tablet_tool_v2`, referenced by unused opcode 2 of
-/// `wp_cursor_shape_manager_v1` so we avoid bundling `tablet-v2.xml`.
+/// Stub C interface descriptor for `zwp_tablet_tool_v2`, referenced by opcode 2 of
+/// `wp_cursor_shape_manager_v1` when `wayland-core` is built without `wayland`.
 pub static DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE: WlInterface = WlInterface {
     name: c"zwp_tablet_tool_v2".as_ptr(),
     version: 1,
@@ -208,10 +208,20 @@ unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
 }
 
 impl WaylandLib {
+    fn cached() -> &'static Option<Arc<Self>> {
+        static LIB: OnceLock<Option<Arc<WaylandLib>>> = OnceLock::new();
+        LIB.get_or_init(Self::load)
+    }
+
     /// Returns the lazily loaded `libwayland-client.so.0` handle, or `None` if unavailable.
     pub fn get() -> Option<Arc<Self>> {
-        static LIB: OnceLock<Option<Arc<WaylandLib>>> = OnceLock::new();
-        LIB.get_or_init(Self::load).clone()
+        Self::cached().clone()
+    }
+
+    /// Loads `libwayland-client.so.0` into the process-wide cache if not already attempted,
+    /// returning whether the library and all required symbols are available.
+    pub fn preload() -> bool {
+        Self::cached().is_some()
     }
 
     fn load() -> Option<Arc<Self>> {

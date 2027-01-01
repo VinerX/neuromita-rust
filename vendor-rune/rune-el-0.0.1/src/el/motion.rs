@@ -385,11 +385,26 @@ impl El {
         /// ```
         [el(e)] frame_motion(anim: impl Into<Anim>) => { e.cold.set_frame_motion(anim.into()); };
         /// Override the curve this element's own opacity changes on, with an optional delay
-        /// ([`AnimExt::delay`](crate::AnimExt::delay)). The first paint and explicit
-        /// instant/settle transactions still land immediately. A new element's entrance runs on
+        /// ([`AnimExt::delay`](crate::AnimExt::delay)). The first paint, unprompted commits, and
+        /// explicit instant/settle transactions still land immediately; pair with
+        /// [`opacity_in_unprompted`](Self::opacity_in_unprompted) to let this element fade on an
+        /// unprompted commit (such as a background worker result). A new element's entrance runs on
         /// its [`transition`](Self::transition) and multiplies this opacity; hold all of it with
         /// [`enter_delay`](Self::enter_delay).
         [el(e)] opacity_motion(anim: impl Into<Anim>) => { rune_core::render_used::mark_layer_isolation(); e.cold.set_opacity_motion(anim.into()); };
+        /// Allow this element's own [`opacity_motion`](Self::opacity_motion) to animate during an
+        /// unprompted commit (for example a `poll` applying a background worker's result) without
+        /// calling `Tx::animated()` on the whole commit, so sibling layout shifts and newly mounted
+        /// or unmounted elements in the same commit still land immediately.
+        ///
+        /// First frames, explicit [`Tx::instant`](crate::Tx::instant) and
+        /// [`Tx::settle`](crate::Tx::settle) commits, concealing commits, ancestor
+        /// [`instant_changes`](Self::instant_changes), hidden transitions, and off-screen elements
+        /// still land immediately.
+        [cold(opacity_in_unprompted)] opacity_in_unprompted() => {
+            rune_core::render_used::mark_layer_isolation();
+            true
+        };
         /// When this element travels, its leading edge moves on `lead` and its trailing edge on `trail`
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
@@ -435,7 +450,7 @@ impl El {
         /// roots whose initial page should appear whole without silencing in-page entrances later.
         [cold(mount_whole)] mount_whole() => true;
         /// How this element enters and exits when mounted or removed after the first frame
-        /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
+        /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade, or the view's [`Cx::default_transition`](crate::Cx::default_transition)). Because
         /// every element has this default fade, removing an element in an animated commit
         /// (`AppSpec::on_key`, `El::on_key`, `on_submit`, `on_press`) fades it out over 0.24 s,
         /// whereas commits that set [`Tx::instant`] or [`Tx::settle`] (such as typing in a
@@ -458,7 +473,7 @@ impl El {
         /// their height, and text it mounts shows whole. Motion already running keeps running, and
         /// streaming growth and loops keep moving. A handler that means the motion anyway calls
         /// [`Tx::animated`](crate::Tx::animated).
-        [el(e)] transition(t: Transition) => { if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else if t != Transition::none() { rune_core::render_used::mark_layer_isolation(); } e.cold.set_transition(t); };
+        [el(e)] transition(t: Transition) => { crate::el::used::mark_transition(&t); e.cold.set_transition(t); };
         /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
         /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
         /// [`Anim::INSTANT`]) in place of `Transition::springs`.

@@ -227,6 +227,7 @@ impl WindowBackend for WebWindow {
 
     fn focus_window(&self) {
         if let Some(i) = self.inner() {
+            i.window.focus().ok();
             i.raw.focus().ok();
         }
     }
@@ -319,6 +320,18 @@ impl WebWindow {
             if let Some(obs) = observer {
                 obs.reobserve();
             }
+        }
+    }
+
+    pub(crate) fn web_set_owned_focus_target(
+        &self,
+        predicate: Option<Box<dyn Fn(&web_sys::EventTarget) -> bool>>,
+    ) {
+        if let Some(i) = self.inner()
+            && let Ok(canvas) = i.canvas.try_borrow()
+            && let Ok(mut slot) = canvas.owned_focus_target.try_borrow_mut()
+        {
+            *slot = predicate.map(Rc::from);
         }
     }
 }

@@ -173,6 +173,8 @@ pub mod wayland {
             use crate::{KeyModifierState, Mods};
             #[path = "wayland/wire/input/tests.rs"]
             mod tests;
+            #[path = "wayland/wire/input/touch_tests.rs"]
+            mod touch_tests;
         }
         #[doc(hidden)]
         #[path = "."]
@@ -372,5 +374,7 @@ pub mod x11 {
         use super::geometry::{X11Rect, physical_to_logical};
         #[path = "x11/machine_tests.rs"]
         mod tests;
+        #[path = "x11/reactive_tests.rs"]
+        mod reactive_tests;
     }
 }

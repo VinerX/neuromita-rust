@@ -54,12 +54,14 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn show(&mut self, event_loop: &ActiveEventLoop) {
+        if self.retired_app_owner { return; }
         if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         self.reveal(event_loop, Reveal::Show, None);
     }
 
     #[doc(hidden)] pub fn open(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        if self.retired_app_owner { return; }
         if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         // Always read and clear the process's initial startup token env on the first window so
@@ -97,6 +99,9 @@ impl Host {
     /// Brings the window on screen (`Reveal`); a window closed for good stays closed.
     #[doc(hidden)] pub fn reveal(&mut self, event_loop: &ActiveEventLoop, reveal: Reveal, mut token: Option<String>) {
         if self.life.finished() || self.poll_gpu_loss() { return; }
+        self.native_handle.clear_vanish_snapshot();
+        #[cfg(target_os = "macos")]
+        { self.pending_fullscreen_release = false; }
         let mut built = false;
         #[cfg(target_os = "macos")]
         let (mut ordered_in, mut restored_hidden) = (false, false);
@@ -152,6 +157,8 @@ impl Host {
                             ordered_in |= !self.life.shown() || !w.is_visible_native();
                             restored_hidden |= w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk;
                         }
+                        restored_hidden |= self.note_hidden_surface_shown();
+                        self.sync_macos_panel_input();
                     }
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -170,6 +177,8 @@ impl Host {
                     self.sync_window_backdrop(true);
                 }
                 RevealEffect::Unminimize => {
+                    #[cfg(target_os = "macos")]
+                    { restored_hidden |= self.note_hidden_surface_shown(); }
                     if let Some(w) = &mut self.win {
                         #[cfg(target_os = "macos")]
                         {
@@ -191,6 +200,7 @@ impl Host {
                 RevealEffect::Shown { live } => {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     let was_shown = self.life.shown();
+                    self.first_present.cancel();
                     self.life.show();
                     self.native_handle.set_shown(true);
                     #[cfg(target_os = "macos")]
@@ -211,6 +221,8 @@ impl Host {
                     if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
                         self.note_window_restored();
                     }
+                    #[cfg(target_os = "macos")]
+                    if !self.is_away_for_hidden_surface() { restored_hidden |= self.note_hidden_surface_shown(); }
                     #[cfg(target_os = "windows")]
                     if let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) {
                         let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, false);
@@ -316,14 +328,15 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn focus(&mut self, event_loop: &ActiveEventLoop) {
-        if self.inspect_background_locked() {
+        if self.retired_app_owner || self.inspect_background_locked() {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.life.shown() && let Some(w) = self.win.as_mut() {
-            let _ = w.restore_hidden_drawable_internal();
-            if w.is_minimized_native() && !w.is_panel() {
-                w.native.prime.arm_window(crate::time::now());
+        if self.life.shown() {
+            let _ = self.note_hidden_surface_shown();
+            if let Some(w) = self.win.as_mut() {
+                let _ = w.restore_hidden_drawable_internal();
+                if w.is_minimized_native() && !w.is_panel() { w.native.prime.arm_window(crate::time::now()); }
             }
         }
         let Some(w) = self.shown_win() else { return };
@@ -381,12 +394,12 @@ impl Host {
         }
     }
 
-    /// Wayland: drains any deferred `Tx::open_url` links queued on the runtime and starts
-    /// non-blocking `xdg_activation_v1` token requests when the window is live, or falls back to
-    /// launching `xdg-open` immediately without a token.
+    /// Wayland: drains deferred `Tx::open_url`, `Tx::open_path`, and `Tx::reveal_path` requests and
+    /// starts non-blocking `xdg_activation_v1` token requests when the window is live, or launches
+    /// immediately without a token.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn flush_deferred_open_urls(&mut self, event_loop: Option<&ActiveEventLoop>) {
-        let links = self.app.rt_mut().host.take_pending_open_urls();
+        let links = crate::platform::activation::ExternalLaunch::take_pending(self.app.rt_mut());
         if links.is_empty() {
             return;
         }
@@ -431,7 +444,7 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             ready.extend(w.native.activator.flush_external_links());
         }
-        for link in self.app.rt_mut().host.take_pending_open_urls() {
+        for link in crate::platform::activation::ExternalLaunch::take_pending(self.app.rt_mut()) {
             ready.push((link, None));
         }
         self.launch_external_links(ready, event_loop);
@@ -440,7 +453,7 @@ impl Host {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn launch_external_links(
         &mut self,
-        links: Vec<(rune_el::open_url::Link, Option<String>)>,
+        links: Vec<(crate::platform::activation::ExternalLaunch, Option<String>)>,
         event_loop: Option<&ActiveEventLoop>,
     ) {
         if links.is_empty() {
@@ -448,11 +461,7 @@ impl Host {
         }
         let mut queued_callbacks = false;
         for (link, token) in links {
-            let result = self.app.rt_mut().host.open_link_with_token(&link, token.as_deref());
-            if let Some(f) = link.opened.as_ref().and_then(rune_el::open_url::Opened::take) {
-                self.app.rt_mut().url_opened(f, result);
-                queued_callbacks = true;
-            }
+            queued_callbacks |= link.dispatch(self.app.rt_mut(), token.as_deref());
         }
         if queued_callbacks {
             self.deliver_url_opened_callbacks(event_loop);

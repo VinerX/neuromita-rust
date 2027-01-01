@@ -24,7 +24,11 @@ readme = false
 license = "MIT"
 
 [features]
-default = ["wayland"]
+default = [
+    "wayland",
+    "kde-blur",
+]
+kde-blur = ["wayland"]
 wayland = ["wayland-core"]
 wayland-core = []
 
@@ -32,8 +36,14 @@ wayland-core = []
 name = "rune_wayland"
 path = "src/lib.rs"
 
+[[test]]
+name = "external_protocol"
+path = "tests/external_protocol.rs"
+
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -74,4 +84,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

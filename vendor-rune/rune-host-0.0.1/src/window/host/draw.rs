@@ -21,7 +21,7 @@ use crate::window::handle::native_window_number;
 use crate::window::state::{RestEvent, rest};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::acquire;
-use crate::window::surface::{BackoffEvent, Missed, Presented, Win, reblend_core};
+use crate::window::surface::{BackoffEvent, Missed, Presented, Win};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
@@ -40,6 +40,7 @@ use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 #[doc(hidden)] pub mod reacquire;
 #[doc(hidden)] pub mod settle;
 #[doc(hidden)] pub mod settle_pace;
+pub(crate) mod stall_step;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[doc(hidden)] pub use quiet::loop_step;
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
@@ -92,6 +93,7 @@ impl Host {
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
+        if resizing { self.revoke_stall_present(); }
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;
@@ -99,13 +101,18 @@ impl Host {
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
         #[cfg(target_os = "windows")]
         {
+            if self.transparent_cpu_fallback.is_pending() {
+                return;
+            }
             self.chores.note_frame_turn();
             self.look();
-            self.hand_over_if_done();
+            if cfg!(feature = "dx12-backend") {
+                self.hand_over_if_done();
+            }
             if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
                 return self.draw_cpu(resizing);
             }
-            if self.try_draw_drag_resize() {
+            if !cfg!(feature = "dx12-backend") || self.try_draw_drag_resize() {
                 return;
             }
         }
@@ -118,11 +125,13 @@ impl Host {
         // when AppKit already reports the window visible and unminimized (mirroring Windows' `look`).
         #[cfg(target_os = "macos")]
         if self.life.covered_by(crate::window::state::Cover::System) && !self.life.finished() {
+            self.revoke_stall_present();
             let _ = self.recover_stale_macos_system_cover();
         }
         // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
         #[cfg(target_os = "macos")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
+            self.revoke_stall_present();
             self.draw_cpu(resizing);
             self.sync_macos_launch_activity();
             return;
@@ -388,6 +397,7 @@ impl WindowFrame<'_> {
     }
 
     fn reblend_surface_inner(&mut self, after_step: Option<&mut crate::frame::host_step::StepInfo>) -> bool {
+        self.host.revoke_stall_present();
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut())
         else {
             return false;
@@ -432,8 +442,8 @@ impl WindowFrame<'_> {
                     || (self.host.wide_color_depth != rt.wide_color_depth()
                         && crate::window::is_wide_color_config(&l.config));
                 if needs_core {
-                    let ok = reblend_core(
-                        surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                    let ok = crate::window::surface::wayland_color::reblend_window_surface(
+                        &l.window, surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
                         &mut self.host.wide_color_depth, Some(&mut self.host.meter),
                     );
                     (ok, ok)
@@ -444,7 +454,13 @@ impl WindowFrame<'_> {
         };
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
         let (ok, bumped) = {
-            let ok = reblend_core(
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let ok = crate::window::surface::wayland_color::reblend_window_surface(
+                &l.window, surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                &mut self.host.wide_color_depth, Some(&mut self.host.meter),
+            );
+            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+            let ok = crate::window::surface::reblend_core(
                 surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
                 &mut self.host.wide_color_depth, Some(&mut self.host.meter),
             );

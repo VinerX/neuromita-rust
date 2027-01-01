@@ -8,7 +8,7 @@ pub enum OpenUrlError {
     Empty,
     /// Not a link: too long, has whitespace or control characters, or lacks a scheme or host.
     Invalid,
-    /// A scheme other than `http`, `https` or `mailto` (lowercased).
+    /// A scheme other than `http`, `https`, `mailto`, `tel` or `sms` (lowercased).
     UnsupportedScheme(String),
     /// The system couldn't open it, or this platform has no way to.
     Failed(String),
@@ -50,6 +50,9 @@ pub struct HistoryRequest {
     pub url: String,
     /// `Tx::open_url_same_tab`: replace the page on web rather than open a tab.
     pub same_tab: bool,
+    /// `Tx::open_in_app_browser`: prefer an in-app system browser sheet (`SFSafariViewController`
+    /// on iOS, Chrome Custom Tabs on Android), falling back to the default browser elsewhere.
+    pub in_app: bool,
     /// `Tx::open_url_redacted*`: omit the URL completely from failure logs and debug output.
     pub redact_logs: bool,
     /// `Tx::open_url_then`: what runs with the open's result.
@@ -65,6 +68,7 @@ impl std::fmt::Debug for Link {
             ds.field("url", &self.url);
         }
         ds.field("same_tab", &self.same_tab)
+            .field("in_app", &self.in_app)
             .field("redact_logs", &self.redact_logs)
             .field("opened", &self.opened)
             .finish()
@@ -98,10 +102,10 @@ impl crate::Tx {
     /// the link to copy. A link refused here returns its error and `on_result` never runs.
     ///
     /// What "took the link" means differs: macOS, Windows, and Android say whether a handler
-    /// opened it; Linux whether `xdg-open` started, not whether it found a browser. The web can't see a
-    /// blocked tab, since a tab opened without an opener is never handed back; it fails a link
-    /// asked for outside a click or key press, which browsers block, and reports `Ok(())` for
-    /// the rest. Headless runs and tests record the link and report `Ok(())`.
+    /// opened it; Linux tries the `OpenURI` portal (with `dbus`) and falls back to `xdg-open`,
+    /// failing on a non-zero exit within a few seconds and treating a still-running opener as
+    /// opened. The web can't see a blocked `noopener` tab; it fails calls outside a click or key
+    /// press and reports `Ok(())` otherwise. Headless runs record the link and report `Ok(())`.
     ///
     /// ```
     /// # use rune::{Tx, el};
@@ -116,7 +120,7 @@ impl crate::Tx {
     /// ```
     pub fn open_url_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: false, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, in_app: false, redact_logs: false, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -131,7 +135,7 @@ impl crate::Tx {
         on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
     ) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: false, opened: Some(opened_erased(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, in_app: false, redact_logs: false, opened: Some(opened_erased(on_result)) });
         Ok(())
     }
 
@@ -141,7 +145,7 @@ impl crate::Tx {
     /// [`crate::Runtime::take_url_requests`].
     pub fn open_url_redacted(&mut self, url: &str) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: None });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, in_app: false, redact_logs: true, opened: None });
         Ok(())
     }
 
@@ -169,7 +173,7 @@ impl crate::Tx {
     /// ```
     pub fn open_url_redacted_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, in_app: false, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -185,7 +189,7 @@ impl crate::Tx {
         on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
     ) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: false, redact_logs: true, opened: Some(opened_erased(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, in_app: false, redact_logs: true, opened: Some(opened_erased(on_result)) });
         Ok(())
     }
 
@@ -194,7 +198,7 @@ impl crate::Tx {
     /// `same_tab_router` handles, or one the browser loads, reports `Ok(())`.
     pub fn open_url_same_tab_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: false, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, in_app: false, redact_logs: false, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -210,7 +214,7 @@ impl crate::Tx {
         on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
     ) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: false, opened: Some(opened_erased(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, in_app: false, redact_logs: false, opened: Some(opened_erased(on_result)) });
         Ok(())
     }
 
@@ -219,7 +223,7 @@ impl crate::Tx {
     /// validated URL in [`crate::Runtime::take_url_requests`].
     pub fn open_url_same_tab_redacted(&mut self, url: &str) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: None });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, in_app: false, redact_logs: true, opened: None });
         Ok(())
     }
 
@@ -229,7 +233,7 @@ impl crate::Tx {
     /// still record the validated URL in [`crate::Runtime::take_url_requests`].
     pub fn open_url_same_tab_redacted_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, in_app: false, redact_logs: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -245,7 +249,21 @@ impl crate::Tx {
         on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(), OpenUrlError>, &mut crate::Tx) + 'static,
     ) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.cold_mut().open_urls.push(Link { url, same_tab: true, redact_logs: true, opened: Some(opened_erased(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, in_app: false, redact_logs: true, opened: Some(opened_erased(on_result)) });
+        Ok(())
+    }
+
+    /// Open an `http://` or `https://` page in an in-app system browser sheet without leaving the
+    /// app: `SFSafariViewController` on iOS and Chrome Custom Tabs on Android (falling back to the
+    /// default browser when no Custom Tabs provider is installed, and on macOS, Windows, Linux,
+    /// and web). For OAuth logins and redirect-based flows, use [`Tx::open_auth`](crate::Tx::open_auth).
+    ///
+    /// Rejects non-HTTP(S) schemes (including `mailto:`, `tel:`, `sms:`, `file:`, and
+    /// `javascript:`) with [`OpenUrlError::UnsupportedScheme`]. Headless runs and tests record the
+    /// validated URL for [`crate::Runtime::take_url_requests`].
+    pub fn open_in_app_browser(&mut self, url: &str) -> Result<(), OpenUrlError> {
+        let url = check_http_url(url)?;
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, in_app: true, redact_logs: false, opened: None });
         Ok(())
     }
 }
@@ -280,30 +298,46 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
 #[doc(hidden)] pub fn check_same_tab(url: &str) -> Result<String, OpenUrlError> { check_link(url, cfg!(target_arch = "wasm32")) }
 
 /// `check` for a web `<a href>` (the accessibility mirror and `--html` export): `http:`,
-/// `https:`, `mailto:`, or a relative path/query/fragment that isn't scheme-relative (`//`).
+/// `https:`, `mailto:`, `tel:`, `sms:`, or a relative path/query/fragment that isn't
+/// scheme-relative (`//`).
 #[doc(hidden)] pub fn check_href(url: &str) -> Result<String, OpenUrlError> { check_link(url, true) }
 
-/// `check` for a display-only web `<img src>` (`El::web_image`): `http:`, `https:`, or a
-/// relative path/query/fragment that isn't scheme-relative (`//`). Rejects `mailto:` and
-/// non-HTTP schemes.
-#[doc(hidden)] pub fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
+fn check_web_url(url: &str) -> Result<String, OpenUrlError> {
     let checked = check_link(url, true)?;
-    if checked.starts_with("mailto:") {
-        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
+    for scheme in ["mailto", "tel", "sms"] {
+        if checked.strip_prefix(scheme).is_some_and(|rest| rest.starts_with(':')) {
+            return Err(OpenUrlError::UnsupportedScheme(scheme.into()));
+        }
     }
     Ok(checked)
+}
+
+/// `check` for an absolute `http://` or `https://` URL (used by [`crate::Tx::open_in_app_browser`]
+/// and [`crate::Tx::open_auth`]). Rejects relative URLs, `mailto:`, `tel:`, `sms:`, `file:`,
+/// `javascript:`, and all other non-HTTP(S) schemes.
+#[doc(hidden)] pub fn check_http_url(url: &str) -> Result<String, OpenUrlError> {
+    let checked = check_link(url, false)?;
+    if checked.starts_with("https://") || checked.starts_with("http://") {
+        Ok(checked)
+    } else {
+        let scheme = checked.split_once(':').map_or("", |(s, _)| s);
+        Err(OpenUrlError::UnsupportedScheme(scheme.to_owned()))
+    }
+}
+
+/// `check` for a display-only web `<img src>` (`El::web_image`): `http:`, `https:`, or a
+/// relative path/query/fragment that isn't scheme-relative (`//`). Rejects `mailto:`, `tel:`,
+/// `sms:`, and other non-HTTP schemes.
+#[doc(hidden)] pub fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
+    check_web_url(url)
 }
 
 /// `check` for browser history mutations (`Tx::push_url`, `Tx::replace_url`, `rune::web::push_url`,
 /// `rune::web::replace_url`): accepts `http:`, `https:`, or a relative path/query/fragment that
 /// isn't scheme-relative (`//`), on every target so cross-platform apps and headless tests validate
-/// identically. Rejects `mailto:` and non-HTTP schemes.
+/// identically. Rejects `mailto:`, `tel:`, `sms:`, and other non-HTTP schemes.
 #[doc(hidden)] pub fn check_history_url(url: &str) -> Result<String, OpenUrlError> {
-    let checked = check_link(url, true)?;
-    if checked.starts_with("mailto:") {
-        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
-    }
-    Ok(checked)
+    check_web_url(url)
 }
 
 #[doc(hidden)] pub fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
@@ -330,6 +364,10 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
         "https"
     } else if scheme.eq_ignore_ascii_case("mailto") {
         "mailto"
+    } else if scheme.eq_ignore_ascii_case("tel") {
+        "tel"
+    } else if scheme.eq_ignore_ascii_case("sms") {
+        "sms"
     } else {
         return Err(OpenUrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
     };
@@ -347,6 +385,25 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
                 return Err(OpenUrlError::Invalid);
             }
         }
+        "tel" => {
+            if rest.is_empty()
+                || rest.starts_with("//")
+                || rest.contains(['[', ']'])
+                || has_ussd_char(rest)
+            {
+                return Err(OpenUrlError::Invalid);
+            }
+        }
+        "sms" => {
+            let recipient = rest.split_once('?').map_or(rest, |(r, _)| r);
+            if rest.is_empty()
+                || rest.starts_with("//")
+                || rest.contains(['[', ']'])
+                || has_ussd_char(recipient)
+            {
+                return Err(OpenUrlError::Invalid);
+            }
+        }
         _ => unreachable!(),
     }
     let mut out = String::with_capacity(canon_scheme.len() + 1 + rest.len());
@@ -354,6 +411,26 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
     out.push(':');
     out.push_str(rest);
     Ok(out)
+}
+
+/// Rejects literal or percent-encoded `*` and `#` so `tel:` and `sms:` recipients cannot carry
+/// USSD/MMI dialer codes.
+fn has_ussd_char(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' | b'#' => return true,
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1] == b'2'
+                && matches!(bytes[i + 2], b'a' | b'A' | b'3') =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn bad_percent(bytes: &[u8]) -> bool {
@@ -408,7 +485,7 @@ fn valid_authority(authority: &str) -> bool {
 /// - `http:` and `https:` keep only `scheme://host[:port]` (or `scheme://host[:port]/` for a
 ///   bare root URL without userinfo), replacing any userinfo, non-root path, query, or fragment
 ///   with `/<redacted>`.
-/// - `mailto:` becomes `mailto:<redacted>`.
+/// - `mailto:`, `tel:`, and `sms:` become `mailto:<redacted>`, `tel:<redacted>`, and `sms:<redacted>`.
 /// - Relative or unrecognized URLs become `<redacted>`.
 #[doc(hidden)] pub fn redact_url_for_log(url: &str) -> String {
     let url = url.trim();
@@ -438,6 +515,10 @@ fn valid_authority(authority: &str) -> bool {
             }
         } else if scheme.eq_ignore_ascii_case("mailto") {
             return "mailto:<redacted>".to_owned();
+        } else if scheme.eq_ignore_ascii_case("tel") {
+            return "tel:<redacted>".to_owned();
+        } else if scheme.eq_ignore_ascii_case("sms") {
+            return "sms:<redacted>".to_owned();
         }
     }
     "<redacted>".to_owned()
@@ -459,6 +540,11 @@ fn valid_authority(authority: &str) -> bool {
         format!("rune: open_url({}): {error}", redact_url_for_log(url))
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod pending;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub use pending::{OpenUrlPending, OpenUrlReply};
 
 #[cfg(test)]
 mod tests {
@@ -496,8 +582,25 @@ mod tests {
             ("https://example.com/", "https://example.com/"),
             ("https://example.com:443", "https://example.com:443"),
             ("mailto:user@example.com?body=secret", "mailto:<redacted>"),
+            ("tel:+1-415-555-0101", "tel:<redacted>"),
+            ("TEL:+14155550101", "tel:<redacted>"),
+            ("sms:+14155550101?body=secret", "sms:<redacted>"),
+            ("SMS:+14155550101", "sms:<redacted>"),
         ] {
             assert_eq!(redact_url_for_log(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn tel_and_sms_rejected_for_image_and_history_urls() {
+        use super::{OpenUrlError, check_history_url, check_image_url};
+        for (raw, scheme) in [
+            ("mailto:a@example.com", "mailto"),
+            ("tel:+1-415-555-0101", "tel"),
+            ("sms:+14155550101?body=Join%20me", "sms"),
+        ] {
+            assert_eq!(check_image_url(raw), Err(OpenUrlError::UnsupportedScheme(scheme.into())));
+            assert_eq!(check_history_url(raw), Err(OpenUrlError::UnsupportedScheme(scheme.into())));
         }
     }
 }

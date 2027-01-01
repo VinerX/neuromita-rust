@@ -114,9 +114,7 @@ pub(in crate::window::host) fn configure_runtime_core_common(
     trackpad_momentum: Option<bool>,
 ) {
     core.set_resize_edges_config(resize_edges, borderless);
-    core.set_trackpad_momentum(
-        trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
-    );
+    core.apply_trackpad_momentum(trackpad_momentum, crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
 }
 
 #[inline(never)]
@@ -184,6 +182,8 @@ pub(super) struct WindowHostConfig {
     pub(super) titlebar: Option<crate::Titlebar>,
     pub(super) logical_position: Option<(f64, f64)>,
     pub(super) initial_placement: Option<crate::WindowPlacement>,
+    pub(super) offscreen_placement: crate::OffscreenPlacement,
+    pub(super) full_screen_display: Option<crate::DisplayTarget>,
     pub(super) centered: bool,
     pub(super) macos_window: crate::MacWindowOptions,
     pub(super) windows_window: crate::WindowsWindowOptions,
@@ -204,6 +204,7 @@ pub(super) struct WindowHostConfig {
     pub(super) vsync: bool,
     pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) retain_large_damage: bool,
+    pub(super) layer_cache_budget: Option<u64>,
     #[cfg(any(
         target_os = "macos",
         target_os = "windows",
@@ -219,6 +220,7 @@ pub(super) struct WindowHostConfig {
     pub(super) keep_running: bool,
     pub(super) release_gpu: bool,
     pub(super) release_gpu_minimized: Option<std::time::Duration>,
+    pub(super) release_surface_hidden: Option<std::time::Duration>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
@@ -429,6 +431,8 @@ pub(super) fn finish_window_host(
             options: prep.options,
             logical_position: cfg.logical_position,
             initial_placement: cfg.initial_placement,
+            offscreen_placement: cfg.offscreen_placement,
+            full_screen_display: cfg.full_screen_display,
             centered: cfg.centered,
             macos_window: cfg.macos_window,
             windows_window: cfg.windows_window,
@@ -449,6 +453,7 @@ pub(super) fn finish_window_host(
             vsync: cfg.vsync,
             present_mode: cfg.present_mode,
             retain_large_damage: cfg.retain_large_damage,
+            layer_cache_budget: cfg.layer_cache_budget,
             native_handle: prep.base.native_handle,
             hooks: prep.hooks,
             on_frame_encoded: finish.on_frame_encoded,
@@ -480,6 +485,7 @@ pub(super) fn finish_window_host(
             inspect_socket: prep.base.inspect_socket,
             release_gpu: cfg.release_gpu,
             release_gpu_minimized: cfg.release_gpu_minimized,
+            release_surface_hidden: cfg.release_surface_hidden,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first: cfg.cpu_first,
             keyboard_dispatch: cfg.keyboard_dispatch,

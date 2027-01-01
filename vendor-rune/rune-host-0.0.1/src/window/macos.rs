@@ -229,6 +229,7 @@ mod live {
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
+                momentum_pace: Default::default(),
                 present: None,
                 present_log: None,
                 shadow: None,
@@ -236,12 +237,14 @@ mod live {
                 attention: Default::default(),
                 background_color: Default::default(),
                 panel,
+                transient_parent: self.native_handle.transient_parent_weak(),
                 materials,
                 native_views,
                 dot_cycles,
                 carets,
                 help: Default::default(),
                 cursor_sync: Default::default(),
+                same_app_blur: crate::platform::macos::app_active::SameAppBlur::new(self.wake.clone()),
                 full_screen,
                 edr_observer: None,
                 fn_key,
@@ -273,6 +276,7 @@ mod live {
             self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
+            if visible { self.sync_macos_panel_input(); }
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
             if !self.announce_created(false) {
                 self.finish_macos_post_frame_setup();
@@ -284,11 +288,13 @@ mod live {
 
         /// Draws a macOS frame on `CpuPainter` and presents it via `CALayer.contents`.
         #[doc(hidden)] pub fn draw_cpu(&mut self, resizing: bool) {
-            run_cpu_frame(self, resizing, MacCpuFrame);
+            run_cpu_frame(self, resizing, MacCpuFrame { interval: None });
         }
     }
 
-    struct MacCpuFrame;
+    struct MacCpuFrame {
+        interval: Option<crate::frame::work_interval::WorkIntervalGuard>,
+    }
 
     impl CpuFrameBackend for MacCpuFrame {
         const STEP_WHEN_HIDDEN: bool = true;
@@ -338,7 +344,16 @@ mod live {
                 SurfaceMode::Gpu => true,
             };
             let meter_paced = l.paced_for_stats() || state.resizing;
-            state.finish_gate(host, hidden, false, meter_paced, presumed_shown || backing_mismatch)
+            let gate = state.finish_gate(host, hidden, false, meter_paced, presumed_shown || backing_mismatch);
+            if !hidden && !matches!(gate, Gate::Skip) {
+                let period = crate::frame::work_interval::period_from_hz(
+                    host.win.as_ref().and_then(|l| l.cached_display_hz()),
+                );
+                self.interval = crate::frame::work_interval::begin(
+                    crate::frame::work_interval::frame_budget(period, None, now),
+                );
+            }
+            gate
         }
 
         fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {

@@ -73,7 +73,7 @@ pub(super) struct TableContainer {
 
 pub(super) enum Container {
     Root,
-    Quote,
+    Quote(super::map::QuoteMeta),
     List {
         ordered: bool,
         start: u64,
@@ -130,6 +130,9 @@ pub(super) struct Builder {
     pub(super) image_dests: Vec<(String, String)>,
     pub(super) skip_cell: bool,
     pub(super) tail: Tail,
+    pub(super) next_details: usize,
+    pub(super) in_summary: Option<super::details::SummaryBuf>,
+    pub(super) keep_inline_images: bool,
 }
 
 impl Builder {
@@ -156,6 +159,9 @@ impl Builder {
             image_dests: Vec::new(),
             skip_cell: false,
             tail: Tail::None,
+            next_details: 0,
+            in_summary: None,
+            keep_inline_images: false,
         }
     }
 
@@ -194,7 +200,7 @@ impl Builder {
                 .iter()
                 .enumerate()
                 .map(|(idx, (c, _, _))| match c {
-                    Container::Quote => 2,
+                    Container::Quote(_) => 2,
                     // A top-level streaming list (> 32 items) adds `g{}` + `c{}` chunk wrappers.
                     Container::List { .. } => if idx == 0 { 3 } else { 1 },
                     Container::Item(_) => 2,
@@ -379,7 +385,7 @@ impl Builder {
             Container::List { ordered, start, items, item_maps } => {
                 self.push(Block::List { start: ordered.then_some(start), items }, BlockMap::List(item_maps));
             }
-            Container::Quote => self.push(Block::Quote(blocks), BlockMap::Quote(maps)),
+            Container::Quote(alert) => self.push(Block::Quote(blocks), BlockMap::Quote(maps, alert)),
             Container::Table(tc) => {
                 let TableContainer { table: mut t, mut cells, head, mut rows, mut cell_maps, .. } = *tc;
                 if !cells.is_empty() {
@@ -397,6 +403,7 @@ impl Builder {
     /// [`Block::Image`] of its own, the text before it ending a paragraph and the text after it
     /// starting one. An image in a heading, a table cell, a link or emphasis stays in the line.
     pub(super) fn lift_image(&mut self, start: usize, end: usize, src: String, title: String) -> bool {
+        if self.keep_inline_images || self.in_summary.is_some() { return false; }
         let Some((InlineKind::Para, inl, open, map)) = self.inline.as_mut() else { return false };
         // An image still arriving (no source yet) stays its alt text until it is whole.
         if !open.is_empty() || end > inl.text.len() || src.is_empty() {

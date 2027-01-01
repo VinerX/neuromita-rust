@@ -181,7 +181,9 @@ impl LoopGate {
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
+        f.ui.set_layer_render_effects(rt.layer_render_effects());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_backdrop_blur_batching(rt.backdrop_blur_batching());
         f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_frame_wake(rt.live_wake());
     }
@@ -190,12 +192,15 @@ impl LoopGate {
     } else {
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
+        f.ui.set_dither(rt.dither());
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
+        f.ui.set_layer_render_effects(rt.layer_render_effects());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_backdrop_blur_batching(rt.backdrop_blur_batching());
         f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
@@ -274,6 +279,8 @@ impl LoopGate {
     want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
+    #[cfg(target_os = "windows")]
+    present_rect: Option<crate::window::damage::RectList<[i32; 4]>>,
     on_materials: &mut Option<crate::window::shell_hooks::OnMaterials>,
 ) -> PresentSubmitted {
     crate::window::shell_hooks::system_material_announce(on_materials, rt);
@@ -335,6 +342,14 @@ impl LoopGate {
                     } else {
                         None
                     };
+                    let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(rt);
+                    if let (
+                        winit::raw_window_handle::RawDisplayHandle::Wayland(display),
+                        winit::raw_window_handle::RawWindowHandle::Wayland(window),
+                    ) = layer.raw_handles()
+                    {
+                        live.native_views.sync_wayland(display, window, nv_draws, nv_scale);
+                    }
                     let wl_frame = layer.request_frame();
                     wayland_frame_id = wl_frame;
                     if want_present_feedback {
@@ -345,6 +360,10 @@ impl LoopGate {
                     }
                 }
                 Backing::Window(window) => {
+                    if super::toplevel::is_toplevel(window) {
+                        let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(rt);
+                        live.native_views.sync(window, nv_draws, nv_scale);
+                    }
                     if want_present_feedback {
                         let wp_seq = if super::toplevel::is_toplevel(window) {
                             if !live.wayland_present_probed {
@@ -374,6 +393,18 @@ impl LoopGate {
             let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             live.native_views.sync(hwnd, nv_draws);
         }
+        #[cfg(target_os = "windows")]
+        if super::draw::should_set_windows_overlay_present_rects(
+            prewarm,
+            gpu.is_lost(),
+            gpu.forces_whole_frames(),
+            live.compositor_pace.forces_whole_present(),
+            live.config.alpha_mode,
+            present_rect.as_ref().is_some_and(|r| !r.is_empty()),
+        ) && let Some(rects) = present_rect.as_ref()
+        {
+            super::draw::set_dx12_overlay_present_rects(&live.surface, rects.as_slice());
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let materials_ok = {
             let draws = crate::window::shell_hooks::system_material_windows_present_draws(rt);
@@ -383,7 +414,17 @@ impl LoopGate {
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        #[cfg(target_os = "windows")]
+        if gpu.is_lost() || live.surface.take_present_count_untracked() {
+            // A non-S_OK Present1 (for example DXGI_STATUS_OCCLUDED) did not advance the flip ring;
+            // force the next frame whole so CopyRing reseeds every back buffer in lockstep.
+            live.reset_damage();
+        }
         let uncommitted = live.surface.take_present_uncommitted();
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        if !uncommitted && !gpu.is_lost() {
+            live.native_views.after_present();
+        }
         #[allow(irrefutable_let_patterns)]
         if let Backing::Window(w) = &live.backing {
             if uncommitted {

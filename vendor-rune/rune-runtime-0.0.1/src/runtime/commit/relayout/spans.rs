@@ -124,6 +124,7 @@ fn cull_viewports_unchanged(
 }
 
 /// Captures runtime-level cross-boundary state before a `CommitKind::Remount` measurement starts.
+#[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
 pub(super) fn remount_boundary_env(
     this: &mut RuntimeCore,
     selection: &[layout_read::SelectedRange],
@@ -460,6 +461,15 @@ fn place_inline_with_undo(
 ) {
     if undo.saved_valid {
         let saved_len = undo.saved_slot_len;
+        if parent_idx < saved_len
+            && nodes[parent_idx].text_spec().is_some_and(|t| t.cold.ellipsis_el.is_some())
+            && !old_idx.is_dirty(parent_idx)
+            && !old_idx.has_undo_node(parent_idx, undo)
+        {
+            let idx = undo.updated_nodes.len();
+            undo.record_updated_node(parent_idx, nodes[parent_idx].clone());
+            old_idx.note_undo_node(parent_idx, idx, saved_len);
+        }
         let mut cur = next_present_in_tree(nodes, topo, parent_idx, parent_idx);
         while let Some(d) = cur {
             cur = next_present_in_tree(nodes, topo, parent_idx, d);
@@ -541,8 +551,17 @@ fn layout_one_text_slot(
         let w = (taffy.box_layout(node.taffy).w - ins[0] - ins[2]).max(0.0);
         let prev_text_epoch = node.text_epoch();
         let epoch_stale = prev_text_epoch != out.cur_text_epoch;
-        let reused_old = (ctx.has_old && i < ctx.saved_len && !old_idx.is_dirty(i))
-            .then(|| old_idx.undo_node_ref(i, undo).unwrap_or(node));
+        let reused_old = (ctx.has_old && i < ctx.saved_len).then(|| {
+            if !old_idx.is_dirty(i) {
+                Some(old_idx.undo_node_ref(i, undo).unwrap_or(node))
+            } else if node.input.is_some() && !node.rebuilt() && !undo.inserted.contains(&i) {
+                // `memo_reuse` puts reused inputs in `delta.updated` via `reset_reused_input_node`;
+                // recover the pre-commit node for `can_keep_reused_text_layout`'s ptr-eq check.
+                undo.updated_nodes.iter().find(|(k, _)| *k == i).map(|(_, n)| n).filter(|n| !n.geom_flags.is_exiting())
+            } else {
+                None
+            }
+        }).flatten();
         let has_inline = text_layout::needs_inline_placement(spec);
         let is_live = spec.cold.live.is_some();
         let reflow = reused_old.and_then(|old| {

@@ -32,15 +32,15 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         .expect("crates/rune/Cargo.toml must define native-surface feature");
     assert_eq!(
         native_surface_line.trim(),
-        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
+        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools?/native-surface"]"#,
     );
     assert!(
         !native_surface_line.contains("rune-media-av"),
         "rune native-surface must not pull in rune-media-av: {native_surface_line}"
     );
     assert!(
-        rune_manifest.contains(r#"media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools/media"]"#),
-        "rune media feature must imply native-surface and enable dep:rune-media-av, rune-host/media, and rune-devtools/media"
+        rune_manifest.contains(r#"media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools?/media"]"#),
+        "rune media feature must imply native-surface and enable dep:rune-media-av, rune-host/media, and rune-devtools?/media"
     );
     for (name, rel) in [
         ("crates/rune-host/Cargo.toml", "/../rune-host/Cargo.toml"),
@@ -130,6 +130,30 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
             "rune metal-backend must use weak {pkg}?/metal-backend so --no-default-features --features metal-backend does not link {pkg}: {rune_metal}"
         );
     }
+
+    let rune_dx12 = rune_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("dx12-backend = ["))
+        .expect("crates/rune/Cargo.toml must define dx12-backend feature");
+    for pkg in ["rune-media-surface", "rune-media-av"] {
+        assert!(
+            rune_dx12.contains(&format!(r#""{pkg}?/dx12-backend""#))
+                && !rune_dx12.contains(&format!(r#""{pkg}/dx12-backend""#)),
+            "rune dx12-backend must use weak {pkg}?/dx12-backend so --no-default-features --features dx12-backend does not link {pkg}: {rune_dx12}"
+        );
+    }
+    assert!(
+        !rune_dx12.contains("uber-shaders") && !rune_dx12.contains("full-runtime"),
+        "rune dx12-backend must not imply uber-shaders or full-runtime: {rune_dx12}"
+    );
+    let rune_direct_dx12 = rune_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("direct-dx12 = ["))
+        .expect("crates/rune/Cargo.toml must define direct-dx12 feature");
+    assert!(
+        rune_direct_dx12.contains(r#""dx12-backend""#),
+        "rune direct-dx12 must imply dx12-backend: {rune_direct_dx12}"
+    );
 
     assert!(
         rune_manifest.contains(r#"macos-media = ["media", "rune-media-av?/macos-media"]"#),
@@ -453,6 +477,10 @@ fn apple_gpu_backend_features_stay_default_on_and_docs_match_contract() {
         assert!(
             default_line.contains(r#""metal-backend""#),
             "metal-backend must stay enabled in default in {name}: {default_line}"
+        );
+        assert!(
+            default_line.contains(r#""dx12-backend""#),
+            "dx12-backend must stay enabled in default in {name}: {default_line}"
         );
         assert!(
             !default_line.contains(r#""wgpu-metal-fallback""#),

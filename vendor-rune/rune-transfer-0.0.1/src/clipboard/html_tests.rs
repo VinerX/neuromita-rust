@@ -28,6 +28,10 @@ fn active_content_goes() {
         ("<a href=\"javascript&#x00000000000000000000000000000000003a;alert(1)\">x</a>", "<a>x</a>"),
         ("<a href=\"javascript&unknownentity;alert(1)\">x</a>", "<a>x</a>"),
         ("<a href=\"//evil.example/x\">x</a>", "<a>x</a>"),
+        ("<a href=\"/\\evil.example/phish\">a</a>", "<a>a</a>"),
+        ("<a href=\"\\/javascript:alert(1)\">b</a>", "<a>b</a>"),
+        ("<a href=\"/&#92;evil.example/ent\">c</a>", "<a>c</a>"),
+        ("<a href=\"/&bsol;evil.example/ent\">d</a>", "<a>d</a>"),
         ("<a href='vbscript:x'>x</a>", "<a>x</a>"),
         ("<img src=\"data:image/svg+xml;base64,AAAA\">", "<img>"),
         ("<img src=\"data:image/png.svg;base64,AAAA\">", "<img>"),
@@ -71,6 +75,44 @@ fn active_content_goes() {
         ("a\0b", "ab"),
     ];
     for (dirty, want) in cases { assert_eq!(clean(dirty), want, "{dirty}"); }
+}
+
+#[test]
+fn srcset_validates_every_candidate_and_rejects_malformed_data_urls() {
+    let blocked = [
+        r#"<img srcset="data:image/png; 1x, javascript:void(0)">"#,
+        r#"<img srcset="data:image/png; 1x,javascript:void(0)">"#,
+        r#"<img srcset="data:image/png; 1x, data:image/svg+xml,<svg/onload=alert(1)>">"#,
+        r#"<img srcset="data:image/png; 1x">"#,
+        r#"<img srcset="DATA:IMAGE/PNG; 1x, javascript:void(0)">"#,
+        r#"<img srcset="data&#x3a;image/png; 1x, javascript:void(0)">"#,
+        r#"<img srcset="data:image/png;&#x20;1x&#x2c;&#x20;javascript:void(0)">"#,
+        "<img srcset=\"data:image/png;\t1x,\njavascript:void(0)\">",
+        r#"<img srcset="data:image/png;base64, 1x, javascript:void(0)">"#,
+        r#"<img srcset="data:image/png;base64,AAAA, javascript:void(0)">"#,
+        r#"<img srcset="data:image/png;base64,AAAA,javascript:void(0)">"#,
+        "<img srcset=\"data:image/png;\u{00A0}1x,javascript:void(0)\">",
+        r#"<img srcset="a.png (1x, javascript:void(0))">"#,
+        r#"<img srcset="a.png (1x, 2x), javascript:void(0)">"#,
+        r#"<img srcset="java&#x09;script:alert(1)">"#,
+        r#"<img srcset=", ,">"#,
+        r#"<img srcset="   ">"#,
+    ];
+    for dirty in blocked {
+        assert_eq!(clean(dirty), "<img>", "expected unsafe srcset stripped: {dirty:?}");
+    }
+
+    let kept = [
+        r#"<img srcset="data:image/png;base64,AAAA 1x, https://example.com/a.png 2x">"#,
+        r#"<img srcset="data:image/png;base64,AAAA, https://example.com/a.png">"#,
+        r#"<img srcset="data:image/png,AAAA 1x, data:image/webp;base64,BBBB 2x">"#,
+        r#"<img srcset="https://example.com/img?crop=0,0&amp;w=640 640w, https://example.com/img?crop=0,0&amp;w=1280 1280w">"#,
+        r#"<img srcset="https://cdn.example.com/w_300,c_fill/pic.jpg 1x, https://cdn.example.com/w_600,c_fill/pic.jpg 2x">"#,
+        r#"<img srcset="a.png 1x, b.png 2x,">"#,
+    ];
+    for safe in kept {
+        assert_eq!(clean(safe), safe, "expected valid srcset preserved: {safe:?}");
+    }
 }
 
 #[test]

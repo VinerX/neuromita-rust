@@ -26,7 +26,7 @@ pub struct OpenSequence {
     pinh_opacity: f32,
     pinh_paint_opacity: f32,
     painted_v: f32,
-    counts: [usize; 14],
+    counts: [usize; 15],
     rect: [f32; 4],
     was_pending: bool,
     pending_wake: bool,
@@ -291,7 +291,7 @@ fn active_opacity_sequence_value(
 }
 
 #[inline]
-fn layer_counts(paint: &paint_state::PaintState, surfaces_len: usize) -> [usize; 14] {
+fn layer_counts(paint: &paint_state::PaintState, surfaces_len: usize) -> [usize; 15] {
     let c = &paint.keep.or_init().cycles;
     [
         c.icons.len(),
@@ -306,6 +306,7 @@ fn layer_counts(paint: &paint_state::PaintState, surfaces_len: usize) -> [usize;
         paint.layer_motion_blurs.len(),
         paint.layer_scroll_fade_blurs.len(),
         paint.layer_drop_shadows.len(),
+        paint.layer_render_effects.len(),
         paint.backdrop_filters.len(),
         paint.effect_backdrops.len(),
     ]
@@ -354,7 +355,7 @@ pub(super) fn maybe_open_layer(
     {
         return;
     }
-    let end = super::super::slide::subtree_end(&rt.tree, info.node);
+    let Some(end) = layers::dense_subtree_end(rt, info.node) else { return };
     let counts = layer_counts(&rt.paint, rt.surfaces.len());
     rt.paint.keep.or_insert().cycles.open_sequence = Some(OpenSequence {
         node: info.node,

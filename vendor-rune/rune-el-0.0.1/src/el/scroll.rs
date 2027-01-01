@@ -13,6 +13,10 @@ impl El {
         x: rune_layout::prelude::Overflow,
         y: rune_layout::prelude::Overflow,
     ) {
+        let mut spec = spec;
+        if axes.y() && self.cold.maintain_visible.and_then(|m| m.threshold()).is_some() {
+            spec.stick_bottom = true;
+        }
         let cold = self.cold_mut();
         cold.scroll = Some(spec);
         cold.scroll_axes = axes;
@@ -78,10 +82,10 @@ impl El {
             e.viewport(spec, ScrollAxes::Both, rune_layout::prelude::Overflow::Scroll, rune_layout::prelude::Overflow::Scroll);
         };
         /// On a scroll viewport ([`El::scroll`], [`El::scroll_x`], or [`El::scroll_xy`]), configures
-        /// edge auto-scroll during an active in-app drag (see [`DragAutoScroll`]).
+        /// edge auto-scroll during an active in-app or external drag (see [`DragAutoScroll`]).
         ///
         /// By default every scroll viewport auto-scrolls while an in-app payload drag
-        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) holds the pointer near its edges. Pass
+        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) or external OS drag is near its edges. Pass
         /// [`DragAutoScroll::new`] to tune the edge zone and speed curve,
         /// [`DragAutoScroll::on_pointer_drag`] to also auto-scroll during held [`El::on_drag`] presses,
         /// or [`DragAutoScroll::disabled`] to turn edge auto-scroll off on this viewport.
@@ -185,7 +189,13 @@ impl El {
         };
         /// On a scroll viewport, the space [`Tx::scroll_into_view`] leaves between a revealed row and
         /// the edge it scrolls to, like CSS `scroll-padding`. The content's own ends still stop flush.
+        /// For independent per-edge insets, use [`El::scroll_margin_sides`] or [`El::scroll_padding_sides`].
         [el(e)] scroll_margin(pts: f32) => e.cold_mut().scroll_edges.margin = pts.max(0.0);
+        /// On a scroll viewport, per-edge reveal insets `[top, right, bottom, left]` in points for
+        /// [`Tx::scroll_into_view`], focus reveals, and caret reveals. Shares storage with
+        /// [`El::scroll_padding_sides`] (CSS `scroll-padding`) and overrides [`El::scroll_margin`].
+        /// Negative and non-finite values clamp to `0.0`; the content's own ends still stop flush.
+        [el(e)] scroll_margin_sides(sides: [f32; 4]) => e.set_scroll_padding_sides(sides);
         /// On a vertical scroll viewport, keep the row at the top of the view where it is when a
         /// commit changes the content above it (rows inserted, removed, grown or reflowed by a new
         /// width), as CSS `overflow-anchor: auto` does in a browser. The anchor is the first
@@ -537,7 +547,8 @@ impl ScrollSpec {
     /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
     #[doc(hidden)] pub keyboard_dismiss: KeyboardDismissMode,
     /// Packed bitmask: bits `0..=1` allow bounce when content fits (`bit 0 = X`, `bit 1 = Y`,
-    /// `El::always_bounce*`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
+    /// `El::always_bounce*`); bit `2` keeps direct touch momentum/rebound under Reduce Motion
+    /// (`El::scroll_keep_under_reduced_motion`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
     /// XOR'd with `DRAG_KINDS_DEFAULT` (`Touch`) so `0` remains the default
     /// (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub always_bounce: u8,
@@ -554,6 +565,8 @@ impl ScrollEdges {
     #[doc(hidden)] pub const ALWAYS_BOUNCE_Y: u8 = 1 << 1;
     /// Both axes bitmask for `always_bounce`.
     #[doc(hidden)] pub const ALWAYS_BOUNCE_BOTH: u8 = Self::ALWAYS_BOUNCE_X | Self::ALWAYS_BOUNCE_Y;
+    /// Bit in `always_bounce` keeping direct touch coast/rebound under Reduce Motion.
+    #[doc(hidden)] pub const KEEP_UNDER_REDUCED_MOTION: u8 = 1 << 2;
     /// Mouse bit for scroll-drag pointer kinds (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub const DRAG_KIND_MOUSE: u8 = 1 << 0;
     /// Touch bit for scroll-drag pointer kinds (enabled by default).
@@ -594,6 +607,12 @@ impl ScrollEdges {
     #[doc(hidden)] pub const fn always_bounce(&self, horizontal: bool) -> bool {
         let bit = if horizontal { Self::ALWAYS_BOUNCE_X } else { Self::ALWAYS_BOUNCE_Y };
         (self.always_bounce & bit) != 0
+    }
+
+    /// Whether direct touch coast, rebound, and snap flings remain active under Reduce Motion.
+    #[inline]
+    #[doc(hidden)] pub const fn keep_under_reduced_motion(&self) -> bool {
+        (self.always_bounce & Self::KEEP_UNDER_REDUCED_MOTION) != 0
     }
 
     #[inline]
@@ -659,8 +678,24 @@ mod drag_pointer_kinds;
 mod keyboard_dismiss;
 pub use keyboard_dismiss::KeyboardDismissMode;
 
+mod maintain;
+pub use maintain::MaintainVisibleContentPosition;
+
+mod offset_chain;
+mod focus_reveal;
+pub use focus_reveal::FocusReveal;
+
+mod key;
+pub use key::KeyScroll;
+
 mod overscroll;
 pub use overscroll::OverscrollBehavior;
+
+mod physics;
+pub use physics::{
+    HostMomentum, HostTrackpadScrollPhysics, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds,
+    SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics, WebTrackpadScrollPhysics,
+};
 
 mod snap;
 pub use snap::*;

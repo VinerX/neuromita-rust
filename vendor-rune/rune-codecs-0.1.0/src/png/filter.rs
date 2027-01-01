@@ -1,6 +1,12 @@
 //! PNG scanline filtering and unfiltering (all 5 RFC 2083 / ISO 15948 filter types).
 
+mod paeth;
+
 use crate::CodecError;
+
+#[cfg(test)]
+pub(crate) use paeth::paeth_stbi_i16;
+pub(crate) use paeth::unfilter_paeth_pair_shifted;
 
 /// Exact PNG scanline filter type byte (`0..=4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,17 +25,19 @@ pub(crate) fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let ai = i16::from(a);
     let bi = i16::from(b);
     let ci = i16::from(c);
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
+    let pa = (bi - ci).abs();
+    let pb = (ai - ci).abs();
+    let pc = (ai + bi - ci - ci).abs();
+    let mut best_d = pc;
+    let mut best_v = c;
+    if pb <= best_d {
+        best_d = pb;
+        best_v = b;
     }
+    if pa <= best_d {
+        best_v = a;
+    }
+    best_v
 }
 
 /// Reverses one PNG scanline filter from `src` into `dst`.
@@ -117,9 +125,7 @@ pub(crate) fn unfilter_row_shifted(
                 unfilter_sub_chunked::<3>(s, d, &mut a);
             });
         }
-        2 if shift >= 16 => {
-            apply_shifted_blocks::<16>(buf, prev, len, shift, unfilter_up_chunked);
-        }
+        2 => unfilter_up_shifted(prev, buf, len, shift),
         3 if bpp == 4 && shift >= 4 && has_prev => {
             let mut a = [0u8; 4];
             apply_shifted_blocks::<4>(buf, prev, len, shift, |p, s, d| {
@@ -144,13 +150,7 @@ pub(crate) fn unfilter_row_shifted(
                 unfilter_avg_noprev_chunked::<3>(s, d, &mut a);
             });
         }
-        4 if bpp == 4 && shift >= 4 => {
-            let mut a = [0u8; 4];
-            let mut c = [0u8; 4];
-            apply_shifted_blocks::<4>(buf, prev, len, shift, |p, s, d| {
-                unfilter_paeth_chunked::<4>(p, s, d, &mut a, &mut c);
-            });
-        }
+        4 if bpp == 4 => paeth::unfilter_paeth_shifted_4(prev, buf, len, shift),
         4 if bpp == 3 && shift >= 3 => {
             let mut a = [0u8; 3];
             let mut c = [0u8; 3];
@@ -210,16 +210,49 @@ fn unfilter_sub_chunked<const N: usize>(src: &[u8], dst: &mut [u8], a: &mut [u8;
 
 #[inline(always)]
 fn unfilter_up_chunked(prev: &[u8], src: &[u8], dst: &mut [u8]) {
-    let (pc, pr) = prev.as_chunks::<16>();
-    let (sc, sr) = src.as_chunks::<16>();
-    let (dc, dr) = dst.as_chunks_mut::<16>();
-    for ((p, s), d) in pc.iter().zip(sc).zip(dc) {
-        for k in 0..16 {
-            d[k] = s[k].wrapping_add(p[k]);
+    let (pc, pr) = prev.as_chunks::<32>();
+    let (sc, sr) = src.as_chunks::<32>();
+    let (dc, dr) = dst.as_chunks_mut::<32>();
+    // Load each 32-byte chunk by value and store through a local array so LLVM keeps
+    // vectorizing when `src` and `dst` come from `split_at_mut` under multi-CGU / ThinLTO
+    // builds (where per-byte writes fall back to unrolled scalar byte ops).
+    for ((&p, &s), d) in pc.iter().zip(sc).zip(dc) {
+        let mut out = [0u8; 32];
+        for k in 0..32 {
+            out[k] = s[k].wrapping_add(p[k]);
         }
+        *d = out;
     }
     for ((&p, &s), d) in pr.iter().zip(sr).zip(dr) {
         *d = s.wrapping_add(p);
+    }
+}
+
+/// Reverses an `Up`-filtered scanline from `buf[shift..shift + len]` into `buf[..len]` in a single
+/// flat 32-byte-chunked loop for any `shift >= 1`.
+///
+/// Each iteration copies all 32 source bytes `buf[i + shift..i + shift + 32]` into a local array
+/// before writing `buf[i..i + 32]`. Because the next iteration starts reading at
+/// `i + 32 + shift >= i + 33 > i + 32`, no iteration ever reads a byte overwritten by an earlier
+/// one, eliminating both the `apply_shifted_blocks` outer loop and the `shift < 64` `copy_within`
+/// pass while keeping LLVM auto-vectorization intact across multi-CGU, ThinLTO, and fat LTO.
+#[inline(always)]
+fn unfilter_up_shifted(prev: &[u8], buf: &mut [u8], len: usize, shift: usize) {
+    debug_assert!(shift >= 1 && buf.len() >= shift + len);
+    let (pc, pr) = prev[..len].as_chunks::<32>();
+    let mut i = 0usize;
+    for &p in pc {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&buf[i + shift..i + shift + 32]);
+        for k in 0..32 {
+            s[k] = s[k].wrapping_add(p[k]);
+        }
+        buf[i..i + 32].copy_from_slice(&s);
+        i += 32;
+    }
+    for &p in pr {
+        buf[i] = buf[i + shift].wrapping_add(p);
+        i += 1;
     }
 }
 

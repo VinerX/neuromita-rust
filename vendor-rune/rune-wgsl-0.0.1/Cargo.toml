@@ -27,10 +27,12 @@ license = "MIT"
 default = [
     "hlsl",
     "msl",
+    "sksl",
     "spv",
 ]
 hlsl = []
 msl = []
+sksl = []
 spv = []
 
 [lib]
@@ -79,4 +81,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

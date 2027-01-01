@@ -31,10 +31,15 @@ use super::{RichLayoutOptions, Span};
 
 pub(crate) mod cache;
 pub(crate) mod ink;
+mod layout;
 mod middle;
 mod stream;
 mod widths;
 pub use ink::{TextInk, ink};
+pub use layout::{
+    MeasuredGlyph, MeasuredGlyphRun, MeasuredLayout, layout, layout_styled,
+    layout_styled_no_wrap, layout_with,
+};
 pub use middle::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, fit_middle_with};
 pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -335,6 +340,7 @@ fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
             emoji_family,
             script_fallbacks,
             family_features,
+            family_size_adjust,
         } = measure_scope::measurer_snapshot();
         match m.as_deref_mut() {
             // Only the families, emoji family, script fallbacks, family features, or runtime-added faces changed: the loaded fonts stay.
@@ -344,6 +350,7 @@ fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
                 m.text.apply_emoji_family(emoji_family.as_deref());
                 m.text.apply_script_fallbacks(&script_fallbacks);
                 m.text.apply_family_features(&family_features);
+                m.text.apply_family_size_adjust(&family_size_adjust);
                 m.generation = epoch;
             }
             _ => {
@@ -351,6 +358,7 @@ fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
                 text.apply_emoji_family(emoji_family.as_deref());
                 text.apply_script_fallbacks(&script_fallbacks);
                 text.apply_family_features(&family_features);
+                text.apply_family_size_adjust(&family_size_adjust);
                 *m = Some(Box::new(Measurer {
                     generation: epoch,
                     fonts_generation,
@@ -471,5 +479,7 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
     out
 }
 
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod tests;

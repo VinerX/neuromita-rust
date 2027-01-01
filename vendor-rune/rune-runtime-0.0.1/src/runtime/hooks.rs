@@ -32,7 +32,7 @@ use super::*;
 #[doc(hidden)] pub use edit::edit;
 #[cfg_attr(not(any(feature = "a11y-tree", any(test, feature = "test-helpers"))), allow(unused_imports))]
 #[doc(hidden)] pub use edit::{
-    a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
+    a11y_edit_op, a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
     a11y_field_display_misspelled_in_bands, a11y_field_display_selection, a11y_field_select_bytes,
     a11y_field_selection, a11y_focused_input_hash, a11y_hash_input_line_cache,
     a11y_hash_input_node_print, a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text,
@@ -72,12 +72,12 @@ use super::*;
 #[doc(hidden)] pub use selection::selection;
 #[doc(hidden)] pub use selection::{apply_frozen_in_flatten, apply_frozen_offscreen};
 #[cfg(target_os = "macos")]
-#[doc(hidden)] pub use shell::share_forget_native;
+#[doc(hidden)] pub use shell::{auth_session_forget_native, share_forget_native};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use shell::share_show_in_window;
+#[doc(hidden)] pub use shell::{auth_session_show_in_window, share_show_in_window};
 #[cfg(any(not(target_arch = "wasm32"), any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use shell::user_presence_registered;
-#[doc(hidden)] pub use shell::share_registered;
+#[doc(hidden)] pub use shell::{payment_registered, user_presence_registered};
+#[doc(hidden)] pub use shell::{auth_session_registered, share_registered};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use virtuals::virtuals;
 #[doc(hidden)] pub use virtuals::virtual_frame_begins;

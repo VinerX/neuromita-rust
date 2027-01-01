@@ -292,6 +292,7 @@ impl<'t> Tree<'t> {
         if n.is_multiselectable() { states.push("multiselectable"); }
         if n.invalid().is_some() { states.push("invalid"); }
         if !secure && n.is_spelling_error() { states.push("spelling-error"); }
+        if !secure && n.is_highlighted() { states.push("highlighted"); }
         if n.is_modal() { states.push("modal"); }
         if n.is_busy() { states.push("busy"); }
         match n.toggled() {
@@ -449,12 +450,12 @@ fn collect_descendant_labels(
         if secure.is_some_and(|s| s.contains(&cid)) { continue; }
         let Some(&c) = nodes.get(&cid) else { continue };
         match c.role() {
-            Role::Label => if let Some(v) = c.value() {
+            Role::Label => if let Some(v) = c.value().filter(|s| !s.is_empty()) {
                 if *count > 0 { out.push(' '); }
                 out.push_str(v);
                 *count += 1;
             },
-            Role::Image => if let Some(l) = c.label() {
+            Role::Image => if let Some(l) = c.label().filter(|s| !s.is_empty()) {
                 if *count > 0 { out.push(' '); }
                 out.push_str(l);
                 *count += 1;

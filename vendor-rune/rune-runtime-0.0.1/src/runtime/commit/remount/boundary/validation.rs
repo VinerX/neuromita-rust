@@ -593,7 +593,10 @@ fn child_definite_in_flex_parent(
     scroll_idx: usize,
     n: &Node,
 ) -> Result<(), RemountBoundaryBlocker> {
-    if n.scroll.is_some()
+    // A horizontal-only scroller (such as a chip row beside a virtual list or grid) keeps its own
+    // height and scroll range and cannot become an eager-scroll-cull viewport; `admit_pre_emit`
+    // still rejects any scroller on the ancestor chain between a remounted plan and `scroll_idx`.
+    if (n.scroll.is_some() && n.scroll_axes != crate::el::ScrollAxes::X)
         || n.input.is_some()
         || n.ime_cursor()
         || n.is_secure()
@@ -611,7 +614,7 @@ fn child_definite_in_flex_parent(
             return Err(RemountBoundaryBlocker::SizingOrEpoch);
         }
         if let Some(r) = c.rare.get() {
-            if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
+            if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() || r.contents {
                 return Err(RemountBoundaryBlocker::InteriorHazard);
             }
             if has_live_size(&r.live) {
@@ -622,7 +625,7 @@ fn child_definite_in_flex_parent(
         }
     }
     if n.text_spec().is_some_and(|spec| {
-        spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
+        spec.cold.trailing_last_line.is_some() || spec.cold.ellipsis_el.is_some() || inline::has_auto_line_widgets(spec)
     }) {
         return Err(RemountBoundaryBlocker::InteriorHazard);
     }

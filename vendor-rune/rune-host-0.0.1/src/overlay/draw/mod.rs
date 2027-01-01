@@ -5,10 +5,17 @@ use super::*;
 use crate::window::DriverBridge;
 use crate::frame::host_step;
 
+#[cfg(any(target_os = "windows", test))]
+mod damage;
 mod present;
 #[doc(hidden)] pub mod warm;
 mod work;
 
+#[cfg(target_os = "windows")]
+pub(crate) use damage::{
+    set_dx12_overlay_present_rects, should_set_windows_overlay_present_rects,
+    windows_overlay_retained_damage_policy,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use present::{CoveredCommitGate, covered_commit_gate};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -29,6 +36,10 @@ use warm::layer_resize_scale;
     #[doc(hidden)] pub size: (u32, u32),
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
+    #[cfg(target_os = "windows")]
+    part: Option<crate::window::damage::RectList<[i32; 4]>>,
+    #[cfg(target_os = "windows")]
+    present_rect: Option<crate::window::damage::RectList<[i32; 4]>>,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
@@ -125,34 +136,48 @@ impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
         use crate::platform::layer_shell::Input;
-        let _input = (!matches!(input, Input::Focus(_) | Input::EnteredKeys(_) | Input::ClearEnteredKeys(_))
+        let _input = (!matches!(input, Input::Focus(_) | Input::EnteredKeys(_) | Input::ClearEnteredKeys(_) | Input::PointerTelemetry(_))
             && !(matches!(input, Input::Ime(_)) && !self.options.keys.takes_keys()))
             .then(crate::input::time::arrived_now);
         match input {
+            Input::PointerTelemetry(telemetry) => {
+                self.layer_pointer_telemetry = telemetry;
+                return;
+            }
             Input::Move(x, y) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_surface_move(app, x, y);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 return;
             }
             Input::Leave => {
+                self.layer_pointer_telemetry = None;
                 self.native_pointer_leave(app);
                 return;
             }
             Input::Cancel => {
+                self.layer_pointer_telemetry = None;
                 self.dispatch_pointer(app, pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
                 return;
             }
             Input::Button(down) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_button(app, crate::PointerButton::Primary, down);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::Secondary(down) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_button(app, crate::PointerButton::Secondary, down);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::ExtraButton(button, down) => {
+                let prev = app.rt_mut().replace_pointer_telemetry(self.layer_pointer_telemetry);
                 self.native_button(app, button, down);
+                let _ = app.rt_mut().replace_pointer_telemetry(prev);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
@@ -264,8 +289,8 @@ impl OverlayCore {
                 return;
             }
             Input::Ime(_) => return,
-            Input::OutsidePress(button) => {
-                self.deliver_outside_press(app, button);
+            Input::OutsidePress(press) => {
+                self.deliver_outside_press_detail(app, press);
                 return;
             }
             Input::FileDrop(step) => {
@@ -341,7 +366,7 @@ impl OverlayCore {
         rt: &RuntimeCore,
     ) -> crate::platform::wayland::drop::types::DropInterest {
         let (files, text) = rt.drop_target_kinds();
-        crate::platform::wayland::drop::types::DropInterest { files, text }
+        crate::platform::wayland::drop::types::DropInterest { files, text, mimes: false }
     }
 
     /// Syncs the overlay's computed `DropInterest` to its live or pending Wayland layer surface
@@ -481,6 +506,7 @@ impl OverlayCore {
             return false;
         }
         self.take_window_requests(app.rt_mut());
+        self.begin_drag_out(app.rt_mut());
         if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
             crate::frame::host_step::watch_element_shaders(renderer, gpu, app.rt_mut());
         }

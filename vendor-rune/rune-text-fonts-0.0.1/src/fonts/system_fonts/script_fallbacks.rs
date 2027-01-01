@@ -30,6 +30,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
             b"Beng" => "bn",
             b"Taml" => "ta",
             b"Thai" => "th",
+            b"Mymr" => "my",
             _ => continue,
         };
         if locale.is_none_or(|l| !l.eq_ignore_ascii_case(base)) && !retries.contains(&base) {
@@ -50,6 +51,7 @@ pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static s
         b"Arab" | b"Hebr" => &["Segoe UI", "Arial"],
         b"Deva" | b"Beng" | b"Taml" => &["Nirmala UI", "Nirmala Text"],
         b"Thai" => &["Leelawadee UI", "Tahoma"],
+        b"Mymr" => &["Myanmar Text"],
         _ => &[],
     }
 }
@@ -57,7 +59,7 @@ pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static s
 pub fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
         0x1100..=0x11FF | 0x2E80..=0x2FDF | 0x2FF0..=0x303F | 0x3040..=0x31FF | 0x3200..=0x4DBF | 0x4E00..=0x9FFF
-        | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+        | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
 }
 
 /// Deduplicated family IDs resolved from a single slot CSS list (`sans` or `mono`).
@@ -105,7 +107,8 @@ const CJK_RANGES: &[(u32, u32)] = &[
     (0xA960, 0xA97F),
     (0xAC00, 0xD7FF),
     (0xF900, 0xFAFF),
-    (0xFE30, 0xFE4F),
+    (0xFE10, 0xFE1F),
+    (0xFE30, 0xFE6F),
     (0xFF00, 0xFFEF),
     (0x20000, 0x3FFFF),
 ];
@@ -262,6 +265,9 @@ fn family_covers_cjk(collection: &Collection, id: FamilyId) -> bool {
     else {
         return false;
     };
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return false;
+    }
     let data: &[u8] = font.blob().as_ref();
     let Ok(face) = rune_font::FontRef::from_index(data, font.index()) else {
         return false;

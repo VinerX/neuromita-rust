@@ -145,6 +145,7 @@ pub(in crate::layers) fn compute_strip_render_sig(
             || child.mask.is_some()
             || child.motion_blur.is_some()
             || child.drop_shadow.is_some()
+            || child.render_effect.is_some()
             || child.scroll_fade_blur.is_some()
             || child.fade_stops.is_some()
         {
@@ -155,6 +156,7 @@ pub(in crate::layers) fn compute_strip_render_sig(
             Disposition::Skip => (0u32, [0.0; 4]),
             Disposition::Inline => (1u32, [0.0; 4]),
             Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
+            Disposition::InlineErase => (6u32, [0.0; 4]),
             Disposition::Render { rect, cache: None } => (2u32, rect),
             _ => return None,
         };

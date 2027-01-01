@@ -184,7 +184,7 @@ impl OffsetTrackSlot {
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
         || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit() || h.edge_drags.is_some() || h.drop.is_some() || h.app_drop.is_some())
         || m.text_spec().is_some_and(|t| t.selectable || t.cold.get().is_some_and(|tc| {
-            !tc.links.is_empty() || !tc.helps.is_empty() || tc.on_hover_offset.is_some()
+            !tc.links.is_empty() || !tc.span_hovers.is_empty() || !tc.helps.is_empty() || tc.on_hover_offset.is_some()
         }))
 }
 
@@ -201,11 +201,11 @@ fn node_vis_plain(m: &Node, allow_motion_snaps: bool) -> bool {
         && m.vis.cutouts.is_empty() && m.vis.clip.is_none()
         && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
         && m.vis.opacity >= 1.0 && m.vis.layer_opacity >= 1.0 && m.vis.paint_alpha == 1.0
-        && m.vis.group_opacity.is_none() && !m.group_fade() && m.vis.blend_mode().is_normal() && m.vis.layer_filter().is_linear() && !m.vis.layer_mips()
+        && m.vis.group_opacity.is_none() && !m.group_fade() && m.vis.blend_mode().is_normal() && m.vis.layer_filter().is_linear() && !m.vis.layer_mips() && !m.vis.layer_isolated()
         && m.static_scale == 1.0 && !m.scale_track() && !m.vis.screen_box()
         && !m.vis.resolve_screen_units(crate::el::ScreenScale::NONE).any()
         && m.vis.cold.get().is_none_or(|vc| {
-            vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.dot_cycle.is_none()
+            vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.render_effect.is_none() && vc.dot_cycle.is_none()
                 && !vc.hairline && vc.growth_card.is_none() && !vc.no_offset_snap && vc.paint_contain.is_none()
                 && (allow_motion_snaps || !vc.motion_snaps) && !vc.clip_in_scroll && !vc.clip_fade_while_moving
                 && vc.slant == 0.0 && vc.affine.is_none() && vc.rotate_x == 0.0 && vc.rotate_y == 0.0
@@ -260,8 +260,8 @@ fn stationary_clipped_ancestors(rt: &RuntimeCore, parent: usize) -> bool {
         if an.looping.is_some() || an.growth.is_some() || an.sticky.is_some()
             || an.above.is_some() || an.vis_flags.raise() || rt.paint.is_lifted_anchor(p)
             || an.vis_flags.cache() || an.vis.effect.is_some() || an.vis.backdrop_blur > 0.0
-            || !an.vis.cutouts.is_empty() || !an.vis.blend_mode().is_normal() || !an.vis.layer_filter().is_linear() || an.vis.layer_mips() || an.vis.layer_opacity < 1.0
-            || an.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.mask.is_some() || vc.motion_blur.is_some())
+            || !an.vis.cutouts.is_empty() || !an.vis.blend_mode().is_normal() || !an.vis.layer_filter().is_linear() || an.vis.layer_mips() || an.vis.layer_isolated() || an.vis.layer_opacity < 1.0
+            || an.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.mask.is_some() || vc.motion_blur.is_some() || vc.render_effect.is_some())
             || (has_active && store.is_node_animating(an.id))
             || an.live.iter().any(|b| matches!(b.property, Property::Offset | Property::Scale | Property::Rotation
                 | Property::RotateX | Property::RotateY | Property::Rect | Property::Width | Property::Height
@@ -302,7 +302,7 @@ fn range_conflicts(
         || c.rotations.iter().any(|r| pt(r.node)) || c.icons.iter().any(|ic| ic.at >= inst.start && ic.at < inst.end) || c.caret_pulse.as_ref().is_some_and(|cp| pt(cp.node))
         || sorted_key_in_range(&p.element_shaders, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_masks, is, ie, |d| d.layer_instance)
         || sorted_key_in_range(&p.layer_motion_blurs, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_scroll_fade_blurs, is, ie, |d| d.layer_instance)
-        || sorted_key_in_range(&p.layer_drop_shadows, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.backdrop_filters, is, ie, |d| d.instance)
+        || sorted_key_in_range(&p.layer_drop_shadows, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_render_effects, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.backdrop_filters, is, ie, |d| d.instance)
         || sorted_key_in_range(&p.effect_backdrops, is, ie, |d| d.at) || sorted_has_in_range(&p.selection_rect_indices, inst.start, inst.end)
 }
 
@@ -376,7 +376,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
             let (mk, cl) = (&rt.instances[ms as usize], &rt.instances[ms as usize + 1]);
             if mk.kind() != Some(Kind::Layer) || cl.kind() != Some(Kind::LayerEnd) || mk.params[3] != 1.0
                 || layer_blur::sigma(mk.params[2]) != 0.0 || mk.fill[3] < 1.0
-                || mk.layer_blend() != Blend::SourceOver || !mk.layer_blend_mode().is_normal() || !mk.layer_filter().is_linear() || mk.layer_mips()
+                || mk.layer_blend() != Blend::SourceOver || !mk.layer_blend_mode().is_normal() || !mk.layer_filter().is_linear() || mk.layer_mips() || mk.layer_isolated()
                 || mk.layer_transform().is_some() || mk.layer_fade_stops().is_some() || mk.fade != [0; 4]
                 || mk.clip.map(f32::to_bits) != ctx.pinh_paint_clip.map(f32::to_bits)
                 || unpack_u64_f32(mk.radii) != m.id.0 || unpack_u64_f32(mk.uv) != entry.signature { return None; }
@@ -405,7 +405,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                     || !cm.vis.cutouts.is_empty() || cm.static_scale != 1.0 || cm.scale_track()
                     || cm.vis.screen_box() || cm.vis.resolve_screen_units(crate::el::ScreenScale::NONE).any()
                     || cm.vis.cold.get().is_some_and(|vc| vc.dot_cycle.is_some() || vc.shader.is_some()
-                        || vc.mask.is_some() || vc.motion_blur.is_some() || vc.hairline || vc.growth_card.is_some()
+                        || vc.mask.is_some() || vc.motion_blur.is_some() || vc.render_effect.is_some() || vc.hairline || vc.growth_card.is_some()
                         || vc.slant != 0.0 || vc.affine.is_some() || vc.rotate_x != 0.0 || vc.rotate_y != 0.0
                         || vc.transform_3d.is_some()
                         || (has_ver && vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned())))

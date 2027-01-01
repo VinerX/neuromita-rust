@@ -20,6 +20,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has inline `.link(..)` spans")
     } else if !t.cold.helps.is_empty() {
         Some("it has `.text_help(..)` ranges")
+    } else if !t.cold.span_hovers.is_empty() {
+        Some("it has `.span_hover(..)` ranges")
     } else if !t.cold.pills.is_empty() {
         Some("it has inline `.pill(..)` chips")
     } else if !t.cold.isolates_slice().is_empty() {
@@ -42,6 +44,10 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.no_wrap_range(..)` ranges")
     } else if !t.cold.case_ranges.is_empty() {
         Some("it has `.text_case_range(..)` ranges")
+    } else if !t.cold.text_stroke_ranges.is_empty() {
+        Some("it has `.text_stroke_range(..)` ranges")
+    } else if !t.cold.text_shadow_ranges.is_empty() {
+        Some("it has `.text_shadow_range(..)` ranges")
     } else if !t.cold.concealed.is_empty() {
         Some("it has `.conceal(..)` ranges")
     } else if !t.cold.replacements.is_empty() {
@@ -62,6 +68,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.a11y_replace(..)` or `.a11y_exclude(..)` ranges")
     } else if t.cold.trailing_last_line.is_some() {
         Some("it has `.trailing_on_last_line(..)`")
+    } else if t.cold.ellipsis_el.is_some() {
+        Some("it has `.ellipsis_el(..)`")
     } else if !t.cold.line_widgets.is_empty() {
         Some("it has `.line_widget(..)`")
     } else if !t.cold.line_layouts.is_empty() {
@@ -134,6 +142,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                     extra.strikes = strikes;
                     extra.text_decorations = text_decorations;
                     extra.trailing_last_line = None;
+                    extra.ellipsis_el = None;
                     extra.hanging_indent = crate::text::HangingIndent::None;
                     extra.line_layouts.clear();
                     extra.advance_in = None;
@@ -400,8 +409,9 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                 0x7472_6169_6c69_6e67u64
                     ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95)
                     ^ u64::from(tr.child).rotate_left(13)
-            }) ^ if e.line_widgets.is_empty() { 0 } else { crate::text::mix_line_widgets(0, &e.line_widgets) }
+            }) ^ e.ellipsis_el.map_or(0, |c| 0x656c_6c5f_656c_0002u64 ^ u64::from(c).rotate_left(17)) ^ if e.line_widgets.is_empty() { 0 } else { crate::text::mix_line_widgets(0, &e.line_widgets) }
                 ^ if e.line_layouts.is_empty() { 0 } else { crate::text::mix_line_layouts(0, &e.line_layouts) }
+                ^ e.text_wrap.map_or(0, |w| (w as u64 + 1).wrapping_mul(0x7477_7261_7000_0001))
                 ^ e.text_path.as_deref().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
                 ^ match e.text_columns.hash_bits() {
                     (1, 0, 0, 1, 1) => 0,

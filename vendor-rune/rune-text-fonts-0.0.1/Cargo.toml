@@ -37,6 +37,7 @@ embedded-mono = []
 embedded-sans = ["dep:rune-deflate"]
 test-hooks = []
 web-browser = ["dep:wasm-bindgen"]
+web-platform-text = ["web-browser"]
 woff2 = ["dep:rune-brotli"]
 
 [lib]
@@ -65,6 +66,7 @@ path = '..\rune-text-types'
 
 [dependencies.rune-unicode]
 path = '..\rune-unicode'
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
@@ -84,6 +86,8 @@ features = ["core-text"]
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -124,4 +128,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

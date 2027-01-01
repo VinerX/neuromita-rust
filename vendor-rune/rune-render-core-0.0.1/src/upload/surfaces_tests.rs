@@ -526,33 +526,7 @@ fn edr_headroom_for_target_clamps_sdr_and_srgb_blend_destinations() {
 }
 
 fn scaled_test_device() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-    #[cfg(target_os = "windows")]
-    {
-        desc.backends = rune_gpu::Backends::DX12;
-    }
-    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-    let instance = rune_gpu::Instance::new(desc);
-    let pick = match rune_gpu::pick::pick(&instance, None, false) {
-        Ok(pick) => pick,
-        Err(err) => {
-            rune_gpu::skip_test_without_gpu(&err);
-            return None;
-        }
-    };
-    let limits = rune_gpu::Limits::downlevel_defaults()
-        .using_resolution(pick.adapter.limits())
-        .using_alignment(pick.adapter.limits());
-    Some(
-        rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
-            label: Some("rune-render-surfaces-scaled-test"),
-            required_features: rune_gpu::backend::free_features(&pick.adapter),
-            required_limits: limits,
-            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .expect("request_device failed for selected adapter"),
-    )
+    crate::test_gpu::picked_device_and_queue()
 }
 
 fn make_scaled_paint(mock: &MockSurface, srgb_blend: bool) -> crate::ScaledPaint {
@@ -570,6 +544,7 @@ fn make_scaled_paint(mock: &MockSurface, srgb_blend: bool) -> crate::ScaledPaint
         layer_motion_blurs: Vec::new(),
         layer_scroll_fade_blurs: Vec::new(),
         layer_drop_shadows: Vec::new(),
+        layer_render_effects: Vec::new(),
         backdrop_filters: Vec::new(),
         effect_backdrops: Vec::new(),
         backdrop_pad: [0; 4],
@@ -662,4 +637,55 @@ fn prepare_scaled_preserves_linear_hdr_headroom_from_srgb_window() {
             (Some(Tf::Bgra8Unorm), true, 1.0),
         ]
     );
+}
+
+#[test]
+fn prepare_surfaces_waits_for_in_flight_build_only_when_requested() {
+    use rune_gpu::TextureFormat as Tf;
+
+    struct PendingBuilding {
+        prepared: Arc<std::sync::Mutex<Vec<(Option<Tf>, bool, f32)>>>,
+        waited: Arc<AtomicBool>,
+    }
+
+    impl SurfaceBuildingBackend for PendingBuilding {
+        fn try_finish(&self, _device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+            None
+        }
+
+        fn wait_finish(&self, _device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+            self.waited.store(true, Ordering::Relaxed);
+            Some(Box::new(MockRenderer {
+                prepared: self.prepared.clone(),
+                ..MockRenderer::default()
+            }))
+        }
+    }
+
+    let Some((device, queue)) = scaled_test_device() else { return };
+    let mut renderer = crate::Renderer::new(&device, Tf::Bgra8Unorm);
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let waited = Arc::new(AtomicBool::new(false));
+    renderer.surfaces_building = Some(Box::new(PendingBuilding {
+        prepared: prepared.clone(),
+        waited: waited.clone(),
+    }));
+
+    let mock = MockSurface::default();
+    mock.has_frame.store(true, Ordering::Relaxed);
+    let draws = [SurfaceDraw::new(mock, [0.0, 0.0, 8.0, 8.0])];
+
+    // Live (non-waiting) preparation leaves the in-flight build pending.
+    renderer.prepare_surfaces_for_format_generic(&device, &queue, &draws, (8, 8), Tf::Rgba8Unorm, true, 1.0, false);
+    assert!(!waited.load(Ordering::Relaxed));
+    assert!(renderer.surfaces.is_none());
+    assert!(renderer.surfaces_building.is_some());
+    assert!(prepared.lock().unwrap().is_empty());
+
+    // Capture (waiting) preparation finishes, installs, and prepares the surface renderer.
+    renderer.prepare_surfaces_for_format_generic(&device, &queue, &draws, (8, 8), Tf::Rgba8Unorm, true, 1.0, true);
+    assert!(waited.load(Ordering::Relaxed));
+    assert!(renderer.surfaces.is_some());
+    assert!(renderer.surfaces_building.is_none());
+    assert_eq!(*prepared.lock().unwrap(), vec![(Some(Tf::Rgba8Unorm), true, 1.0)]);
 }

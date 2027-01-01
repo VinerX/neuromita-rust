@@ -44,9 +44,14 @@ const STALL_RESET_ADVANCE: f64 = 0.25;
 /// exact seek exhausted retries while still drifted from its target (or timed out).
 const EARLY_UNLOCK_FRAMES: u8 = 2;
 
-/// Safety cap for an uncompleted `seekToTime:completionHandler:` in case AVFoundation never runs
-/// the completion block.
+/// Safety cap for an uncompleted local `seekToTime:completionHandler:` in case AVFoundation never
+/// runs the completion block.
 pub(in crate::video) const SEEK_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval returned by `due()` while a paused video waits on an in-flight async seek or an
+/// empty non-local playback buffer, avoiding a frame request on every display refresh. `seek_done`
+/// still wakes windows immediately when AVFoundation's completion handler runs.
+pub(in crate::video) const PAUSED_SEEK_POLL: Duration = Duration::from_millis(250);
 
 /// Maximum retries for a seek interrupted by AVFoundation (`finished == false`) or an exact seek
 /// whose landed `currentTime()` drifted past tolerance.
@@ -261,10 +266,18 @@ pub(in crate::video) fn resolve_seek_done(
     SeekDecision::Done { play_after, floor, drifted: unresolved }
 }
 
-/// Clears a stuck `PendingSeek` after [`SEEK_SETTLE_TIMEOUT`] and returns its target and any
-/// deferred playback rate so a dropped AVFoundation completion handler cannot stall playback
-/// indefinitely or drop the seek target.
-pub(in crate::video) fn expire_pending_seek(pending: &mut Option<PendingSeek>, now: Instant) -> Option<ExpiredSeek> {
+/// Clears a stuck local `PendingSeek` after [`SEEK_SETTLE_TIMEOUT`] and returns its target and
+/// any deferred playback rate so a dropped AVFoundation completion handler cannot stall playback
+/// indefinitely or drop the seek target. Non-local clips never expire here because a slow link
+/// only delays the completion handler until the target's bytes arrive.
+pub(in crate::video) fn expire_pending_seek(
+    pending: &mut Option<PendingSeek>,
+    is_local: bool,
+    now: Instant,
+) -> Option<ExpiredSeek> {
+    if !is_local {
+        return None;
+    }
     let expired = pending
         .as_ref()
         .is_some_and(|p| now.saturating_duration_since(p.started) >= SEEK_SETTLE_TIMEOUT);
@@ -276,6 +289,48 @@ pub(in crate::video) fn expire_pending_seek(pending: &mut Option<PendingSeek>, n
         floor: if p.target.is_finite() { p.target.max(0.0) } else { 0.0 },
         exact: p.exact,
     })
+}
+
+/// Whether an in-flight `Settle::Seeking` should stay alive past `SEEK_PATIENCE`.
+///
+/// Local clips always keep the timeout. Non-local clips stay seeking while AVFoundation has not
+/// yet invoked the seek completion handler, while the active item's playback buffer is still empty
+/// (AVFoundation can finish a seek before the target's bytes arrive), or while the player is
+/// waiting to play at the specified rate.
+pub(in crate::video) fn should_hold_seek(
+    is_local: bool,
+    has_pending_seek: bool,
+    buffer_empty: bool,
+    waiting_to_play: bool,
+) -> bool {
+    !is_local && (has_pending_seek || buffer_empty || waiting_to_play)
+}
+
+/// Whether an `AVPlayer` with active play intent is currently waiting on media data.
+///
+/// Covers an item still loading, `AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate`, and a
+/// non-local seek paused in flight while the item's playback buffer is empty (since `seek_to`
+/// holds `AVPlayer` paused until the seek completion handler fires).
+pub(in crate::video) fn classify_buffering(
+    item_loading: bool,
+    waiting_to_play: bool,
+    is_local: bool,
+    has_pending_seek: bool,
+    buffer_empty: bool,
+) -> bool {
+    item_loading || waiting_to_play || (!is_local && has_pending_seek && buffer_empty)
+}
+
+/// Next wake deadline for a paused video waiting on a seek. Returns `None` (poll every refresh)
+/// once the completion handler has run and bytes are buffered so the decoded frame lands on the
+/// next display refresh.
+pub(in crate::video) fn paused_seek_due(
+    is_local: bool,
+    has_pending_seek: bool,
+    buffer_empty: bool,
+    now: Instant,
+) -> Option<Instant> {
+    (has_pending_seek || (!is_local && buffer_empty)).then(|| now + PAUSED_SEEK_POLL)
 }
 
 /// Whether `Port::frame` should query `AVPlayerItemVideoOutput` with `AVPlayer.currentTime()`
@@ -532,6 +587,66 @@ impl StallTracker {
     }
 }
 
+/// Minimum finite clip duration (seconds) eligible for `AVPlayerLooper`. Guards against
+/// AVFoundation's `NSInvalidArgumentException` on zero-duration templates, indefinite live
+/// streams, and degenerate ultra-short clips that would spawn many replicas.
+pub(in crate::video) const MIN_LOOPER_DURATION: f64 = 0.05;
+
+/// Whether a ready item's asset and item durations (with non-finite `CMTime` mapped to `0.0`) are
+/// safe to pass to `AVPlayerLooper`.
+pub(in crate::video) fn can_use_native_looper(asset_duration: f64, item_duration: f64) -> bool {
+    asset_duration.is_finite()
+        && asset_duration > MIN_LOOPER_DURATION
+        && (item_duration <= 0.0 || (item_duration.is_finite() && item_duration > MIN_LOOPER_DURATION))
+}
+
+/// Whether `AVPlayerLooper` should be attached immediately during `reconcile` (before playback
+/// starts from zero) rather than deferred until the next `restart()` so toggling `set_looping`
+/// mid-playback never interrupts the current pass.
+pub(in crate::video) fn should_attach_looper_now(
+    want_looping: bool,
+    already_active: bool,
+    looper_failed: bool,
+    desired_rate: f32,
+    has_pending_seek: bool,
+    current: f64,
+) -> bool {
+    want_looping
+        && !already_active
+        && !looper_failed
+        && desired_rate <= 0.0
+        && !has_pending_seek
+        && (!current.is_finite() || current <= 1e-3)
+}
+
+/// Advances the tracked `(active_item_addr, loop_count)` cursor for an `AVPlayerLooper`, returning
+/// `true` once per observed loop wrap. Projects `prev_count` forward on a replica pointer change so
+/// a `loopCount` update arriving one frame later does not report the same seam twice.
+pub(in crate::video) fn advance_loop_cursor(
+    prev_item: &mut usize,
+    prev_count: &mut isize,
+    cur_item: usize,
+    cur_count: isize,
+) -> bool {
+    let item_changed = *prev_item != 0 && cur_item != 0 && cur_item != *prev_item;
+    let count_advanced = cur_count > *prev_count;
+    if cur_item != 0 {
+        *prev_item = cur_item;
+    }
+    if item_changed {
+        *prev_count = cur_count.max(prev_count.saturating_add(1));
+    } else if count_advanced {
+        *prev_count = cur_count;
+    }
+    item_changed || count_advanced
+}
+
+#[cfg(test)]
+#[path = "buffering_tests.rs"]
+mod buffering_tests;
+#[cfg(test)]
+#[path = "looper_tests.rs"]
+mod looper_tests;
 #[cfg(test)]
 #[path = "playback_tests.rs"]
 mod tests;

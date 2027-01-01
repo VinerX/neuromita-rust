@@ -23,6 +23,7 @@ static SYSTEM: WarmSlot<FontconfigSystem> = WarmSlot::new();
 
 const MAX_FAMILY_CACHE_ENTRIES: usize = 256;
 const MAX_SCRIPT_CACHE_ENTRIES: usize = 128;
+const MAX_CHAR_CACHE_ENTRIES: usize = 1024;
 const MAX_PATH_CACHE_BYTES: usize = 256 * 1024;
 
 struct PathCache<K> {
@@ -87,6 +88,16 @@ fn script_cache() -> &'static Mutex<PathCache<([u8; 4], Option<Language>)>> {
     CACHE.get_or_init(|| Mutex::new(PathCache::new(MAX_SCRIPT_CACHE_ENTRIES, MAX_PATH_CACHE_BYTES)))
 }
 
+fn char_cache() -> &'static Mutex<PathCache<char>> {
+    static CACHE: OnceLock<Mutex<PathCache<char>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PathCache::new(MAX_CHAR_CACHE_ENTRIES, MAX_PATH_CACHE_BYTES)))
+}
+
+#[inline]
+fn is_char_fallback_eligible(ch: char) -> bool {
+    !ch.is_ascii() && !super::needs_no_font(ch)
+}
+
 static EMOJI_CACHE: OnceLock<Option<(String, Vec<PathBuf>)>> = OnceLock::new();
 static MONO_CACHE: OnceLock<Option<(String, Vec<PathBuf>)>> = OnceLock::new();
 
@@ -148,7 +159,7 @@ const COMMON_FALLBACK_SAMPLES: [(char, Option<&'static str>); 9] = [
 /// (4 MiB). Font files instead load lazily on first cache miss via `blobs::load_blob` using these
 /// cached paths.
 fn preload_common_fallbacks() {
-    for &name in super::LINUX_SYMBOL_FAMILIES {
+    for &name in super::LINUX_SYMBOL_FAMILIES.iter().chain(super::LINUX_EMOJI_FAMILIES) {
         if !super::system_fonts_enabled() {
             return;
         }
@@ -224,6 +235,9 @@ pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
             }
         };
         push_unique(&mut out, paths);
+    }
+    if names.len() > 1 {
+        super::loaded_files::dedup_paths_by_inode(&mut out);
     }
     out
 }
@@ -353,6 +367,7 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
     if let Some(hit) = try_cached_fallback_family_files(chars, locale) {
         return hit;
     }
+    let multi_script = scripts.len() > 1;
     let mut out = Vec::new();
     for script in scripts {
         let key = canonical_script_cache_key(script, locale);
@@ -375,6 +390,74 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
         };
         push_unique(&mut out, paths);
     }
+    if multi_script {
+        super::loaded_files::dedup_paths_by_inode(&mut out);
+    }
+    out
+}
+
+/// Non-blocking cache-only lookup for [`missing_char_family_files`].
+///
+/// Returns `Some` only when every script tag in `chars` is cached in `script_cache` and every
+/// eligible non-ASCII character in `chars` is cached in `char_cache` (including negative hits).
+pub fn try_cached_missing_char_family_files(
+    chars: &[char],
+    locale: Option<&str>,
+) -> Option<Vec<PathBuf>> {
+    if chars.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = try_cached_fallback_family_files(chars, locale)?;
+    let cache = char_cache().lock().unwrap_or_else(|e| e.into_inner());
+    for &ch in chars {
+        if !is_char_fallback_eligible(ch) {
+            continue;
+        }
+        let paths = cache.get(&ch)?;
+        push_unique(&mut out, paths);
+    }
+    Some(out)
+}
+
+/// Resolves fallback font files for missing `chars`: first the script-level fallback from
+/// [`fallback_family_files`], then a lazy, bounded, per-character `FC_CHARSET` lookup for any
+/// eligible non-ASCII character still uncovered by the script fallback. Both hits and misses are
+/// retained in a bounded process-wide cache so repeated lookups never re-query fontconfig.
+pub fn missing_char_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBuf> {
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    if let Some(hit) = try_cached_missing_char_family_files(chars, locale) {
+        return hit;
+    }
+    let mut out = fallback_family_files(chars, locale);
+    let mut uncached = Vec::new();
+    {
+        let cache = char_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for &ch in chars {
+            if !is_char_fallback_eligible(ch) {
+                continue;
+            }
+            if let Some(paths) = cache.get(&ch) {
+                push_unique(&mut out, paths);
+            } else if !uncached.contains(&ch) {
+                uncached.push(ch);
+            }
+        }
+    }
+    if uncached.is_empty() {
+        super::loaded_files::dedup_paths_by_inode(&mut out);
+        return out;
+    }
+    let resolved = with_system(|system| system.char_fallback_family_files(&uncached, &out, locale));
+    {
+        let mut cache = char_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for (ch, paths) in resolved {
+            cache.insert(ch, paths.clone());
+            push_unique(&mut out, paths);
+        }
+    }
+    super::loaded_files::dedup_paths_by_inode(&mut out);
     out
 }
 

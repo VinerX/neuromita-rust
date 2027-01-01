@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
 use super::ast::*;
-use super::check::{ConstValue, Type, ValidatedModule};
+use super::check::{ConstValue, EntryPointIo, Type, ValidatedModule};
 mod bindings;
 mod builtins;
 mod helpers;
@@ -29,7 +29,8 @@ use bindings::{
     Reachability, collect_reachability, collect_stmt_local_names, topo_sorted_reachable_helpers,
 };
 use helpers::*;
-use io::{SpecialConstantsNames, hlsl_param_io, hlsl_return_io};
+use io::{SpecialConstantsNames, hlsl_return_io};
+pub use io::vertex_output_signature;
 use ptr::{PtrTarget, ScopeLog, ScopeUndo, collect_io_struct_kinds};
 use super::{WgslError, WgslStage};
 
@@ -49,6 +50,8 @@ pub struct HlslOptions {
     pub overrides: BTreeMap<String, f64>,
     /// Optional single entry point to emit (all entry points emitted when `None`).
     pub entry_point: Option<String>,
+    /// Optional paired vertex output signature (from [`vertex_output_signature`]) for fragment DXBC linking.
+    pub vertex_outputs: Option<Vec<EntryPointIo>>,
 }
 
 /// Translated HLSL SM 5.1 source + reflected entry-point profiles.
@@ -59,6 +62,12 @@ pub struct HlslOutput {
 }
 
 pub fn emit_hlsl(module: &ValidatedModule, opts: &HlslOptions) -> Result<HlslOutput, WgslError> {
+    if module.uses_view_index_in(opts.entry_point.as_deref()) {
+        return Err(WgslError::msg("HLSL: @builtin(view_index) is not supported on this backend yet"));
+    }
+    if module.enables_subgroups() {
+        return Err(WgslError::msg("HLSL: `enable subgroups;` is not supported on the SM 5.1 HLSL backend yet"));
+    }
     let mut w = HlslWriter::new(module, opts);
     w.write_module()?;
     let eps = module
@@ -101,6 +110,7 @@ pub(super) struct HlslWriter<'a> {
     pub(super) const_map: HashMap<&'a str, &'a ConstDecl>,
     pub(super) const_types_cache: RefCell<HashMap<String, String>>,
     pub(super) const_array_cache: RefCell<HashMap<&'a str, Option<(String, u32)>>>,
+    pub(super) struct_has_atomic: RefCell<HashMap<&'a str, bool>>,
     pub(super) const_visiting: RefCell<HashSet<String>>,
     continuing_stack: Vec<HlslLoopFrame>,
     pub(super) in_function_body: bool,
@@ -187,6 +197,7 @@ impl<'a> HlslWriter<'a> {
             const_map,
             const_types_cache: RefCell::new(HashMap::new()),
             const_array_cache: RefCell::new(HashMap::new()),
+            struct_has_atomic: RefCell::new(HashMap::new()),
             const_visiting: RefCell::new(HashSet::new()),
             continuing_stack: Vec::new(),
             in_function_body: false,
@@ -201,15 +212,19 @@ impl<'a> HlslWriter<'a> {
         self.module_reserved_names.contains(name) || self.fn_reserved_names.contains(name)
     }
 
-    fn reserve_name(&mut self, name: String) -> bool {
+    pub(in crate::hlsl) fn reserve_name(&mut self, name: String) -> bool {
         !self.module_reserved_names.contains(&name) && self.fn_reserved_names.insert(name)
     }
 
-    fn bind_local(&mut self, name: &str, scalar: Option<String>, array_elem: Option<String>) {
+    pub(in crate::hlsl) fn bind_local(&mut self, name: &str, scalar: Option<String>, array_elem: Option<String>) {
         self.scope.set(&mut self.ptr_lets, name, None, ScopeUndo::Ptr);
         self.scope.set(&mut self.local_consts, name, None, ScopeUndo::Const);
         self.scope.set(&mut self.locals, name, scalar, ScopeUndo::Local);
         self.scope.set(&mut self.local_array_elems, name, array_elem, ScopeUndo::Array);
+    }
+
+    pub(in crate::hlsl) fn bind_ptr_param(&mut self, name: &str, pname: String) {
+        self.scope.set(&mut self.ptr_lets, name, Some(PtrTarget::Lvalue(pname)), ScopeUndo::Ptr);
     }
 
     pub(super) fn alloc_temp(&self, prefix: &str) -> String {
@@ -317,32 +332,10 @@ impl<'a> HlslWriter<'a> {
         };
         let fn_name = if stage.is_some() { f.name.clone() } else { hlsl_ident(&f.name) };
         write!(self.out, "{ret_mod}{ret_ty} {fn_name}(").ok();
-        for (idx, p) in f.params.iter().enumerate() {
-            if idx > 0 {
-                self.out.push_str(", ");
-            }
-            let (mods, sem) = if let Some(st) = stage {
-                hlsl_param_io(ep.and_then(|e| e.inputs.get(idx)), &p.attrs, st)
-            } else {
-                ("", String::new())
-            };
-            let (ptr_mod, base_ty, dims, arr_elem, is_ptr) =
-                if let Some((q, b, d, e)) = self.resolve_hlsl_ptr_param(&p.ty) {
-                    (q, b, d, e, true)
-                } else if let Some((b, d, e)) = self.resolve_hlsl_type_array_dims(&p.ty) {
-                    ("", b, d, Some(e), false)
-                } else {
-                    ("", self.hlsl_type_expr(&p.ty), String::new(), None, false)
-                };
-            let pname = self.alloc_local_ident(&p.name);
-            self.bind_local(&p.name, arr_elem.is_none().then(|| base_ty.clone()), arr_elem);
-            if is_ptr {
-                self.scope.set(&mut self.ptr_lets, &p.name, Some(PtrTarget::Lvalue(pname.clone())), ScopeUndo::Ptr);
-            }
-            write!(self.out, "{mods}{ptr_mod}{base_ty} {pname}{dims}{sem}").ok();
-        }
+        let param_prologue = self.emit_fn_params(f, stage, ep);
         writeln!(self.out, "){ret_sem} {{").ok();
-        self.emit_vertex_index_offsets(stage, ep, &f.params);
+        for stmt in &param_prologue { writeln!(self.out, "    {stmt}").ok(); }
+        self.emit_entry_input_prologue(stage, ep, &f.params);
         self.in_function_body = true;
         for stmt in &f.body {
             self.write_stmt(stmt, 1)?;
@@ -358,7 +351,7 @@ impl<'a> HlslWriter<'a> {
         Ok(())
     }
 
-    fn alloc_local_ident(&mut self, name: &str) -> String {
+    pub(in crate::hlsl) fn alloc_local_ident(&mut self, name: &str) -> String {
         let escaped = hlsl_ident(name);
         let shadows_ident = |other: &str| hlsl_ident(other) == escaped;
         let shadows = self.locals.keys().any(|k| shadows_ident(k))

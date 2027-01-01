@@ -76,21 +76,22 @@ impl Queue {
         size: Extent3d,
     ) {
         let Some(tex) = texture.texture.raw_vulkan() else { return };
-        let start = usize::try_from(layout.offset).unwrap_or(data.len());
-        let slice = data.get(start..).unwrap_or(&[]);
-        if let Err(err) = self.0.write_texture(
-            tex,
-            texture.mip_level,
-            texture.origin,
-            slice,
-            layout.bytes_per_row.unwrap_or(0),
-            layout.rows_per_image.unwrap_or(0),
-            size,
+        let Some(slice) = usize::try_from(layout.offset).ok().and_then(|s| data.get(s..)) else {
+            resources::report_vk_error(&self.0.shared.error_hub, &super::super::VulkanError::InvalidArgument("write_texture data layout offset exceeds data length"));
+            return;
+        };
+        if let Err(err) = self.0.write_texture_aspect(
+            tex, texture.mip_level, texture.origin, texture.aspect, slice,
+            layout.bytes_per_row.unwrap_or(0), layout.rows_per_image.unwrap_or(0), size,
         ) {
             resources::report_vk_error(&self.0.shared.error_hub, &err);
         }
     }
 
+    /// Submits `command_buffers` to the Vulkan graphics queue and returns the submission index.
+    ///
+    /// After submission, earlier GPU-completed work is freed without waiting or running callbacks;
+    /// map/work-done callbacks (and batches behind them) run during `Device::poll` or waits.
     #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_vec(command_buffers.into_iter().filter_map(|cb| cb.raw).collect()) }
     #[inline(never)]
@@ -575,10 +576,12 @@ impl<'window> Surface<'window> {
             Ok(()) => {
                 let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
                 let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
-                *bound = Some((device.0.clone(), config.usage, Arc::from(config.view_formats.as_slice())));
+                let prev = bound.replace((device.0.clone(), config.usage, Arc::from(config.view_formats.as_slice())));
                 self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
                 slot.configuring = slot.configuring.saturating_sub(1);
                 guard.active = false;
+                drop((bound, slot, guard, cfg_guard));
+                drop(prev);
             }
             Err(err) => {
                 drop(guard);
@@ -589,7 +592,7 @@ impl<'window> Surface<'window> {
     }
 
     pub fn unconfigure(&self) {
-        let _cfg = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (surf, mut guard) = {
             let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
             slot.configuring += 1;
@@ -601,10 +604,12 @@ impl<'window> Surface<'window> {
         }
         let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
         let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
-        *bound = None;
+        let prev = bound.take();
         self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
         slot.configuring = slot.configuring.saturating_sub(1);
         guard.active = false;
+        drop((bound, slot, guard, cfg_guard));
+        drop(prev);
     }
 
     #[must_use]

@@ -1802,3 +1802,10 @@ Core 954 passed / 18 ignored, desktop 421 passed / 11 ignored, 28 integration ta
 ## 2026-12-25 — Windows parity branch
 
 Rune dev revision `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` uses standard scroll viewports for releases and guide. See [the cumulative report](NEXT_AGENT.md#2026-12-25--rune-dev-fe9b5cfd5-windows) for clean vendor verification and strict PaintKeep results.
+
+## 2027-01-01 — Rune dev 116e4d1c on Windows
+
+Base 452e8c0561b8edd178633429a5932e709ebf0ebf. Updated fe9b5cfd5409a32d66958d3ecad4645197ae2c75 to 116e4d1c109406a2beb227da46a1870f24ec4896. Verified 11,033 Cargo vendor files in 63 Git packages, including rune-rand. No local PaintKeep exception was present or added. The shift/layers.rs blob matched upstream on both pins (30179d7c to 9432606e).
+- Locked offline Rust 1.100.0 rune_paintkeep_scroll passed 3/3 on both revisions. All 16 strict and actual-copy comparisons matched, including repeated scrolling and offset round trips at 1x and 1.25x. Maximum geometry deviation 0 px, no failing fields or drift.
+- test-rune passed 210/210. Selected desktop tests passed 14 with 2 diagnostic skips. Windows build-rune-dev.ps1 succeeded. Seven preview snapshots passed verify.py after correcting locale timing, tab-specific settings layout and the no-launch preview contract. The delete confirmation tree was inspected separately. No native game launch or Unity Play Mode acceptance on this pin.
+- Eleven-package fmt check passed. Workspace tests with --no-fail-fast gave 3395 passed, 75 ignored, one failure in schema_contracts (timeline/activity.rs:230 depends on game_context, both source and test unchanged from base). Strict Clippy reported extensions.rs:90, rejection.rs:112 and relationships.rs:462. These gates remain open. Local evidence in F:/Development/NeuroMita/Rust/Rune46.

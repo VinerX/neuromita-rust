@@ -3,6 +3,52 @@
 use super::{NodeId, PaintKeep, RuntimeCore, SCAN_DYNAMIC_EXCL, SCAN_LAYOUT_CAND, SCAN_LIFTED_EXCL, SCAN_MOVED, state};
 use crate::runtime::paint::PaintSlotExt;
 
+/// Whether every `Live` binding on `n` reaches paint through tracked invalidation, so settled
+/// bindings do not disqualify `n` or its ancestors from `PaintKeep` subtree reuse:
+///
+/// - Unsmoothed, non-tween colour bindings bump `node.epoch` when they latch outside the
+///   direct-fill patch path.
+/// - Non-tween opacity, offset, and size/fraction bindings (including smoothed bindings and
+///   declarative `animated_width` / `animated_height` / `animated_height_auto`) are read from
+///   `Scene` and layout alone; updates enter `PaintKeep::moved` via `Scene::paint_changed` or
+///   relayout's `record_moved*`, and `collapsing` transitions bump `node.epoch`.
+///
+/// Linear tweens (clock-driven), `Scale` (tracked in `static_scales` / `dynamic_ok`), smoothed
+/// colours, rotation, blur, shaders, and other properties stay excluded and fail closed.
+#[inline]
+pub(super) fn live_bindings_static_ok(n: &super::Node) -> bool {
+    use crate::live::Property;
+    n.live.is_empty()
+        || n.live.iter().all(|b| {
+            !b.is_tween()
+                && match b.property {
+                    Property::Fill
+                    | Property::TextColor
+                    | Property::Border
+                    | Property::Shadow
+                    | Property::GradientTop
+                    | Property::GradientBottom => b.enter.is_none() && b.leave.is_none(),
+                    Property::Opacity
+                    | Property::Offset
+                    | Property::Width
+                    | Property::Height
+                    | Property::WidthFrac
+                    | Property::HeightFrac => true,
+                    _ => false,
+                }
+        })
+}
+
+/// Whether `r` carries an active or retired `live_w_frac` / `live_h_frac` binding.
+#[inline]
+pub(crate) fn has_size_frac(r: &crate::runtime::types::NodeRare) -> bool {
+    use crate::live::Property;
+    r.retired_size_frac != 0
+        || r.live
+            .iter()
+            .any(|b| matches!(b.property, Property::WidthFrac | Property::HeightFrac))
+}
+
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
 #[doc(hidden)] pub fn sync_focus_stamp(
     k: &mut PaintKeep,
@@ -153,9 +199,64 @@ use crate::runtime::paint::PaintSlotExt;
     sync_focus_stamp(k, cur_focus, cur_flags, cur_default_ring);
 }
 
+/// Cascades `SCAN_MOVED` from `paint.origin_moved` into descendants that `Scene` does not report
+/// itself. The caller clears `paint.origin_moved` after `reconcile_virtual_origin_steps`.
+///
+/// Normally stops at scene-mounted (`!is_implicit_static()`) nodes because `Scene` propagates
+/// origin moves to them directly. When any live slot left `IMPLICIT_STATIC` since the last paint,
+/// it may have been inserted into `Scene` already resting at its post-move position without
+/// entering `paint_changed` or `origin_moved`, so the walk continues through scene-mounted nodes
+/// as well (and still runs if `implicit_static_count()` just dropped to zero).
+#[doc(hidden)] pub fn cascade_origin_moved(rt: &mut RuntimeCore, n: usize) {
+    let materialized = rt.tree.take_implicit_materialized();
+    if (rt.tree.implicit_static_count() != 0 || materialized)
+        && rt.tree.topo_is_synced()
+        && !rt.paint.origin_moved.is_empty()
+    {
+        const CASCADED: u8 = super::SCAN_CLEAN;
+        let state::PaintState { origin_moved, keep, .. } = &mut rt.paint;
+        let k = keep.or_insert();
+        for &id in origin_moved.iter() {
+            if let Some(i) = rt.tree.slot_of_id(id)
+                && i < n
+                && (k.scan_flags[i] & CASCADED) == 0
+                && rt.tree.first_present_child(i).is_some()
+            {
+                k.scan_flags[i] |= CASCADED;
+                let mut cursor = rt.tree.walk_present_from_skip(i);
+                while let Some(c) = cursor.next() {
+                    if c == i { continue; }
+                    if c >= n
+                        || (!materialized && !rt.tree.node(c).is_implicit_static())
+                        || (k.scan_flags[c] & CASCADED) != 0
+                    {
+                        cursor.skip_subtree(c);
+                        continue;
+                    }
+                    k.scan_flags[c] |= SCAN_MOVED | CASCADED;
+                }
+            }
+        }
+        for &id in origin_moved.iter() {
+            if let Some(i) = rt.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) != 0 {
+                k.scan_flags[i] &= !CASCADED;
+                let mut cursor = rt.tree.walk_present_from_skip(i);
+                while let Some(c) = cursor.next() {
+                    if c == i { continue; }
+                    if c >= n || (k.scan_flags[c] & CASCADED) == 0 {
+                        cursor.skip_subtree(c);
+                        continue;
+                    }
+                    k.scan_flags[c] &= !CASCADED;
+                }
+            }
+        }
+    }
+}
+
 /// Marks only nodes whose link hover/press/focus paint is active on the current or previous
 /// frame so idle link-bearing text nodes keep cleanly without poisoning their ancestors.
-#[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
+#[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 3]) {
     let n = tree.slot_cap();
     for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
         if let Some(i) = tree.slot_of_id(id) && i < n { k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND; }
@@ -239,7 +340,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     let n = tree.slot_cap().min(scan_flags.len());
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
     let mut mark_node = |j: usize| {
-        if j >= limit {
+        if j >= limit || !tree.is_alive(j) {
             return;
         }
         let has_dy = row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0;
@@ -249,7 +350,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
         }
         let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
-            if p >= n || tree.node(p).scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
+            if p >= n || !tree.is_alive(p) || tree.node(p).scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
                 break;
             }
             scan_flags[p] |= SCAN_DYNAMIC_EXCL;
@@ -268,21 +369,23 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
 }
 
 /// Returns `true` when node `i` is not excluded as an ancestor of an active `row_dy_exact` /
-/// `row_phase_pt` node. Non-test builds read the precomputed `O(1)` `SCAN_DYNAMIC_EXCL` mark
-/// populated in `fill_fits` / `prepare_scan_ctx` (including recording-only `!k.on` frames); test
-/// builds evaluate the independent parent-link oracle `has_descendant_row_pose`.
+/// `row_phase_pt` node, reading the precomputed `O(1)` `SCAN_DYNAMIC_EXCL` mark populated in
+/// `fill_fits` / `prepare_scan_ctx` (including recording-only `!k.on` frames). Under `test` /
+/// `test-helpers`, also debug-asserts parity with the independent parent-link oracle
+/// `has_descendant_row_pose` (callers in `dynamic_ok` have already short-circuited all other
+/// `SCAN_DYNAMIC_EXCL` writers).
 #[inline]
 pub(super) fn row_pose_ancestor_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
+    let ok = (flags & SCAN_DYNAMIC_EXCL) == 0;
     #[cfg(any(test, feature = "test-helpers"))]
-    {
-        let _ = flags;
-        !has_descendant_row_pose(rt, i)
-    }
+    debug_assert_eq!(
+        ok,
+        !has_descendant_row_pose(rt, i),
+        "paint keep: node {i} SCAN_DYNAMIC_EXCL diverged from has_descendant_row_pose",
+    );
     #[cfg(not(any(test, feature = "test-helpers")))]
-    {
-        let _ = (rt, i);
-        (flags & SCAN_DYNAMIC_EXCL) == 0
-    }
+    let _ = (rt, i);
+    ok
 }
 
 /// Exact parent-link oracle mirroring [`mark_row_pose_ancestors`]: returns `true` iff `i` is not
@@ -310,7 +413,7 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
         }
         let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
-            if p >= n || tree.node(p).scroll.is_some() {
+            if p >= n || !tree.is_alive(p) || tree.node(p).scroll.is_some() {
                 break;
             }
             if p == i {

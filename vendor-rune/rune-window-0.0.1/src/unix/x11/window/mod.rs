@@ -34,9 +34,41 @@ use crate::window::{
 };
 
 use super::cursor::free_cursor;
-use super::hints::{cast_size_to_hint, set_motif_decorations};
+use super::hints::{cast_size_to_hint, move_to_fullscreen_monitor, set_motif_decorations};
 use super::make_window_id;
 use super::xim::ImeRequest;
+
+/// Updates the saved pre-lock pointer position across a [`CursorGrabMode`] transition and returns
+/// the window-local `(x, y)` to warp back to when leaving [`CursorGrabMode::Locked`] while focused.
+pub(in crate::unix::x11) fn step_locked_cursor_pos(
+    saved: &mut Option<(i16, i16)>,
+    prev: CursorGrabMode,
+    next: CursorGrabMode,
+    queried: Option<(i16, i16)>,
+    has_focus: bool,
+    inner_size: PhysicalSize<u32>,
+) -> Option<(i16, i16)> {
+    match (prev, next) {
+        (CursorGrabMode::Locked, CursorGrabMode::Locked) => None,
+        (_, CursorGrabMode::Locked) => {
+            *saved = queried;
+            None
+        }
+        (CursorGrabMode::Locked, _) => {
+            let (x, y) = saved.take()?;
+            if !has_focus || inner_size.width == 0 || inner_size.height == 0 {
+                return None;
+            }
+            let max_x = (inner_size.width - 1).min(i16::MAX as u32) as i16;
+            let max_y = (inner_size.height - 1).min(i16::MAX as u32) as i16;
+            Some((x.clamp(0, max_x), y.clamp(0, max_y)))
+        }
+        _ => {
+            *saved = None;
+            None
+        }
+    }
+}
 
 /// Public X11 window handle wrapped by [`crate::window::Window`].
 pub struct X11Window {
@@ -46,6 +78,7 @@ pub struct X11Window {
 
 impl Drop for X11Window {
     fn drop(&mut self) {
+        self.inner.finish_dnd_offer(None);
         self.inner.destroy_sync_counter();
         if let Some(c) = self.inner.state.lock().unwrap().transient_cursor.take() {
             free_cursor(self.inner.xconn.xcb(), c);
@@ -124,12 +157,23 @@ impl WindowBackend for X11Window {
     fn set_outer_position(&self, position: Position) {
         let scale = self.scale_factor();
         let phys = position.to_physical::<i32>(scale);
+        let (x, y) = (i32::from(clamp_x11_coord_i16(phys.x)), i32::from(clamp_x11_coord_i16(phys.y)));
+        let update_hints = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.visibility != Visibility::Yes {
+                st.initial_position = Some((x, y));
+                true
+            } else {
+                false
+            }
+        };
         self.inner.xconn.xcb().configure_window(
             self.inner.xwindow,
-            &ConfigureWindowAux::new()
-                .x(i32::from(clamp_x11_coord_i16(phys.x)))
-                .y(i32::from(clamp_x11_coord_i16(phys.y))),
+            &ConfigureWindowAux::new().x(x).y(y),
         ).ok();
+        if update_hints {
+            self.inner.apply_normal_hints();
+        }
         self.inner.xconn.xcb().flush().ok();
     }
 
@@ -289,6 +333,23 @@ impl WindowBackend for X11Window {
         let want_fs = fullscreen.is_some();
         let mut st = self.inner.state.lock().unwrap();
         if should_defer_x11_fullscreen(st.visibility) {
+            let moved = if st.visibility == Visibility::No {
+                let moved = move_to_fullscreen_monitor(
+                    self.inner.xconn.xcb(),
+                    self.inner.xwindow,
+                    fullscreen.as_ref(),
+                    st.inner_position,
+                    st.inner_size,
+                );
+                if let Some((mx, my)) = moved {
+                    let (ix, iy) = (i32::from(mx), i32::from(my));
+                    st.inner_position = PhysicalPosition::new(ix, iy);
+                    st.initial_position = Some((ix, iy));
+                }
+                moved.is_some()
+            } else {
+                false
+            };
             st.desired_fullscreen = Some(fullscreen);
             if st.visibility == Visibility::No {
                 let atoms = self.inner.xconn.atoms();
@@ -305,6 +366,11 @@ impl WindowBackend for X11Window {
                         &[atoms._NET_WM_STATE_FULLSCREEN],
                     );
                 }
+            }
+            drop(st);
+            if moved {
+                self.inner.apply_normal_hints();
+                self.inner.xconn.xcb().flush().ok();
             }
             return;
         }
@@ -461,29 +527,53 @@ impl WindowBackend for X11Window {
     fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
         let scale = self.scale_factor();
         let phys = position.to_physical::<i32>(scale);
+        let x = phys.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let y = phys.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         self.inner
             .xconn
             .xcb()
-            .warp_pointer(
-                x11::NONE,
-                self.inner.xwindow,
-                0,
-                0,
-                0,
-                0,
-                phys.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                phys.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            )
+            .warp_pointer(x11::NONE, self.inner.xwindow, 0, 0, 0, 0, x, y)
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 warp_pointer failed: {e}"))))?
             .ignore_error();
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.cursor_grab == CursorGrabMode::Locked {
+                st.locked_cursor_pos = Some((x, y));
+            }
+        }
         self.inner.xconn.xcb().flush().ok();
         Ok(())
     }
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
         let xcb = self.inner.xconn.xcb();
+        let prev = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).cursor_grab;
+        let queried = if mode == CursorGrabMode::Locked && prev != CursorGrabMode::Locked {
+            xcb.query_pointer(self.inner.xwindow)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .filter(|p| p.same_screen)
+                .map(|p| (p.win_x, p.win_y))
+        } else {
+            None
+        };
+        let warp_back = |x: i16, y: i16| {
+            if let Ok(c) = xcb.warp_pointer(x11::NONE, self.inner.xwindow, 0, 0, 0, 0, x, y) {
+                c.ignore_error();
+            }
+        };
         match mode {
             CursorGrabMode::None => {
+                let restore = {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev_mode = st.cursor_grab;
+                    let (has_focus, inner_size) = (st.has_focus, st.inner_size);
+                    st.cursor_grab = mode;
+                    step_locked_cursor_pos(&mut st.locked_cursor_pos, prev_mode, mode, None, has_focus, inner_size)
+                };
+                if let Some((x, y)) = restore {
+                    warp_back(x, y);
+                }
                 xcb.ungrab_pointer(x11::CURRENT_TIME).ok();
             }
             CursorGrabMode::Confined | CursorGrabMode::Locked => {
@@ -503,9 +593,18 @@ impl WindowBackend for X11Window {
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer failed: {e}"))))?
                 .reply()
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer reply failed: {e}"))))?;
+                let restore = {
+                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev_mode = st.cursor_grab;
+                    let (has_focus, inner_size) = (st.has_focus, st.inner_size);
+                    st.cursor_grab = mode;
+                    step_locked_cursor_pos(&mut st.locked_cursor_pos, prev_mode, mode, queried, has_focus, inner_size)
+                };
+                if let Some((x, y)) = restore {
+                    warp_back(x, y);
+                }
             }
         }
-        self.inner.state.lock().unwrap().cursor_grab = mode;
         xcb.flush().ok();
         Ok(())
     }

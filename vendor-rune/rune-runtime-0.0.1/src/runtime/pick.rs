@@ -155,14 +155,14 @@ impl RuntimeCore {
 
     #[inline]
     fn picked_fast(&self, p: super::input::hit::PackedPick, x: f32, y: f32) -> Picked {
-        if p.unit_axis_aligned {
+        let n = self.tree.node(p.node_idx);
+        if p.unit_axis_aligned && !n.virtual_list() {
             let rect = self.spatial_offset_xywh(p.node_idx, p.drawn_rect.unwrap_or_else(|| self.paint.drawn[p.node_idx]));
             let data = if p.no_el_data {
                 Vec::new()
             } else {
                 self.data_path(p.node_idx)
             };
-            let n = self.tree.node(p.node_idx);
             return Picked {
                 path: n.path.clone(),
                 key: n.key.clone(),
@@ -360,9 +360,15 @@ impl RuntimeCore {
         if preorder {
             entry.subtree_end.resize(slot_cap, 0);
         }
+        let mut prev_slot: Option<usize> = None;
         let mut visit = |i: usize, node: &Node| {
             if node.key.is_some() { entry.keyed.push(i as u32); }
             if preorder {
+                if prev_slot.is_some_and(|prev| i <= prev) {
+                    preorder = false;
+                    return;
+                }
+                prev_slot = Some(i);
                 let parent = node.parent();
                 while stack.last().copied() != parent {
                     if let Some(closed) = stack.pop() { entry.subtree_end[closed] = i as u32; } else { break; }

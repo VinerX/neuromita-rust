@@ -313,6 +313,7 @@ fn role_with_text(
             for s in &t.cold.span_styles {
                 if let Some(lang) = s.span_lang() { (s.start(), s.end(), lang).hash(&mut h); }
             }
+            if !t.redacted { for hl in &t.cold.highlights { if hl.mark && hl.start < hl.end { (hl.start, hl.end).hash(&mut h); } } }
         }
     }
     // A text's lines come from its layout and where it scrolled; a long field's drawn lines
@@ -350,9 +351,13 @@ fn role_with_text(
     // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
     // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
     // changes) alongside the scope that turns it off.
-    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
+    (n.selection_off(), n.selection_group(), view.is_caret_browsing_node(n)).hash(&mut h);
     if n.input.is_none() && view.is_caret_browsing_node(n) {
         text::caret_selection(view, i)
+            .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
+            .hash(&mut h);
+    } else if n.input.is_none() && n.selection_group() {
+        text::group_selection(view, i)
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
             .hash(&mut h);
     }
@@ -519,6 +524,9 @@ fn role_with_text(
     // A secret's text never reaches the tree; its label must describe it instead.
     match (spoken.as_deref(), resolved_role) {
         (Some(s), Role::Label) => node.set_value(s),
+        (None, Role::Label) => {
+            if let Some(label) = author.as_deref() { node.set_value(label); }
+        }
         (Some(s), _) if author.is_none() => node.set_label(s),
         _ => {}
     }
@@ -687,11 +695,14 @@ fn role_with_text(
         if !secure && let Some(sel) = text::caret_selection(view, i) {
             node.set_text_selection(sel);
         }
+    } else if !secure && n.selection_group() && let Some(sel) = text::group_selection(view, i) {
+        node.set_read_only();
+        node.set_text_selection(sel);
     }
     if !secure
         && n.role() != "list-marker"
         && !view.a11y_expand_static_text_runs()
-        && text_spec.is_some_and(|t| t.selectable)
+        && text_spec.is_some_and(|t| t.selectable || (!t.redacted && crate::el::has_marked_highlight(&t.cold.highlights)))
     {
         node.set_text_runs_suppressed();
     }

@@ -106,10 +106,10 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether any painted `ElementShaderDraw` is dynamic (clock, `Live` uniform, or auxiliary
-    /// `Pixels` texture) or lacks a verified owning mounted static `El::shader` node, so dynamic
-    /// or synthetic/orphan shaders fail closed on idle-build skipping while mounted static
-    /// non-clock shaders remain eligible.
+    /// Whether any painted `ElementShaderDraw` is dynamic (clock, changed/animating `Live`
+    /// uniform, or auxiliary `Pixels` texture) or lacks a verified owning mounted `El::shader`
+    /// node, so dynamic or synthetic/orphan shaders fail closed on idle-build skipping while
+    /// mounted static or settled non-clock shaders remain eligible.
     #[inline]
     fn has_dynamic_element_shader(&self) -> bool {
         hooks::paint::has_dynamic_or_unowned_element_shader(self)
@@ -344,12 +344,26 @@ impl RuntimeCore {
                 && self.scene.changed_ids().iter().all(|&id| {
                     self.frame
                         .last_latch_direct_fills
-                        .iter()
-                        .any(|&(_, fid)| fid == id)
+                        .binary_search_by_key(&id.0, |&(_, fid)| fid.0)
+                        .is_ok()
                 })
                 && self.idle_paint_eligible_with_moved(true)
             {
                 return self.try_skip_direct_live_fill_build(prev);
+            }
+            return IdleBuildSkip::Rebuild;
+        }
+        let live_text_only = !headless
+            && !headless_geom_only
+            && self.frame.live.text_latch.candidate
+            && !self.frame.live.text_latch.nodes.is_empty();
+        if live_text_only {
+            if !self.paint.has_custom_layer_draws()
+                && !self.text_epoch_behind()
+                && self.scene.changed().is_empty()
+                && self.idle_paint_eligible()
+            {
+                return self.try_skip_live_text_build(prev);
             }
             return IdleBuildSkip::Rebuild;
         }
@@ -412,6 +426,16 @@ impl RuntimeCore {
                 return IdleBuildSkip::Rebuild;
             }
             return self.try_skip_quiet_loop_build(prev);
+        }
+        #[cfg(all(
+            debug_assertions,
+            not(any(feature = "retained-paint", test, feature = "test-helpers")),
+        ))]
+        if !headless
+            && cur.caret_blink_stamp != prev.caret_blink_stamp
+            && cur.matches_ignoring_caret_blink(prev)
+        {
+            crate::runtime::tooling_hooks::retained_paint_caret_blink_fallback();
         }
         if shape_only {
             let spliced = if passive_only {
@@ -521,6 +545,33 @@ impl RuntimeCore {
         IdleBuildSkip::Skipped { animating: false }
     }
 
+    /// Splices fixed-box `El::live_text` (and non-reflowing `El::live_text_reflow`) glyph
+    /// instances in place when no other paint input, image, versioned shape, or scene node changed.
+    fn try_skip_live_text_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        let mode = self.paint.passive_shape_mode;
+        if !self.images.all_shown_current()
+            || !matches!(mode, crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live)
+            || hooks::paint::has_dirty_shape_for_mode(self)
+            || (mode == crate::el::PassiveShapeMode::Hold && hooks::paint::has_dirty_passive_shape(self))
+            || !self.idle_stamp_scalars_match_ignoring_live_text(prev)
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        if !cur.matches_ignoring_live_text(prev) || !hooks::paint::try_splice_live_texts(self) {
+            return IdleBuildSkip::Rebuild;
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due() && blink_due > self.clock {
+            self.wake_for_caret_blink(blink_due);
+        }
+        if let Some(after) = self.text.mask_cache_frame(false) { self.schedule_wakes([after]); }
+        self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged_tree(self.clock, self.viewport, &self.tree, &self.paint);
+        let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
+        hooks::paint::set_idle_stamp(&mut self.paint, Some(next_stamp));
+        IdleBuildSkip::Skipped { animating: false }
+    }
+
     /// Repaints only the trailing tooltip overlay slice via [`RuntimeCore::update_help`] when a
     /// quiet-screen tooltip fade is the sole changing visual, skipping full-tree `build()`.
     fn try_repaint_tooltip_overlay(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
@@ -588,8 +639,29 @@ impl RuntimeCore {
             )
             || !self.idle_paint_base_eligible(true, true, false, true, false)
             || !hooks::paint::quiet_scene_and_moved_clean(self)
-            || !hooks::paint::quiet_loop_slots_eligible(self)
         {
+            return IdleBuildSkip::Rebuild;
+        }
+        if !hooks::paint::quiet_loop_slots_eligible(self) {
+            #[cfg(all(
+                debug_assertions,
+                not(any(feature = "retained-paint", test, feature = "test-helpers")),
+            ))]
+            if self.idle_stamp_scalars_match(prev)
+                && (self.edit.caret_blink.is_pulsing()
+                    || self
+                        .edit
+                        .caret_blink
+                        .due()
+                        .is_some_and(|(_, blink_due)| self.clock + 1e-9 >= blink_due)
+                    || {
+                        let cur = self.compute_idle_paint_stamp();
+                        cur.caret_blink_stamp != prev.caret_blink_stamp
+                            && cur.matches_ignoring_caret_blink(prev)
+                    })
+            {
+                crate::runtime::tooling_hooks::retained_paint_caret_blink_fallback();
+            }
             return IdleBuildSkip::Rebuild;
         }
         if has_dirty_shapes
@@ -693,7 +765,16 @@ impl RuntimeCore {
                     && only_quiet_anim
                     && self.idle_paint_base_eligible(true, true, false, true, false)
                     && hooks::paint::quiet_moved_clean(self)
-                    && hooks::paint::quiet_loop_slots_eligible(self)));
+                    && {
+                        #[cfg(all(
+                            debug_assertions,
+                            not(any(feature = "retained-paint", test, feature = "test-helpers")),
+                        ))]
+                        if animating && self.edit.caret_blink.is_pulsing() {
+                            crate::runtime::tooling_hooks::retained_paint_caret_blink_fallback();
+                        }
+                        hooks::paint::quiet_loop_slots_eligible(self)
+                    }));
         let stamp = eligible.then(|| self.compute_idle_paint_stamp());
         hooks::paint::set_idle_stamp(&mut self.paint, stamp);
     }

@@ -65,7 +65,7 @@ impl RuntimeCore {
             self.scroll.clear_scoped_anchor_skips();
         }
         let _apply_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: mut taffy, delta, undo, commit_phase, probe_tree, memo_reused_count, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, shader_reads_epoch, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: mut taffy, delta, undo, commit_phase, probe_tree, memo_reused_count, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, shader_reads_epoch, network_status_read, input_source_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         if !self.tree.topo_is_synced() { self.tree.mark_topo_synced(); }
         let prev_nodes_gen_before = self.tree.nodes_gen();
         let mut scratch = std::mem::take(&mut self.commit.apply_scratch);
@@ -118,7 +118,7 @@ impl RuntimeCore {
         self.edit.caret_watch = caret_read;
         let host_reads = cold::HostReads {
             window_size: window_size_read, wm_state: wm_state_read, window_focused: window_focused_read, primary_pointer: primary_pointer_read, edr_headroom: edr_headroom_read,
-            shader_status: shader_status_reads, shader_epoch: shader_reads_epoch, network_status: network_status_read, shortcuts_inhibit_status: shortcuts_inhibit_status_read,
+            shader_status: shader_status_reads, shader_epoch: shader_reads_epoch, network_status: network_status_read, input_source: input_source_read, shortcuts_inhibit_status: shortcuts_inhibit_status_read,
             blur_allowed: blur_allowed_read, system_screen_reader: system_screen_reader_read, clock_generation: clock_generation_read, keyboard_inset: keyboard_inset_read,
             view_wall_wake, app_drag: app_drag_read,
         };
@@ -396,8 +396,8 @@ impl RuntimeCore {
                 };
                 let old_drawn = old;
                 if can_skip_apply
-                    && slid.is_empty()
-                    && top_moved.is_empty()
+                    && !parent_slid
+                    && !parent_top_moved
                     && {
                         let old_view = self.tree.old_tree_view(&old_scratch, &undo);
                         paint_tracks::unchanged_node_resting(
@@ -501,7 +501,7 @@ impl RuntimeCore {
                             && !parent_virtual_uses_growth
                             && !parent_virtual_replaced
                             && self.motion.flying.is_empty()
-                            && !self.motion.has_retreating_shadows(id)
+                            && !self.motion.has_retreating_shadows(id) && !self.motion.has_reveal(id)
                             && !self.scene.store().has_node_tracks(id)
                             && !time_scaled && n.time_scale == 1.0
                             && n.transition().is_none() && n.matched.is_none()
@@ -604,7 +604,7 @@ impl RuntimeCore {
                     }
                     let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !virtual_mount;
                     if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
-                        && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(self.tree.node(i))
+                        && holds.is_empty() && !self.motion.has_retreating_shadows(id) && !self.motion.has_reveal(id) && apply_scratch::is_plain_resting_mount(self.tree.node(i))
                         && !(reflow && !tx.relayout && !has_parent_virtual && in_flow && apply_scratch::precedes_reflowing_sibling(&self.tree, apply_geom(&self.tree, &taffy), i, &self.scene))
                     {
                         let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
@@ -637,7 +637,7 @@ impl RuntimeCore {
                                 &mut self.tree, &mut self.scene, &taffy, &old_scratch, &undo, p, true,
                             );
                         }
-                        apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &self.tree, i, scene_rect, fit_ride, &rides_y);
+                        apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &self.tree, i, scene_rect, fit_ride, &rides_y, self.commit.defaults.default_transition);
                         if join_edge { self.join_reflow_edge(&taffy, &old_scratch, &undo, i); }
                         if parent_slid { slid[i] = true; }
                         continue;
@@ -656,7 +656,7 @@ impl RuntimeCore {
                     && !enters_at_once && !instant_entrances && !mount_whole_now && !virtual_mount
                     && !self.mounts_unseen_at(&mut unseen, self.tree.old_tree_view(&old_scratch, &undo), self.tree.prev_geom(&taffy), apply_geom(&self.tree, &taffy), &delta, i, old)
                 {
-                    self.scene.reenter(id);
+                    exits::sync_default_exit_transition(&mut self.scene, self.tree.node(i), self.commit.defaults.default_transition); self.scene.reenter(id);
                     if self.scene.phase(id) != Some(PresencePhase::Present) { entering_ids.insert(id); }
                 }
                 if self.tree.first_present_child(i).is_some()
@@ -675,9 +675,9 @@ impl RuntimeCore {
                 let mut land_reflow = !can_reflow || !was_present || was_exiting;
                 if was_present {
                     if !was_exiting {
-                        let Self { tree, scene, .. } = self;
+                        let Self { tree, scene, commit, .. } = self;
                         let n = tree.node(i);
-                        scene.set_transition(id, n.transition().unwrap_or_else(Transition::opacity));
+                        scene.set_transition(id, exits::effective_transition(n, commit.defaults.default_transition));
                         exits::sync_transition_motion(scene, id, n);
                     }
                     let stack_row = (in_growth && parent_uses_growth)
@@ -736,7 +736,7 @@ impl RuntimeCore {
                     if in_row == RowLayout::Snaps && !stack_row && !live_rect && (!lands || (shift.is_some() && !instant_changes)) && !tx.relayout && !follows_window && !out_of_sight
                         && let Some(p) = parent
                     {
-                        if self.tree.first_present_child(p) == Some(i) && flying.is_none() && !rides_bottom && let Some(drawn) = self.scene.get(id, prop::FRAME) {
+                        if in_flow && self.tree.first_present_child(p) == Some(i) && flying.is_none() && !rides_bottom && let Some(drawn) = self.scene.get(id, prop::FRAME) {
                             let dy = drawn.y - scene_rect.y;
                             if dy.abs() > 1.0 / 64.0 {
                                 if top_moved.is_empty() { top_moved.resize(cap, 0.0); }
@@ -744,7 +744,7 @@ impl RuntimeCore {
                             }
                         }
                         let tm = top_moved.get(p).copied().unwrap_or(0.0);
-                        if tm.abs() > 1.0 / 64.0 && flying.is_none() && !rides_bottom {
+                        if in_flow && tm.abs() > 1.0 / 64.0 && flying.is_none() && !rides_bottom {
                             let left = self.motion.slide_with_row(self.tree.slots_slice(), p, id, tm);
                             (row_jump, reorder_jump) = (left, left);
                             if left == 0.0 {
@@ -756,6 +756,12 @@ impl RuntimeCore {
                     if let Some(f) = flying {
                         self.retarget_flying_cold(f, i, parent_slid, (node_local, scene_rect), (layout_anim, anim_l));
                     } else if !live_rect {
+                        if layout_anim.x != Anim::INSTANT
+                            && let Some(p) = parent
+                            && live_size::is_center_clamped(&taffy, self.tree.node(i))
+                        {
+                            self.rebase_center_clamped_in_apply(id, p, old, &taffy, &old_scratch, &undo, scene_rect);
+                        }
                         let was = self.scene.store().target(id, prop::FRAME).or_else(|| self.scene.get(id, prop::FRAME));
                         let mut frame_anim = if has_above_node
                             && !self.scene.store().is_animating(id, prop::FRAME)
@@ -806,10 +812,11 @@ impl RuntimeCore {
                     if tracing && !first && (out_of_sight || instant_changes) {
                         self.note_landed_visuals_at(i, out_of_sight, riding, joins);
                     }
-                    let (radii, opacity, opacity_motion) = {
+                    let (radii, opacity, opacity_motion, opacity_unprompted) = {
                         let n = self.tree.node(i);
-                        (n.vis.radii(), n.vis.opacity, n.opacity_motion())
+                        (n.vis.radii(), n.vis.opacity, n.opacity_motion(), n.opacity_in_unprompted)
                     };
+                    let unprompted_fade = opacity_unprompted && tx.commit == Commit::Unprompted && !first && !concealing && !instant_changes && !out_of_sight && !hidden_snap;
                     self.set_or_anim(id, prop::RADIUS, Corners(radii), spring_l, (lands && !riding && !joins) || out_of_sight || hidden_snap);
                     if has_live_opacity {
                         // The live source owns this property, including across unrelated commits.
@@ -817,7 +824,7 @@ impl RuntimeCore {
                         && self.scene.store().target(id, prop::OPACITY) == Some(opacity)
                     {
                         // This commit didn't change the running fade.
-                    } else if !quiet && let Some(anim) = opacity_motion {
+                    } else if (!quiet || unprompted_fade) && let Some(anim) = opacity_motion {
                         let rest = self.scene.store().target(id, prop::OPACITY).or_else(|| self.scene.get(id, prop::OPACITY));
                         if rest != Some(opacity) {
                             self.scene.animate(id, prop::OPACITY, opacity, anim);
@@ -849,9 +856,10 @@ impl RuntimeCore {
                     &mut slid,
                 );
                 let fade = {
-                    let Self { tree, scene, .. } = self;
+                    let Self { tree, scene, reduced_motion, .. } = self;
                     let n = tree.node(i);
-                    set_group_rest(scene, id, n.vis.group_opacity, n.opacity_motion(), spring_l, rest_quiet, keep_flight)
+                    let group_quiet = rest_quiet && !(n.opacity_in_unprompted && n.opacity_motion().is_some() && tx.commit == Commit::Unprompted && !first && !concealing && !instant_changes && !hidden_snap && was_present && !was_exiting && !*reduced_motion);
+                    set_group_rest(scene, id, n.vis.group_opacity, n.opacity_motion(), spring_l, group_quiet, keep_flight)
                 };
                 if self.tree.node(i).group_fade() != fade {
                     self.tree.node_mut(i).set_group_fade(fade);

@@ -13,6 +13,29 @@ pub struct TextureFormatFeatures {
 }
 
 impl TextureFormat {
+    /// Whether `self` is a WebGPU color-renderable target format under `features`.
+    ///
+    /// Native backends (Metal and some Vulkan drivers) accept several non-renderable WebGPU
+    /// formats (such as `Rgba8Snorm`) as render targets, so validate against
+    /// [`Self::guaranteed_format_features`] before configuring render pipelines or render passes.
+    #[cfg(any(
+        test,
+        target_os = "linux",
+        target_os = "android",
+        all(target_vendor = "apple", feature = "metal-backend"),
+    ))]
+    #[must_use]
+    pub(crate) fn is_color_renderable(self, features: Features) -> bool {
+        self.has_color_aspect()
+            && !self.is_depth_stencil_format()
+            && !self.is_compressed()
+            && !self.is_multi_planar_format()
+            && self
+                .guaranteed_format_features(features)
+                .allowed_usages
+                .contains(TextureUsages::RENDER_ATTACHMENT)
+    }
+
     #[must_use]
     pub fn required_features(&self) -> Features {
         match *self {
@@ -20,6 +43,8 @@ impl TextureFormat {
             Self::R64Uint => Features::TEXTURE_INT64_ATOMIC,
             Self::NV12 => Features::TEXTURE_FORMAT_NV12,
             Self::P010 => Features::TEXTURE_FORMAT_P010,
+            Self::AYUV => Features::TEXTURE_FORMAT_AYUV,
+            Self::Y410 => Features::TEXTURE_FORMAT_Y410,
             Self::R16Unorm
             | Self::R16Snorm
             | Self::Rg16Unorm
@@ -165,6 +190,7 @@ impl TextureFormat {
             | Self::Rgba32Sint
             | Self::Rgba32Float => (s_ro_wo, all_flags),
             Self::NV12 | Self::P010 => (none, binding),
+            Self::AYUV | Self::Y410 => (none, basic),
             Self::R16Unorm
             | Self::R16Snorm
             | Self::Rg16Unorm

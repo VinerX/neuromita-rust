@@ -66,7 +66,7 @@ use super::hooks::{WindowHooks, register_live_window};
 use super::icon::{IconType, WinIcon, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
-use super::monitor::{available_monitors, current_monitor, primary_monitor};
+use super::monitor::{available_monitors, current_monitor, primary_monitor, scale_factor_at};
 #[cfg(test)]
 pub(crate) use super::os_drag::{normalize_drag_threshold, system_drag_threshold};
 use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, WindowState};
@@ -128,6 +128,16 @@ impl Win32Window {
         // Fast launch & multi-DPI accuracy: spawn directly at physical `(x, y, w, h)` when provided.
         let (x, y, width, height) = match (attributes.position, attributes.inner_size) {
             (Some(Position::Physical(p)), Some(Size::Physical(s))) => (p.x, p.y, s.width as i32, s.height as i32),
+            (Some(Position::Physical(p)), Some(Size::Logical(s))) => {
+                // Scale at the target monitor's DPI before CreateWindowExW so CW_USEDEFAULT cannot
+                // straddle a higher-DPI primary monitor and lock the HWND to the primary scale.
+                let phys: PhysicalSize<u32> = s.to_physical(scale_factor_at(p));
+                if phys.width > 0 && phys.height > 0 {
+                    (p.x, p.y, phys.width.min(i32::MAX as u32) as i32, phys.height.min(i32::MAX as u32) as i32)
+                } else {
+                    (p.x, p.y, CW_USEDEFAULT, CW_USEDEFAULT)
+                }
+            }
             (Some(Position::Physical(p)), _) => (p.x, p.y, CW_USEDEFAULT, CW_USEDEFAULT),
             _ => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
         };
@@ -153,7 +163,7 @@ impl Win32Window {
             win.set_fullscreen(fullscreen);
             if activate_fullscreen {
                 // SAFETY: activates newly created visible, active fullscreen window cleanly without synthetic input.
-                unsafe { force_window_active(win.hwnd()) };
+                let _ = unsafe { force_window_active(win.hwnd()) };
             }
         } else if maximized {
             win.set_maximized(true);
@@ -415,6 +425,9 @@ impl WindowBackend for Win32Window {
         if let (Some(Fullscreen::Borderless(Some(mon))), Some(cur)) = (&guard.fullscreen, cur_mon.as_ref()) {
             if mon == cur { return; }
         }
+        if fullscreen.is_some() {
+            guard.pending_drag = None;
+        }
         let old = mem::replace(&mut guard.fullscreen, fullscreen.clone());
         drop(guard);
         self.thread_executor.execute_in_thread(move || {
@@ -453,7 +466,7 @@ impl WindowBackend for Win32Window {
         let (visible, fg) = unsafe { (IsWindowVisible(self.hwnd()) != 0, self.hwnd() == GetForegroundWindow()) };
         if visible && !is_minimized(self.hwnd()) && !fg {
             // SAFETY: activates `self.hwnd()` cleanly via `AllowSetForegroundWindow`.
-            unsafe { force_window_active(self.hwnd()) };
+            let _ = unsafe { force_window_active(self.hwnd()) };
         }
     }
     fn has_focus(&self) -> bool { self.atomics.focused() }
@@ -538,10 +551,18 @@ impl WindowBackend for Win32Window {
         );
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
+        let is_fullscreen = self.window_state_lock().is_fullscreen();
+        if is_fullscreen {
+            return Err(ExternalError::Ignored);
+        }
         self.start_os_drag(HTCAPTION as usize, true);
         Ok(())
     }
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
+        let is_fullscreen = self.window_state_lock().is_fullscreen();
+        if is_fullscreen {
+            return Err(ExternalError::Ignored);
+        }
         let ht = match direction {
             ResizeDirection::East => HTRIGHT,
             ResizeDirection::North => HTTOP,
@@ -732,10 +753,22 @@ pub(crate) const fn should_activate_initial_fullscreen(visible: bool, active: bo
     visible && active
 }
 
-/// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.
-pub(crate) unsafe fn force_window_active(handle: HWND) {
-    // SAFETY: permits current process to move foreground focus without synthetic Alt keys.
-    if unsafe { AllowSetForegroundWindow(GetCurrentProcessId()) } != 0 { crate::win32::ignore(unsafe { SetForegroundWindow(handle) }); }
+/// Returns `true` when `SetForegroundWindow` succeeded and `handle` owns the foreground.
+#[inline]
+pub(crate) fn foreground_activation_succeeded(handle: HWND, set_ok: bool, foreground: HWND) -> bool {
+    !handle.is_null() && set_ok && foreground == handle
+}
+
+/// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`,
+/// returning whether Windows granted activation and `handle` is now the foreground window.
+pub(crate) unsafe fn force_window_active(handle: HWND) -> bool {
+    if handle.is_null() { return false; }
+    // SAFETY: requests foreground focus without synthetic input or `AttachThreadInput`.
+    let set_ok = unsafe {
+        AllowSetForegroundWindow(GetCurrentProcessId()) != 0 && SetForegroundWindow(handle) != 0
+    };
+    // SAFETY: `GetForegroundWindow` is a read-only Win32 query taking no pointers.
+    foreground_activation_succeeded(handle, set_ok, unsafe { GetForegroundWindow() })
 }
 
 fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
@@ -746,6 +779,7 @@ fn client_inner_size(hwnd: HWND) -> PhysicalSize<u32> {
     } else { PhysicalSize::new(0, 0) }
 }
 fn apply_cursor_grab(state: &Mutex<WindowState>, hwnd: HWND, mode: CursorGrabMode) -> Result<(), ExternalError> {
+    super::raw_input::reset_absolute_mouse();
     MouseProperties::set_cursor_flags_unlocked(state, hwnd, |f| {
         f.set(CursorFlags::GRABBED, mode != CursorGrabMode::None);
         f.set(CursorFlags::LOCKED, mode == CursorGrabMode::Locked);

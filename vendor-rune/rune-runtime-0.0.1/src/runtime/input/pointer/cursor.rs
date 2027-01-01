@@ -148,6 +148,7 @@ impl RuntimeCore {
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left || self.pointer.is_touch_input() {
             self.pointer.hover_paused = false;
+            self.pointer.hover_hold.hover_focus.note_pointer_move();
             self.release_hover_hold();
         }
         self.pointer.pos = Some((x, y));
@@ -419,6 +420,7 @@ impl RuntimeCore {
         let queued = self.frame.queue.len();
         let capture_inside = self.pointer.press_inside();
         let prev_link = self.hovered_link();
+        let prev_span_hover = self.hovered_span_hover();
         let prev_link_pressed = self
             .pointer
             .press_held()
@@ -445,6 +447,7 @@ impl RuntimeCore {
             || self.pointer.drag_out_request.is_some()
             || self.host.titlebar.action.is_some()
             || self.hovered_link() != prev_link
+            || self.hovered_span_hover() != prev_span_hover
             || self
                 .pointer
                 .press_held()
@@ -593,11 +596,14 @@ impl RuntimeCore {
         self.pointer.cursor_override = None;
         self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();
-        self.stop_drag_edge_scroll();
+        if self.pointer.file_drag_pos().is_none() {
+            self.stop_drag_edge_scroll();
+        }
         self.wheel_lost();
         self.host.titlebar.leave();
         self.pointer.hovered = None;
         self.pointer.hover_hit = None;
+        self.pointer.hover_hold.hover_focus = crate::runtime::hover::HoverFocusGate::Active;
         self.pointer.clear_hover_cache();
         if !self.pointer.captured() {
             self.pointer.pos = None;

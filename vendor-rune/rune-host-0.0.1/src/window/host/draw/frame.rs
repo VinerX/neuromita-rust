@@ -33,6 +33,9 @@ impl<'a> DrawGuard<'a> {
 
 impl Drop for DrawGuard<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.host.revoke_stall_present();
+        }
         self.host.in_draw = false;
     }
 }
@@ -40,6 +43,21 @@ impl Drop for DrawGuard<'_> {
 impl FrameHost for WindowFrame<'_> {
     type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
+
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.state.hidden {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = self
+            .host
+            .win
+            .as_ref()
+            .and_then(|l| l.native.pacing.as_ref())
+            .map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, self.state.target, now))
+    }
 
     fn gate(&mut self) -> Gate {
         if self.host.poll_gpu_loss() {
@@ -199,6 +217,10 @@ impl FrameHost for WindowFrame<'_> {
             }
             matches!(comp_gate, Some(crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted { urgent: true }))
         };
+        #[cfg(target_os = "macos")]
+        if hidden || self.host.win.as_ref().is_some_and(|l| l.native.prime.presumes_at(gate_now)) {
+            self.host.revoke_stall_present();
+        }
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
         };
@@ -215,6 +237,7 @@ impl FrameHost for WindowFrame<'_> {
             if !l.natively_occluded() {
                 l.native.prime.stop();
             } else if !l.native.prime.presumes_at(gate_now) {
+                self.host.drain_momentum_pace();
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -236,6 +259,7 @@ impl FrameHost for WindowFrame<'_> {
             && !hidden
             && !self.resizing
             && !l.native.prime.presumes_at(gate_now)
+            && !l.native.momentum_pace.has_pending()
             && l.native
                 .pacing
                 .as_ref()
@@ -259,6 +283,7 @@ impl FrameHost for WindowFrame<'_> {
                 }
                 (None, false)
             } else {
+                let momentum_active = l.native.momentum_pace.is_active();
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
                     crate::platform::display_link::DisplayLink::next_frame_slot_with_retry(
@@ -266,6 +291,7 @@ impl FrameHost for WindowFrame<'_> {
                         &l.window,
                         slot_retry.map(|r| (r.target, r.urgent)),
                         |p| {
+                            p.set_momentum_glide(momentum_active);
                             if let Some(log) = l.native.present_log.as_ref() {
                                 log.poll_pacing(|seq, at| p.note_presented(seq, at));
                             }
@@ -314,6 +340,7 @@ impl FrameHost for WindowFrame<'_> {
             {
                 Some(shown)
             } else {
+                self.host.drain_momentum_pace();
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -357,6 +384,8 @@ impl FrameHost for WindowFrame<'_> {
         if self.host.gpu.is_none() {
             return Gate::Skip;
         }
+        #[cfg(target_os = "macos")]
+        self.host.flush_momentum_pace(target, gate_now, hidden || live_resize);
         self.state.profile.mark_entry();
         let tracing = self.host.is_tracing();
         let (Some(l), Some(_)) = (self.host.win.as_mut(), self.host.gpu.as_ref())
@@ -433,6 +462,7 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn before_acquire(&mut self) {
+        self.host.revoke_stall_present();
         // The frame moves before the drawable is acquired, so it has the new size; never while
         // the user holds the window's edge in a live resize.
         if !self.state.hidden && !self.state.live_resize {
@@ -470,6 +500,15 @@ impl FrameHost for WindowFrame<'_> {
             );
             self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let suppress = crate::window::surface::under_alpha::should_suppress_under_punch(
+                self.host.wayland,
+                l.config.alpha_mode,
+                l.native.wayland_under_alpha,
+            );
+            self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
+        }
         if self.host.frame_reports.wanted() {
             self.host.frame_reports.set_refresh(display_hz(l));
         }
@@ -490,6 +529,7 @@ impl FrameHost for WindowFrame<'_> {
     fn on_quiet_will_draw(&mut self) { self.prepare_quiet_draw(); }
 
     fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
+        self.host.revoke_stall_present();
         #[cfg(target_os = "windows")]
         if let Some(l) = self.host.win.as_mut() {
             l.wait_present_worker();

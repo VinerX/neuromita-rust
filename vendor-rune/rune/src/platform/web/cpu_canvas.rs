@@ -109,11 +109,11 @@ pub(super) fn create_2d_context(
 ) -> Option<web_sys::CanvasRenderingContext2d> {
     let options = js_sys::Object::new();
     js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::from_bool(transparent)).ok();
+    // Cross-realm safe: popup 2D contexts fail opener-realm `instanceof`.
     let ctx: web_sys::CanvasRenderingContext2d = canvas
         .get_context_with_context_options("2d", &options)
         .ok()??
-        .dyn_into()
-        .ok()?;
+        .unchecked_into();
     ctx.set_image_smoothing_enabled(false);
     Some(ctx)
 }
@@ -161,7 +161,7 @@ impl CpuCanvas {
     /// A 2D canvas laid out exactly as `over` (the GPU's), drawn under it and taking no input.
     pub(super) fn under(over: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
         let document = over.owner_document()?;
-        let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
+        let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").ok()?.unchecked_into();
         let css = over.style().css_text();
         // The GPU's canvas starts see-through: this one shows.
         canvas.style().set_css_text(&format!("{css};pointer-events:none;opacity:1"));
@@ -453,8 +453,9 @@ impl CpuCanvas {
                 };
             let mut scene = Scene::new(instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color_for([w as f32, h as f32]))
                 .srgb_blend(srgb_blend)
+                .dither(rt.dither())
                 .fade_stops(fade_stops)
-                .backdrop_filters(backdrop_filters)
+                .backdrop_filters(backdrop_filters).layer_render_effects(scaled.as_ref().map_or_else(|| rt.layer_render_effects(), |s| s.layer_render_effects.as_slice()))
                 .effect_backdrops(effect_backdrops)
                 .native_surfaces(!rt.surfaces.is_empty())
                 .compositor(has_compositor)
@@ -677,8 +678,13 @@ impl CpuCanvas {
             return false;
         }
         let requests = rt.take_subtree_captures();
+        let detached = rt.take_detached_captures();
         for (id, key, options) in requests {
             let res = if let Some(o) = options { self.painter.capture_subtree_with_core(rt, &key, o) } else { self.painter.capture_subtree_core(rt, &key) };
+            rt.resolve_subtree_capture(id, res);
+        }
+        for (id, root, size, opts) in detached {
+            let res = self.painter.capture_el_with_core(rt, *root, size, opts);
             rt.resolve_subtree_capture(id, res);
         }
         true
@@ -750,8 +756,9 @@ fn native_scene_for_attribution<'a>(
 ) -> Scene<'a> {
     let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (size.0.max(1), size.1.max(1)), rt.clear_color())
         .srgb_blend(rt.srgb_blend())
+        .dither(rt.dither())
         .fade_stops(rt.fade_stops())
-        .backdrop_filters(rt.backdrop_filters())
+        .backdrop_filters(rt.backdrop_filters()).layer_render_effects(rt.layer_render_effects())
         .effect_backdrops(rt.effect_backdrops())
         .native_surfaces(!rt.surfaces.is_empty())
         .compositor(has_compositor)

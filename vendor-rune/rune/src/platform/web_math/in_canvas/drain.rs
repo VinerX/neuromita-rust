@@ -23,6 +23,7 @@ pub(crate) struct DrainResult {
     pub(crate) focus_changed: bool,
     pub(crate) primary_focused: bool,
     pub(crate) removed_slots: Vec<usize>,
+    pub(crate) unhandled_focus: Option<(std::num::NonZeroU64, String)>,
 }
 
 impl InCanvasManager {
@@ -281,12 +282,14 @@ impl InCanvasManager {
                                 let _ = rt.host.window_backdrop_request.take();
                                 let _ = rt.host.window_color_scheme.take();
                                 let _ = rt.host.represented_file.take_change();
-                                let _ = rt.host.document_edited.take_change();
+                                let _ = rt.host.document_edited.take_change(); let _ = rt.host.standard_undo_state.take_change();
                                 rt.host.confirm_leave.take_change();
                                 let _ = rt.host.system_chrome.take_change();
                                 let _ = rt.host.window_keep_awake.take();
                                 let _ = rt.host.window_inhibit_shortcuts.take();
                                 rt.refuse_user_presence();
+                                rt.refuse_auth_session("in-app authentication sessions are not supported on web");
+                                rt.refuse_payment("payment sheets are unavailable on web");
                                 (
                                     rt.host.window_frame.take(),
                                     rt.host.window_size_limits.take(),
@@ -450,11 +453,13 @@ impl InCanvasManager {
                 break;
             }
         }
-        if let Some((_, key)) = latest_focus
-            && self.focus_by_key(&key)
-        {
-            out.focus_changed = true;
-            out.changed = true;
+        if let Some((ord, key)) = latest_focus {
+            if self.focus_by_key(&key) {
+                out.focus_changed = true;
+                out.changed = true;
+            } else {
+                out.unhandled_focus = Some((ord, key));
+            }
         }
         out.primary_focused = self.primary_should_have_focus();
         out

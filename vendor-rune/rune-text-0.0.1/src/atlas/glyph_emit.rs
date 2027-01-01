@@ -9,6 +9,7 @@ pub use lines::band_glyphs_exceed;
 #[doc(hidden)]
 pub use lines::certified_run_x_limits;
 pub(super) use lines::first_line_in_band;
+pub(crate) use replay::ZoomMaskCache;
 pub use super::place::GLIDE_PHASES;
 pub(crate) use super::place::{DIRECT_WRITE_KEY, Face, WINDFOIL_KEY};
 #[cfg(test)]
@@ -120,6 +121,79 @@ impl TextSystem {
             let pen =
                 if k == 1.0 { [origin[0] + g.x, baseline + g.y] } else { [origin[0] + g.x * k, baseline + g.y * k] };
             self.push_glyph(&face.face, &face.coords, g.id, pen, k, ink, at as u32, out);
+        }
+    }
+
+    /// Emits [`GlyphQuad`]s for an externally shaped, positioned glyph run directly into the
+    /// glyph atlas without re-shaping.
+    ///
+    /// Each glyph's baseline pen position is placed at `[origin[0] + g.pos[0], origin[1] + g.pos[1]]`
+    /// in device pixels, using the caller-supplied [`FontBlob`], face index, size, normalized
+    /// variation coordinates, synthetic bold, and oblique skew. Non-finite or non-positive sizes,
+    /// non-finite origins, empty font blobs, and individual glyphs with non-finite positions are
+    /// ignored cleanly.
+    pub fn glyphs_for_external_run(
+        &mut self,
+        run: &ExternalGlyphRun<'_>,
+        origin: [f32; 2],
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        if !run.size_px.is_finite()
+            || run.size_px <= 0.0
+            || !origin[0].is_finite()
+            || !origin[1].is_finite()
+            || run.face_index > u32::from(u16::MAX)
+            || run.font.is_empty()
+            || run.glyphs.is_empty()
+        {
+            return;
+        }
+        let coords_key = run
+            .normalized_coords
+            .iter()
+            .fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+        let skew_deg = run.skew_degrees.min(crate::external_run::MAX_EXTERNAL_SKEW_DEGREES);
+        let face = Face {
+            font: crate::fonts::blob::FontData::new(run.font.clone(), run.face_index),
+            size: run.size_px,
+            coords_key,
+            skew: skew_deg,
+            bold: run.fake_bold,
+            baseline: 0.0,
+        };
+        let use_unhinted = run.unhinted || run.subpixel_y || run.skew_x.is_some();
+        let skew_x = run.skew_x.unwrap_or_else(|| {
+            if skew_deg == 0 { 0.0 } else { -(f32::from(skew_deg)).to_radians().tan() }
+        });
+        for g in run.glyphs {
+            let at = [origin[0] + g.pos[0], origin[1] + g.pos[1]];
+            if !at[0].is_finite() || !at[1].is_finite() {
+                continue;
+            }
+            if use_unhinted {
+                self.raster.push_external_unhinted_glyph(
+                    &mut self.atlas,
+                    self.smoothing,
+                    &face,
+                    run.normalized_coords,
+                    g.glyph_id,
+                    at,
+                    skew_x,
+                    run.subpixel_y,
+                    out,
+                );
+            } else {
+                self.push_glyph(
+                    &face,
+                    run.normalized_coords,
+                    u32::from(g.glyph_id),
+                    at,
+                    1.0,
+                    0,
+                    0,
+                    out,
+                );
+            }
         }
     }
 }

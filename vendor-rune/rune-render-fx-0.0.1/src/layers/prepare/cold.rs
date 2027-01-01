@@ -39,6 +39,9 @@ pub(super) fn release_empty_plan_targets(renderer: &mut crate::Renderer, cache_b
         fx.drop_shadow.release_targets();
     }
     fx.blur_atlas.release_targets();
+    if let Some(re) = fx.render_effect.as_mut() {
+        re.release();
+    }
     fx.release_blur_pool();
     fx.trim_retained(0, cache_budget);
     if let Some(dev) = device.as_ref()
@@ -76,13 +79,14 @@ pub(super) fn sync_fade_stop_globals(renderer: &mut crate::Renderer, device: &ru
         && crate::pipelines::descriptors::supports_plain_image_view(device);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+    let dither_mask = renderer.dither_mask();
     let fx = renderer.layers.fx.layers_mut().unwrap();
     for index in 0..fx.plan.len() {
         let Some(stops) = fx.plan[index].fade_stops else { continue };
         let Some(t) = fx.targets[index].as_mut() else { continue };
         let globals = Globals {
             viewport: [renderer.layers.viewport.0 as f32, renderer.layers.viewport.1 as f32],
-            pad: [plain_enabled as u8 as f32, 0.0],
+            pad: [plain_enabled as u8 as f32, dither_mask as f32],
             flags: [renderer.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
         };
         let words: [u32; 8] = bytemuck::cast(globals);
@@ -112,6 +116,7 @@ pub(super) fn finish_tiled_and_trim(
     instances: &[Instance], tiled_plan: tiles::TiledFramePlan, spare_cap: u64, max_targets: usize,
 ) {
     renderer.commit_tiled_layers(device, staging, instances, tiled_plan, spare_cap);
+    encode::opaque::refresh_tiled_opaque_rects(renderer, instances);
     {
         let fx = renderer.layers.fx.layers_mut().unwrap();
         fx.drop_tiled_for_monolithic(spare_cap, max_targets);
@@ -173,11 +178,26 @@ pub(super) fn prepare_layer_shader(
     renderer: &mut crate::Renderer, device: &rune_gpu::Device, staging: &rune_staging::Staging,
     index: usize, shader_idx: usize, rect: [f32; 4],
 ) {
+    let has_blur = renderer
+        .layers
+        .fx
+        .layers_ref()
+        .and_then(|fx| fx.targets.get(index)?.as_ref())
+        .is_some_and(|t| t.blur.is_some());
+    let stand_in = (!has_blur && encode::shader_in_place::shader_needs_no_target(renderer, index))
+        || encode::shader_in_place::shader_reads_no_input(renderer, index);
     let fx = renderer.layers.fx.layers_mut().expect("active layers FX state");
     let t = fx.targets[index].as_mut().expect("a rendering layer has its target");
     let cache = renderer.layers.element_shaders.as_ref().expect("prepared element shader cache");
+    let tex_size = if stand_in {
+        rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+    } else {
+        t.texture.size()
+    };
+    if t.shader.as_ref().is_some_and(|s| s.texture.width() < tex_size.width || s.texture.height() < tex_size.height) {
+        t.shader = None;
+    }
     if t.shader.is_none() {
-        let tex_size = t.texture.size();
         t.shader = Some(cache.scratch(device, tex_size));
         fx.allocations += 1;
         crate::build_obs::emit_layer_target_allocated([tex_size.width, tex_size.height], t.texture.format(), false);
@@ -265,7 +285,7 @@ fn degrade_unsupported_layers(renderer: &mut crate::Renderer, isolate: bool, add
                 }
             }
             let l = &mut fx.plan[i];
-            l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
+            l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.render_effect = None; l.render_effect_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
         }
     }
     }

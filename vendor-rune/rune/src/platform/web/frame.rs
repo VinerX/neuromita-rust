@@ -185,9 +185,20 @@ impl FrameHost for WebFrameHost<'_> {
             self.frame_decision = web_math::present::WebFrameDecision::Full;
         }
         let sup = !self.r.draw.supports_under_alpha(self.r.app.rt().transparent);
-        self.r.app.rt_mut().paint.set_suppress_under_punch(sup);
+        let rt = self.r.app.rt_mut();
+        rt.paint.set_suppress_under_punch(sup);
+        rt.set_native_view_under_supported(cfg!(feature = "desktop-shell") && !sup);
         let (_, quit) = self.r.drain_in_canvas();
         if quit { self.should_end = true; }
+        let blink = crate::platform::caret_blink::current();
+        let mut blink_changed = self.r.app.rt_mut().set_system_caret_blink(blink);
+        if !self.r.in_canvas.manager.is_empty() {
+            self.r.in_canvas.manager.for_each_rt_mut(|c| blink_changed |= c.set_system_caret_blink(blink));
+        }
+        if blink_changed {
+            self.touch = web_math::present::WebFrameTouch::Full;
+            self.frame_decision = web_math::present::WebFrameDecision::Full;
+        }
         if let Draw::Cpu { reason, .. } = &self.r.draw { self.r.in_canvas.set_cpu_render_tier(reason.render_tier()); }
         if self.flip_synced_gpu && self.r.in_canvas.manager.has_visible() {
             self.r.in_canvas.manager.for_each_rt_mut(|child| {
@@ -198,7 +209,9 @@ impl FrameHost for WebFrameHost<'_> {
             });
         }
         let scroll_before = self.r.app.rt().a11y_scroll_active();
-        let stepped = if self.frame_decision == web_math::present::WebFrameDecision::LoopOnly {
+        let stepped = if self.frame_decision == web_math::present::WebFrameDecision::LoopOnly
+            && !self.r.clock.has_event_starts()
+        {
             loops::loop_step(&mut self.r.clock, self.r.app.rt_mut(), now)
         } else {
             Err("")
@@ -273,10 +286,21 @@ impl FrameHost for WebFrameHost<'_> {
         // A menu asked for opens as the page's own elements (bridge.js `showMenu`), once the frame
         // that asked has laid out what it anchors to.
         if !self.r.app.rt().popup_waits_for_layout() {
+            let is_text_menu = self.r.app.rt().front_popup_is_text_menu();
             match self.r.app.rt_mut().take_popup() {
                 Some(Some(show)) => {
                     let rt = self.r.app.rt();
-                    self.r.input.show_menu(&show, rt.surface_dark());
+                    let touch = is_text_menu && self.r.input.touch_selection.is_touch_owned();
+                    let anchor_rect = is_text_menu.then(|| {
+                        if let Some(snap) = rt.touch_selection_snapshot() {
+                            let [l, t, r, b] = snap.content_rect;
+                            if r > l && b > t {
+                                return [l, t, r - l, b - t];
+                            }
+                        }
+                        rt.selection_anchor_rect(show.at)
+                    });
+                    self.r.input.show_menu(&show, rt.surface_dark(), is_text_menu, touch, anchor_rect);
                 }
                 Some(None) => { self.r.app.resolve_popup(None).ok(); }
                 None => {}
@@ -560,7 +584,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.frame_reports.end_attempt(saved);
         }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
-        self.r.sync_band(self.window);
+        if self.drawn || self.r.presented { self.r.sync_band(self.window); }
         self.r.sync_web_images();
         self.r.sync_native_views();
         // Only an ambient loop's step (a frame its wake asked for, no commit, nothing else moving).

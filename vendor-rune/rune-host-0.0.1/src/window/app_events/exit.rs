@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Flushes the pending Core Animation transaction on macOS after hiding windows so they leave
+/// the screen before blocking quit or quit-cleanup hooks run on the UI thread.
+pub(super) fn flush_hidden_windows() {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::flush_present_transaction();
+}
+
 #[doc(hidden)] pub fn quit_hosts(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     ending: bool,
@@ -13,7 +20,12 @@ use super::*;
 ) -> bool {
     use crate::quit::{After, Effect, Event};
     if hide {
-        for host in hosts.iter_mut().flatten() { host.vanish(); }
+        let mut hid = false;
+        for host in hosts.iter_mut().flatten() {
+            host.vanish();
+            hid = true;
+        }
+        if hid { flush_hidden_windows(); }
         crate::marks::mark("quit.hidden");
     }
     let mut exit = false;
@@ -66,6 +78,13 @@ use super::*;
     mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
 ) -> bool {
     let no_main = !hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
+    if !no_main {
+        for host in hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.reap_if_orphaned_owner();
+            }
+        }
+    }
     if no_main && run_quit {
         for host in hosts.iter_mut().flatten() {
             if host.finished() { host.cancel_menus(); }

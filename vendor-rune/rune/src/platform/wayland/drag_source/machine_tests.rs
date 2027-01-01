@@ -4,7 +4,7 @@ use super::machine::{Effect, Event, MAX_CONCURRENT_WRITERS, SourceAction, State,
 use super::mime::{
     DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, MIME_PNG, MIME_TEXT_PLAIN,
     MIME_TEXT_UTF8, MIME_URI_LIST, assemble_offers, dnd_action_mask, encode_uri_list,
-    offers_from_item,
+    offers_from_item, offers_from_item_with_portal,
 };
 use crate::drag_out::{DragItem, DragOperations, DragOutcome};
 
@@ -124,7 +124,7 @@ fn dnd_action_mask_maps_copy_move_and_ask_ignoring_link() {
         SourceAction::None.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE),
         DragOutcome::Copied,
     );
-    assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_MOVE), DragOutcome::Moved);
+    assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_MOVE), DragOutcome::MovedInferred);
     assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_NONE), DragOutcome::Cancelled);
     assert_eq!(
         SourceAction::Ask.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK),
@@ -132,7 +132,7 @@ fn dnd_action_mask_maps_copy_move_and_ask_ignoring_link() {
     );
     assert_eq!(
         SourceAction::Ask.finished_outcome(DND_ACTION_MOVE | DND_ACTION_ASK),
-        DragOutcome::Moved,
+        DragOutcome::MovedInferred,
     );
     assert_eq!(SourceAction::Ask.finished_outcome(DND_ACTION_ASK), DragOutcome::Cancelled);
 }
@@ -333,7 +333,7 @@ fn v3_dnd_finished_without_action_falls_back_safely_to_offered_action() {
     });
     let _ = step(&mut state, Event::DropPerformed { drag_id: 32 });
     let fx = step(&mut state, Event::Finished { drag_id: 32 });
-    assert!(fx.contains(&Effect::Complete { drag_id: 32, outcome: DragOutcome::Moved }));
+    assert!(fx.contains(&Effect::Complete { drag_id: 32, outcome: DragOutcome::MovedInferred }));
     assert_eq!(state, State::Idle);
 
     // 4. Drag offering neither Copy nor Move (e.g. Link-only on Wayland) without Action => Cancelled.
@@ -491,4 +491,216 @@ fn offers_from_item_formats_url_as_crlf_uri_list_with_plain_text_fallback() {
         1,
     );
     assert_eq!(overridden_offers[0].bytes.as_ref(), b"https://example.com/override\r\n");
+}
+
+#[test]
+fn offers_from_item_files_only_omits_path_text_but_keeps_explicit_payloads() {
+    let default_item = DragItem::new().file("/tmp/report.pdf");
+    let default_mimes: Vec<String> = offers_from_item_with_portal(&default_item, false)
+        .into_iter()
+        .map(|o| o.mime)
+        .collect();
+    assert_eq!(default_mimes, [MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN]);
+
+    let only = DragItem::new()
+        .file("/tmp/report.pdf")
+        .file("/tmp/other.pdf")
+        .files_only();
+    let only_offers = offers_from_item_with_portal(&only, false);
+    let only_mimes: Vec<&str> = only_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(only_mimes, [MIME_URI_LIST]);
+
+    let explicit = DragItem::new()
+        .file("/tmp/report.pdf")
+        .files_only()
+        .text("report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-files-only", b"ok".as_slice());
+    let explicit_offers = offers_from_item_with_portal(&explicit, false);
+    let explicit_mimes: Vec<&str> = explicit_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(
+        explicit_mimes,
+        ["application/x-rune-files-only", MIME_URI_LIST, MIME_PNG, MIME_TEXT_UTF8, MIME_TEXT_PLAIN],
+    );
+    assert_eq!(explicit_offers[3].bytes.as_ref(), b"report.pdf");
+    assert_eq!(explicit_offers[4].bytes.as_ref(), b"report.pdf");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mixed = DragItem::new()
+            .file("/tmp/report.pdf")
+            .promise_bytes("extra.txt", || Ok(b"hi".to_vec()))
+            .files_only();
+        let mixed_offers = offers_from_item_with_portal(&mixed, false);
+        let mixed_mimes: Vec<&str> = mixed_offers.iter().map(|o| o.mime.as_str()).collect();
+        assert_eq!(mixed_mimes, [MIME_URI_LIST]);
+    }
+}
+
+#[test]
+fn lazy_custom_mime_advertises_both_runs_only_requested_repeats_and_flags_failures() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let uri_calls = Arc::new(AtomicUsize::new(0));
+    let gnome_calls = Arc::new(AtomicUsize::new(0));
+    let u = Arc::clone(&uri_calls);
+    let g = Arc::clone(&gnome_calls);
+    let item = DragItem::new()
+        .data_lazy(MIME_URI_LIST, move |out| {
+            let n = u.fetch_add(1, Ordering::SeqCst) + 1;
+            write!(out, "file:///tmp/{n}\r\n")
+        })
+        .data_lazy("x-special/gnome-copied-files", move |out| {
+            g.fetch_add(1, Ordering::SeqCst);
+            out.write_all(b"copy\nfile:///tmp/1")
+        })
+        .data("application/x-kde-cutselection", b"0".as_slice());
+
+    // Cancel before any read: neither producer runs.
+    let offers = offers_from_item_with_portal(&item, false);
+    let mut state = State::Idle;
+    let start_fx = step(
+        &mut state,
+        Event::Start {
+            drag_id: 1,
+            seat: 1,
+            origin_surface: 10,
+            serial: 7,
+            version: 3,
+            within_app: false,
+            offers: offers.clone(),
+            actions_mask: DND_ACTION_COPY | DND_ACTION_MOVE,
+            with_icon: false,
+        },
+    );
+    assert!(matches!(
+        &start_fx[0],
+        Effect::StartDrag { mimes, .. }
+            if mimes == &[MIME_URI_LIST, "x-special/gnome-copied-files", "application/x-kde-cutselection"]
+    ));
+    let cancel_fx = step(&mut state, Event::Cancelled { drag_id: 1 });
+    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 1, outcome: DragOutcome::Cancelled }));
+    assert_eq!(uri_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gnome_calls.load(Ordering::SeqCst), 0);
+
+    // Hover request followed by drop request re-invokes only the requested producer.
+    drop(step(
+        &mut state,
+        Event::Start {
+            drag_id: 2,
+            seat: 1,
+            origin_surface: 10,
+            serial: 8,
+            version: 3,
+            within_app: false,
+            offers: offers.clone(),
+            actions_mask: DND_ACTION_COPY | DND_ACTION_MOVE,
+            with_icon: false,
+        },
+    ));
+    let hover_fx = step(&mut state, Event::Send { drag_id: 2, mime: MIME_URI_LIST.into(), fd_id: 1 });
+    let Effect::WritePipe { payload: hover_payload, .. } = &hover_fx[0] else {
+        panic!("expected WritePipe, got {hover_fx:?}");
+    };
+    assert_eq!(hover_payload.as_bytes(), None);
+    assert_eq!(hover_payload.resolve().as_deref(), Some(b"file:///tmp/1\r\n".as_slice()));
+    assert!(step(&mut state, Event::WriterFinished { drag_id: 2 }).is_empty());
+
+    drop(step(&mut state, Event::Action { drag_id: 2, mask: DND_ACTION_MOVE }));
+    drop(step(&mut state, Event::DropPerformed { drag_id: 2 }));
+    let drop_fx = step(&mut state, Event::Send { drag_id: 2, mime: MIME_URI_LIST.into(), fd_id: 2 });
+    let Effect::WritePipe { payload: drop_payload, .. } = &drop_fx[0] else {
+        panic!("expected WritePipe, got {drop_fx:?}");
+    };
+    assert_eq!(drop_payload.resolve().as_deref(), Some(b"file:///tmp/2\r\n".as_slice()));
+    assert_eq!(uri_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gnome_calls.load(Ordering::SeqCst), 0);
+
+    // A failed writer downgrades `dnd_finished` to `Cancelled` so callers never delete originals.
+    assert!(step(&mut state, Event::WriterFailed { drag_id: 2 }).is_empty());
+    let fin_fx = step(&mut state, Event::Finished { drag_id: 2 });
+    assert!(fin_fx.contains(&Effect::Complete { drag_id: 2, outcome: DragOutcome::Cancelled }));
+
+    // v1/v2 `cancelled` after a failed send also reports `Cancelled` instead of `Copied`.
+    drop(step(
+        &mut state,
+        Event::Start {
+            drag_id: 3,
+            seat: 1,
+            origin_surface: 10,
+            serial: 9,
+            version: 2,
+            within_app: false,
+            offers,
+            actions_mask: DND_ACTION_COPY,
+            with_icon: false,
+        },
+    ));
+    drop(step(&mut state, Event::Send { drag_id: 3, mime: MIME_URI_LIST.into(), fd_id: 3 }));
+    drop(step(&mut state, Event::WriterFailed { drag_id: 3 }));
+    let v2_fx = step(&mut state, Event::Cancelled { drag_id: 3 });
+    assert!(v2_fx.contains(&Effect::Complete { drag_id: 3, outcome: DragOutcome::Cancelled }));
+}
+
+#[cfg(unix)]
+#[test]
+fn offered_stream_spawn_writer_reports_failure_and_ignores_peer_disconnect() {
+    use rune_transfer::drag_out::LazyDragData;
+    use rune_transfer::pipe::ReadOutcome;
+    use rune_transfer::pipe::unix::{CancelToken, make_pipe, read_fd_bounded};
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    // Reader disconnect mid-transfer is not flagged as a producer failure.
+    let errs = Arc::new(AtomicUsize::new(0));
+    let e = Arc::clone(&errs);
+    let item = DragItem::new().lazy_data(
+        MIME_URI_LIST,
+        LazyDragData::new(|out| {
+            let block = vec![b'a'; 64 * 1024];
+            for _ in 0..16 {
+                out.write_all(&block)?;
+            }
+            Ok(())
+        })
+        .on_error(move |_| {
+            e.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let payload = offers_from_item_with_portal(&item, false)[0].to_payload();
+    let (read_fd, write_fd) = make_pipe().expect("pipe");
+    drop(read_fd);
+    let (tx, rx) = mpsc::channel();
+    let writer = payload
+        .spawn_writer("test-wl-disc", write_fd, move |failed| { tx.send(failed).ok(); }, || {})
+        .expect("spawn");
+    assert!(!rx.recv_timeout(Duration::from_secs(2)).expect("finished"));
+    writer.join();
+    assert_eq!(errs.load(Ordering::SeqCst), 0);
+
+    // Producer failure invokes `on_error` and reports `failed = true` before peer sees EOF.
+    let e = Arc::clone(&errs);
+    let bad = DragItem::new().lazy_data(
+        MIME_URI_LIST,
+        LazyDragData::new(|_| Err(io::Error::other("serialize failed"))).on_error(move |_| {
+            e.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let payload = offers_from_item_with_portal(&bad, false)[0].to_payload();
+    let (read_fd, write_fd) = make_pipe().expect("pipe");
+    let (tx, rx) = mpsc::channel();
+    let writer = payload
+        .spawn_writer("test-wl-fail", write_fd, move |failed| { tx.send(failed).ok(); }, || {})
+        .expect("spawn");
+    let cancel = CancelToken::new().expect("cancel");
+    assert_eq!(
+        read_fd_bounded(read_fd, &cancel, 1024, Duration::from_secs(2)),
+        Some(ReadOutcome::Bytes(Vec::new()))
+    );
+    assert_eq!(rx.try_recv(), Ok(true), "failure must be sent before pipe EOF");
+    writer.join();
+    assert_eq!(errs.load(Ordering::SeqCst), 1);
 }

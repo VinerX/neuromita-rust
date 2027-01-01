@@ -318,6 +318,9 @@ pub struct CompiledSvg {
     pub(crate) default_stroke_scale: f32,
     pub(crate) cmds: Vec<DrawCmd>,
     pub(crate) budget_snapshot: CompileBudget,
+    pub(crate) dropped_text: bool,
+    #[cfg(feature = "animated")]
+    pub(crate) anim: Option<Box<crate::anim::AnimatedDoc>>,
 }
 
 impl CompiledSvg {
@@ -334,6 +337,13 @@ impl CompiledSvg {
         opts: &CompileOptions,
     ) -> Result<Self, SvgError> {
         scratch::compile_fragment(body, default_view_box, opts)
+    }
+
+    /// Whether at least one visible `<text>` or `<foreignObject>` element was omitted because the
+    /// `text` feature is disabled or no non-empty font set was supplied.
+    #[inline]
+    pub fn has_dropped_text(&self) -> bool {
+        self.dropped_text
     }
 
     /// Resolved intrinsic CSS-pixel dimensions `[width, height]`.
@@ -460,6 +470,10 @@ impl CompiledSvg {
 
         let mut total = std::mem::size_of::<Self>()
             .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
+        #[cfg(feature = "animated")]
+        if let Some(ref anim) = self.anim {
+            total = total.saturating_add(anim.estimated_bytes());
+        }
         let mut cmd_stack: Vec<&[DrawCmd]> = vec![&self.cmds];
         let mut seen_stops: FxHashSet<usize> = FxHashSet::default();
         while let Some(slice) = cmd_stack.pop() {

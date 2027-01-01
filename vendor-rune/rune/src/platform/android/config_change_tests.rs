@@ -115,10 +115,11 @@ fn config_change_detach_and_reattach_preserves_runtime_without_shutdown() {
             Effect::FinishComposition,
             Effect::SetIme { editor: None, restart: true },
             Effect::SetActive(false),
+            Effect::BackgroundTick,
         ],
     );
     assert_eq!(run(&mut s, Event::SurfaceDestroyed), [Effect::DetachSurface]);
-    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false), Effect::BackgroundTick]);
     let detached = run(&mut s, Event::DetachForConfigChange);
     assert_eq!(detached, [Effect::DetachHost]);
     assert!(!has(&detached, Effect::Shutdown), "config change must never emit Shutdown");
@@ -753,7 +754,7 @@ fn kotlin_host_retains_runtime_on_config_change_and_destroys_on_real_exit() {
             && view_src.contains("lm.applicationLocales.toLanguageTags()")
             && view_src.contains("Build.VERSION.SDK_INT < 33")
             && view_src.contains("config.locales.toLanguageTags()")
-            && view_src.contains("mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())")
+            && view_src.contains("mergeLocaleTags(applicationLocaleTags(context), systemTags)")
             && view_src.contains("tag.lowercase(Locale.ROOT)")
             && view_src.contains("nativeInit(initialLocales)")
             && view_src.contains("scheduleParkedHostWatchdog(token)")

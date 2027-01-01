@@ -34,6 +34,27 @@ pub struct Pipeline {
     pub sampler: rune_gpu::Sampler,
 }
 
+/// Allocates a single-mip 2D renderable+sampleable scratch texture and its default view.
+pub(crate) fn make_scratch_texture(
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+    label: &'static str,
+    size: [u32; 2],
+) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+    let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some(label),
+        size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }));
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
 /// Bucket granularity for layer-blur intermediate textures (matches `layers::plan::BUCKET`).
 const WORK_BUCKET: u32 = 64;
 
@@ -74,8 +95,21 @@ pub fn work_target_size(have: Option<[u32; 2]>, target: [f32; 2], cap: [u32; 2])
     }
 }
 
+#[inline]
+fn clamp_sigma(sigma: f32) -> f32 {
+    if sigma.is_nan() { 0.001 } else { sigma.clamp(0.001, MAX_SIGMA) }
+}
+
+#[inline]
+fn axis_scale(size: [f32; 2], reduced: [f32; 2]) -> [f32; 2] {
+    [0, 1].map(|axis| {
+        let s = size[axis] / reduced[axis];
+        if s.is_finite() { s.max(1.0) } else { 1.0 }
+    })
+}
+
 pub(crate) fn reduced_extent(size: [f32; 2], sigma: f32) -> [f32; 2] {
-    let reduction = (sigma.clamp(0.001, MAX_SIGMA) / 3.0).clamp(1.0, 8.0);
+    let reduction = (clamp_sigma(sigma) / 3.0).clamp(1.0, 8.0);
     size.map(|v| (v / reduction).ceil())
 }
 
@@ -191,22 +225,44 @@ impl ScratchPool {
         primary_cap: [u32; 2],
         work_need: Option<([f32; 2], [u32; 2])>,
     ) -> (u32, bool) {
+        self.prepare_for_format(device, pipeline.format, primary_need, primary_cap, work_need)
+    }
+
+    /// Like [`Self::prepare`], accepting `format` directly so sibling passes (such as
+    /// [`crate::render_effect::RenderEffectPass`]) can share this pool without building a
+    /// `layer_blur::Pipeline`. Reallocates and bumps the generation if `format` changes.
+    pub fn prepare_for_format(
+        &mut self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        primary_need: [f32; 2],
+        primary_cap: [u32; 2],
+        work_need: Option<([f32; 2], [u32; 2])>,
+    ) -> (u32, bool) {
         let mut allocations = 0u32;
         let mut invalidated = false;
-        let primary_have = self.primary.as_ref().map(|(t, _)| [t.width(), t.height()]);
+        let primary_have = self
+            .primary
+            .as_ref()
+            .filter(|(t, _)| t.format() == format)
+            .map(|(t, _)| [t.width(), t.height()]);
         let primary_want = work_target_size(primary_have, primary_need, primary_cap);
         if primary_have != Some(primary_want) {
-            self.primary = Some(pipeline.make_texture(device, "layer gaussian scratch", primary_want));
+            self.primary = Some(make_scratch_texture(device, format, "layer gaussian scratch", primary_want));
             bump_gen(&mut self.primary_gen);
             allocations += 1;
             invalidated = true;
         }
         match work_need {
             Some((need, cap)) => {
-                let work_have = self.work.as_ref().map(|(t, _)| [t.width(), t.height()]);
+                let work_have = self
+                    .work
+                    .as_ref()
+                    .filter(|(t, _)| t.format() == format)
+                    .map(|(t, _)| [t.width(), t.height()]);
                 let work_want = work_target_size(work_have, need, cap);
                 if work_have != Some(work_want) {
-                    self.work = Some(pipeline.make_texture(device, "gaussian reduced work", work_want));
+                    self.work = Some(make_scratch_texture(device, format, "gaussian reduced work", work_want));
                     bump_gen(&mut self.work_gen);
                     allocations += 1;
                     invalidated = true;
@@ -392,20 +448,7 @@ impl Pipeline {
         Self { format, pipelines, layout, sampler }
     }
 
-    fn make_texture(&self, device: &rune_gpu::Device, label: &'static str, size: [u32; 2]) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some(label),
-            size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: rune_gpu::TextureDimension::D2,
-            format: self.format,
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
-        let view = texture.create_view(&Default::default());
-        (texture, view)
-    }
+    // Scratch allocation is shared via `make_scratch_texture`.
 
     fn bind_input(
         &self,
@@ -571,7 +614,7 @@ impl Scratch {
         sigma: f32,
         additive: bool,
     ) {
-        let sigma = sigma.clamp(0.001, MAX_SIGMA);
+        let sigma = clamp_sigma(sigma);
         if self.stale || self.additive != additive || !self.mode.matches(size, sigma) {
             self.prepare_uniforms_cold(staging, size, sigma, additive);
         }
@@ -641,7 +684,7 @@ impl Scratch {
             Mode::Reduced { reduced, .. } => (4, reduced),
             _ => (2, size),
         };
-        let scale = [size[0] / reduced[0], size[1] / reduced[1]];
+        let scale = axis_scale(size, reduced);
         for pass in 0usize..passes {
             let axis = if passes == 4 { pass.saturating_sub(1).min(1) } else { pass };
             let input = if passes == 2 || pass == 0 { size } else { reduced };
@@ -652,7 +695,7 @@ impl Scratch {
             };
             // Subtract the box prefilter + linear reconstruction variance from the Gaussian.
             let variance = (scale[axis] * scale[axis] - 1.0) * 0.25;
-            let mut u = kernel((sigma * sigma - variance).sqrt() / scale[axis]);
+            let mut u = kernel((sigma * sigma - variance).max(0.0).sqrt() / scale[axis]);
             u.meta = [input[0], input[1], mode as f32, u.meta[3]];
             u.mapping = match mode {
                 shader_consts::LAYER_BLUR_MODE_PREFILTER => [scale[0], scale[1], 0.0, 0.0],
@@ -666,6 +709,7 @@ impl Scratch {
 }
 
 fn kernel(sigma: f32) -> Uniforms {
+    let sigma = clamp_sigma(sigma);
     let radius = (3.0 * sigma).ceil() as usize;
     let weight = |x: usize| {
         let d = x as f32 / sigma;
@@ -676,6 +720,9 @@ fn kernel(sigma: f32) -> Uniforms {
     u.taps[0][1] = 1.0 / sum;
     let mut count = 1;
     for x in (1..=radius).step_by(2) {
+        if count >= TAPS {
+            break;
+        }
         let a = weight(x);
         let b = if x < radius { weight(x + 1) } else { 0.0 };
         let w = a + b;
@@ -686,4 +733,40 @@ fn kernel(sigma: f32) -> Uniforms {
     }
     u.meta[3] = count as f32;
     u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SIGMA, TAPS, axis_scale, kernel, reduced_extent};
+
+    #[test]
+    fn kernel_clamps_sigma_and_bounds_tap_count() {
+        let max_u = kernel(MAX_SIGMA);
+        for sigma in [f32::INFINITY, 1e30, 128.003, MAX_SIGMA * 4.0] {
+            let u = kernel(sigma);
+            let count = u.meta[3] as usize;
+            assert!((1..=TAPS).contains(&count));
+            assert_eq!(u.meta[3], max_u.meta[3]);
+            assert_eq!(u.taps[0], max_u.taps[0]);
+        }
+        for sigma in [f32::NEG_INFINITY, f32::NAN, -10.0, 0.0] {
+            let u = kernel(sigma);
+            let count = u.meta[3] as usize;
+            assert!((1..=TAPS).contains(&count));
+            for tap in &u.taps[..count] {
+                assert!(tap[0].is_finite() && tap[1].is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn axis_scale_clamps_subpixel_and_non_finite_extents() {
+        for size in [[0.5, 100.0], [1e-30, 100.0], [0.0, 0.0], [f32::NAN, f32::INFINITY]] {
+            let reduced = reduced_extent(size, 64.0);
+            let scale = axis_scale(size, reduced);
+            for s in scale {
+                assert!(s.is_finite() && s >= 1.0, "size={size:?} reduced={reduced:?} scale={scale:?}");
+            }
+        }
+    }
 }

@@ -71,8 +71,11 @@ impl ScrollXRootExpect {
     #[doc(hidden)] pub flow: crate::el::Flow,
     #[doc(hidden)] pub directed: bool,
     #[doc(hidden)] pub lang: Option<crate::text::Language>,
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
+    #[doc(hidden)] pub calibrate_baseline: bool,
     #[doc(hidden)] pub in_whole_rows: bool,
     #[doc(hidden)] pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub scale_bits: u32,
     /// The window's foreground (`Cx::foreground`), which a memo's uncoloured text took.
     #[doc(hidden)] pub foreground: Option<Color>,
@@ -225,8 +228,11 @@ impl FlattenedMemo {
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow()),
             directed: parent.is_some_and(|p| nodes[p].directed()),
             lang: parent.and_then(|p| tables.node_lang(&nodes[p])),
+            font_synthesis: parent.map_or(crate::text::FontSynthesis::ALL, |p| nodes[p].font_synthesis()),
+            calibrate_baseline: parent.is_some_and(|p| nodes[p].calibrate_baseline()),
             in_whole_rows: parent.is_some_and(|p| nodes[p].in_whole_rows()),
             trace_namespace,
+            text_wrap: parent.and_then(|p| nodes[p].text_wrap),
             scale_bits: scale.to_bits(),
             foreground,
         },
@@ -258,6 +264,7 @@ impl FlattenedMemo {
             r.aspect_fit.is_none()
                 && r.above.is_none()
                 && r.portal.is_none()
+                && !r.contents
                 && (r.growth.is_none() || n.virtual_list())
         })
 }

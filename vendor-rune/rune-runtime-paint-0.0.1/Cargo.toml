@@ -195,6 +195,10 @@ path = '..\rune-spell'
 optional = true
 default-features = false
 
+[dependencies.rune-svg]
+path = '..\rune-svg'
+default-features = false
+
 [dependencies.rune-text]
 path = '..\rune-text'
 features = ["lite-api"]
@@ -251,4 +255,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

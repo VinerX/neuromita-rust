@@ -65,7 +65,7 @@ impl Client {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(m) = &self.memory { return flush_to_memory(rt, m); }
         let pending = rt.take_clipboard_requests();
-        let _ = pending.clear_secret;
+        let _ = (pending.clear_secret, pending.clear_offer);
         if let Some(copy) = rt.copy_request.take() {
             if copy.is_secret() {
                 if let Some(slot) = copy.slot() {
@@ -223,7 +223,7 @@ impl Client {
                         (self.wake)();
                     }
                 }
-                ClipboardReadKind::PrimarySelection => {
+                ClipboardReadKind::PrimarySelection | ClipboardReadKind::Find => {
                     if self.sender.send(Reply::PrimaryText { id: req.id, text: None }).is_ok() {
                         (self.wake)();
                     }
@@ -242,9 +242,18 @@ impl Client {
 /// Synchronous multi-MIME clipboard writes are unsupported on web; use
 /// [`Tx::copy_formats`](crate::Tx::copy_formats) inside a user gesture instead.
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    clipboard_write_formats_with_token(offer).map(|_| ())
+}
+
+/// Synchronous multi-MIME clipboard writes are unsupported on web; use
+/// [`Tx::copy_formats_with_token`](crate::Tx::copy_formats_with_token) inside a user gesture instead.
+pub fn clipboard_write_formats_with_token(offer: ClipboardOffer) -> Result<ClipboardOfferToken, CopyError> {
     offer.fire_lost();
     Err(CopyError::Failed("synchronous clipboard writes are unsupported on web; use Tx::copy_formats".into()))
 }
+
+/// Conditional clipboard offer withdrawal is a no-op on web.
+pub fn clipboard_clear_offer_if(_token: ClipboardOfferToken) {}
 
 /// Synchronous clipboard format inspection is unsupported on web; returns an empty list.
 pub fn clipboard_available_formats() -> Vec<String> { Vec::new() }
@@ -257,6 +266,12 @@ pub fn clipboard_read_primary() -> Option<String> { None }
 
 /// The web has no Linux-style primary selection; returns `None`.
 pub fn clipboard_read_primary_format(_mime: &str) -> Option<Vec<u8>> { None }
+
+/// The web has no macOS-style Find pasteboard; returns `None`.
+pub fn clipboard_read_find() -> Option<String> { None }
+
+/// The web has no macOS-style Find pasteboard; does nothing.
+pub fn clipboard_write_find(_text: &str) {}
 
 /// Process-wide idle keep-alive is ignored on the web.
 #[doc(hidden)]

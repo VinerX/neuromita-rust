@@ -1,6 +1,7 @@
 //! Zero-vtable concrete `exports` facade for Rune's direct DX12 backend, matching `webgpu::exports`,
 //! `vulkan::exports`, and `noop::exports` 1:1.
 
+mod adopt;
 pub mod command;
 pub mod descriptors;
 pub mod resources;
@@ -290,6 +291,7 @@ impl Adapter {
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         self.0.get_presentation_timestamp()
     }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     pub fn request_device(
         &self,
@@ -657,6 +659,17 @@ impl Device {
         }
     }
 
+    /// Creates an empty `ID3D12PipelineLibrary`-backed pipeline cache with no initial bytes.
+    ///
+    /// Safe for `#![forbid(unsafe_code)]` callers because no caller-supplied bytes reach D3D12's
+    /// pipeline library parser. Reloading persisted bytes remains on
+    /// [`Self::create_pipeline_cache`].
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, label: Label<'_>) -> PipelineCache {
+        let (cache, _rejected) = self.0.create_pipeline_cache(label, None);
+        PipelineCache { raw: cache.is_valid().then(|| Arc::new(cache)) }
+    }
+
     /// Creates an `ID3D12PipelineLibrary`-backed pipeline cache.
     ///
     /// Invalid, mismatched, or corrupted `desc.data` is rejected via the `RUNEDXC1` header before
@@ -759,20 +772,8 @@ impl Device {
 }
 
 
-// Windows `test-gpu-noop` parity for `Device::create_shader_dxbc_static` without touching `noop_interop.rs`.
-#[cfg(any(test, feature = "test-gpu-noop"))]
-impl crate::noop::NoopDevice {
-    #[doc(hidden)]
-    #[must_use]
-    pub fn create_shader_dxbc_static(
-        &self,
-        label: Label<'_>,
-        bytecode: &'static [u8],
-    ) -> crate::noop::resources::NoopShaderModule {
-        self.create_shader_dxbc(label, bytecode)
-    }
-}
-
+#[cfg(test)]
+mod adopt_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]

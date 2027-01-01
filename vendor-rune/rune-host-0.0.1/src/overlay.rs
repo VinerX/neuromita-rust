@@ -174,8 +174,10 @@ pub use handle::OverlayHandle;
 pub use options::OverlaySpec;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use placement::{monitor, position};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub use placement::monitor_at;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use placement::{monitor_at, pointer_in_work_area};
+#[doc(hidden)] pub use placement::pointer_in_work_area;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use presence::{Presence, Release};
 #[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test, feature = "test-hooks")), allow(unused_imports))]
@@ -343,6 +345,13 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_present_probed: bool,
+    /// Hosted `El::native_view` Wayland subsurfaces above the overlay's surface; drops strictly
+    /// before `backing`.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub native_views: crate::window::shell_hooks::LinuxNativeViews,
     /// Presents plain frames off the event loop's thread; joined before the surface drops.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub present: Option<crate::frame::present_worker::PresentWorker>,
@@ -412,6 +421,8 @@ impl Backing {
     #[doc(hidden)] pub animate_reveal: bool, // `OverlaySpec::animate_reveal`
     #[doc(hidden)] pub options: OverlayOptions,
     #[doc(hidden)] pub pointer_edge: crate::PointerEdgePolicy,
+    /// Last `(origin, size)` delivered to `OverlaySpec::on_placement`.
+    #[doc(hidden)] pub last_reported_placement: Option<((f32, f32), (f32, f32))>,
     #[doc(hidden)] pub canvas_size: (f32, f32),
     #[doc(hidden)] pub name: &'static str,
     #[doc(hidden)] pub at: Placement,
@@ -441,6 +452,10 @@ impl Backing {
     #[doc(hidden)] pub dialog_suspend: file_dialog::DialogSuspend,
     /// Last reconciled app-wide file-dialog activity state from the event loop.
     #[doc(hidden)] pub dialogs_active: bool,
+    /// Native AppKit / OLE drop target for window-backed overlays, declared before `panel`,
+    /// `native`, `surface`, and `cpu` so it unregisters before the native window goes.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub drop_target: input::drop_target::NativeDropTarget,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
     #[cfg(target_os = "macos")]
@@ -464,6 +479,14 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_globals: Option<crate::platform::layer_shell::SharedGlobalsHandle>,
+    /// Owned `winit` display handle cloned into [`Live::native_views`] so hosted Wayland
+    /// subsurfaces keep `wl_display` alive until they drop. Declared after `wayland_globals` so
+    /// globals drop first after [`OverlayCore::release`].
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub owned_display: Option<winit::event_loop::OwnedDisplayHandle>,
     /// Last `SyncKey` whose `DropInterest` was synced to this overlay's Wayland layer surface.
     #[cfg(all(
         unix,
@@ -530,6 +553,9 @@ impl Backing {
     #[doc(hidden)] pub position_owner: input::PositionOwner,
     /// Interleaving ownership between native OS pointer events and `OverlayHandle::send_pointer`.
     #[doc(hidden)] pub pointer_owner: pointer_inject::PointerOwnership,
+    /// Scoped `tablet-v2` stylus telemetry active for the current layer-shell pointer batch.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub layer_pointer_telemetry: Option<crate::el::PointerTelemetry>,
     /// The effect pipelines this overlay's renderer compiles ahead of their first use.
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
     /// Custom element shaders this overlay's renderer compiles ahead of their first use.
@@ -551,6 +577,8 @@ impl Backing {
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     /// `OverlaySpec::retain_large_damage`, read when the surface is made.
     #[doc(hidden)] pub retain_large_damage: bool,
+    /// `OverlaySpec::layer_cache_budget`, read when the surface is made.
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     /// `OverlaySpec::keyboard_dispatch`.
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.
@@ -571,6 +599,8 @@ impl Backing {
     #[doc(hidden)] pub cpu: Option<cpu::CpuOverlay>,
     /// Last resolved logical work area `(w, h)` of the overlay's target display.
     #[doc(hidden)] pub last_work_area: Option<(f32, f32)>,
+    /// Backing scale delivered by `ScaleFactorChanged` while hidden, applied on the next show.
+    #[doc(hidden)] pub pending_scale: Option<f32>,
     /// Wayland layer-shell non-blocking initial-configure state machine and pending surface.
     #[doc(hidden)] pub pending_layer: layer_configure::PendingLayer,
     /// Wayland layer-shell async resize configure state machine.

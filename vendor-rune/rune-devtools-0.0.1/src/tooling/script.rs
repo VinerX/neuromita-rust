@@ -12,7 +12,7 @@ use super::*;
 #[doc(hidden)] pub mod payloads;
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")), allow(unused_imports))]
 #[doc(hidden)] pub use payloads::{parse_prefer_event, parse_text_scale_event};
-use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_content};
+use payloads::{parse_clipboard_payload, parse_pointer_telemetry, parse_service, parse_share, paste_content};
 
 /// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
 /// `Duration::from_secs_f64` or ask for an unbounded run.
@@ -271,7 +271,18 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
         } else {
             Pos::Rel(0.0, 0.0)
         };
-        if let (Pos::Key(key), Some(wait_s)) = (&pos, parse_wait_s(e.get("wait_s"))?) {
+        let wait_s = parse_wait_s(e.get("wait_s"))?;
+        if e["type"] == "wait" {
+            let key = e["key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "a \"wait\" event needs a non-empty \"key\"".to_owned())?;
+            let wait_s = wait_s
+                .ok_or_else(|| "a \"wait\" event needs a positive \"wait_s\"".to_owned())?;
+            out.push(Ev { t, kind: Kind::AwaitKey { key: key.to_owned(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let (Pos::Key(key), Some(wait_s)) = (&pos, wait_s) {
             out.push(Ev { t, kind: Kind::AwaitKey { key: key.clone(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
         }
         let ty = e["type"].as_str().unwrap_or("tap");
@@ -284,28 +295,68 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
             "forward" => crate::PointerButton::Forward,
             other => return Err(format!("unknown button {other}")),
         };
-        let (down, up) = match button {
-            crate::PointerButton::Primary => (Kind::Down, Kind::Up),
-            crate::PointerButton::Secondary => (Kind::SecondaryDown, Kind::SecondaryUp),
-            b => (Kind::ButtonDown(b), Kind::ButtonUp(b)),
+        let telemetry = if matches!(
+            ty,
+            "move" | "down" | "up" | "secondary-down" | "secondary-up" | "secondary-click"
+                | "tap" | "click" | "drag"
+        ) {
+            parse_pointer_telemetry(&e, None)?
+        } else {
+            None
         };
+        let move_kind = PointerStep::Move.into_kind(telemetry);
+        let (down_step, up_step) = match button {
+            crate::PointerButton::Primary => (PointerStep::Down, PointerStep::Up),
+            crate::PointerButton::Secondary => (PointerStep::SecondaryDown, PointerStep::SecondaryUp),
+            b => (PointerStep::ButtonDown(b), PointerStep::ButtonUp(b)),
+        };
+        let (down, up) = (down_step.into_kind(telemetry), up_step.into_kind(telemetry));
         // A gesture at an element or point moves the pointer there first.
         let gesture_at = |out: &mut Vec<Ev>, pos: &Pos| if !matches!(pos, Pos::Rel(..)) { out.push(Ev { t, kind: Kind::Move, pos: pos.clone() }) };
         match ty {
-            "move" => out.push(Ev { t, kind: Kind::Move, pos }),
+            "move" => {
+                if let Some(raw_samples) = e.get("samples").filter(|v| !v.is_null()) {
+                    let samples = raw_samples
+                        .as_array()
+                        .filter(|arr| !arr.is_empty())
+                        .ok_or_else(|| "move \"samples\" must be a non-empty array of sample objects".to_owned())?;
+                    eased_input::check_event_budget(out.len(), samples.len(), max_events)?;
+                    for sample in samples {
+                        if !sample.is_object() {
+                            return Err("move \"samples\" entries must be JSON objects".into());
+                        }
+                        let dt = script_secs(sample, "dt", 0.0)?;
+                        let sample_pos = if let Some(k) = sample["key"].as_str() {
+                            Pos::Key(k.to_owned())
+                        } else if let (Some(x), Some(y)) = (sample["x"].as_f64(), sample["y"].as_f64()) {
+                            Pos::Xy(x as f32, y as f32)
+                        } else {
+                            pos.clone()
+                        };
+                        let sample_tel = parse_pointer_telemetry(sample, telemetry)?;
+                        out.push(Ev {
+                            t: t + dt,
+                            kind: PointerStep::Move.into_kind(sample_tel),
+                            pos: sample_pos,
+                        });
+                    }
+                } else {
+                    out.push(Ev { t, kind: move_kind, pos });
+                }
+            }
             "down" => {
-                out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
+                out.push(Ev { t, kind: move_kind, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
             }
             "up" => out.push(Ev { t, kind: up, pos }),
-            "secondary-down" => out.push(Ev { t, kind: Kind::SecondaryDown, pos }),
-            "secondary-up" => out.push(Ev { t, kind: Kind::SecondaryUp, pos }),
+            "secondary-down" => out.push(Ev { t, kind: PointerStep::SecondaryDown.into_kind(telemetry), pos }),
+            "secondary-up" => out.push(Ev { t, kind: PointerStep::SecondaryUp.into_kind(telemetry), pos }),
             "secondary-click" => {
-                out.push(Ev { t, kind: Kind::SecondaryDown, pos: pos.clone() });
-                out.push(Ev { t: t + script_secs(&e, "hold", 0.08)?, kind: Kind::SecondaryUp, pos });
+                out.push(Ev { t, kind: PointerStep::SecondaryDown.into_kind(telemetry), pos: pos.clone() });
+                out.push(Ev { t: t + script_secs(&e, "hold", 0.08)?, kind: PointerStep::SecondaryUp.into_kind(telemetry), pos });
             }
             "tap" | "click" => {
-                out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
+                out.push(Ev { t, kind: move_kind, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
                 out.push(Ev { t: t + script_secs(&e, "hold", 0.08)?, kind: up, pos: Pos::Rel(0.0, 0.0) });
             }
@@ -337,7 +388,7 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
                 };
                 let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
-                out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
+                out.push(Ev { t, kind: move_kind.clone(), pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
                 for s in 1..=steps {
                     let f = s as f32 / steps as f32;
@@ -349,7 +400,7 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
                     };
                     out.push(Ev {
                         t: t + dur * s as f64 / steps as f64,
-                        kind: Kind::Move,
+                        kind: move_kind.clone(),
                         pos: step_pos,
                     });
                 }
@@ -402,8 +453,8 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
                 // One delta, unlike "scroll"'s eased swipe, with modifiers and a phase.
                 let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
                 let momentum = match e.get("momentum") {
-                    None | Some(Value::Null) => false,
-                    Some(v) => v.as_bool().ok_or_else(|| "wheel \"momentum\" must be a boolean".to_owned())?,
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_bool().ok_or_else(|| "wheel \"momentum\" must be a boolean".to_owned())?),
                 };
                 let time = match e.get("time") {
                     None | Some(Value::Null) => None,
@@ -415,13 +466,13 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
                 };
                 let phase = script_phase(&e)?;
                 gesture_at(&mut out, &pos);
-                let ev = crate::WheelEvent::new(d("dx"), d("dy"))
+                let mut ev = crate::WheelEvent::new(d("dx"), d("dy"))
                     .mods(script_mods(&e))
                     .phase(phase)
-                    .momentum(momentum)
                     .precise(e["precise"].as_bool().unwrap_or(true))
                     .notch(e["notch"].as_bool().unwrap_or(false))
                     .time(time);
+                if let Some(m) = momentum { ev = ev.momentum(m); }
                 out.push(Ev { t, kind: Kind::WheelEvent(ev), pos });
             }
             "magnify" => {

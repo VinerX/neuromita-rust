@@ -12,12 +12,18 @@ impl State {
         event: RoutedSeatEvent,
     ) {
         match event {
+            RoutedSeatEvent::PointerTelemetry(telemetry) => {
+                self.input.push(Input::PointerTelemetry(telemetry));
+            }
             RoutedSeatEvent::PointerEnterOverlay { seat, serial, x, y } => {
                 if let Some(prev) = self.pointer_over.get(&seat).and_then(|o| o.catcher_output()) {
                     self.step_catcher_gesture_on(seat, prev, outside_machine::GestureEvent::PointerLeave);
                 }
                 // Until the surface sets a cursor, the pointer keeps the one it arrived with.
                 self.pointer_axes.remove(&seat);
+                if self.take_held_pointer_buttons(seat) {
+                    self.input.push(Input::Cancel);
+                }
                 self.pointer_over.insert(seat, Over::Overlay { serial, cursor: None, pos: (x, y) });
                 self.pointer_seat = Some(seat);
                 self.sync_over_summary();
@@ -25,6 +31,9 @@ impl State {
                 self.input.push(Input::Move(x, y));
             }
             RoutedSeatEvent::PointerEnterCatcher { seat, output, x, y } => {
+                if self.take_held_pointer_buttons(seat) {
+                    self.input.push(Input::Cancel);
+                }
                 self.pointer_over.insert(seat, Over::Catcher(output));
                 if self.pointer_seat.is_none() || self.pointer_seat == Some(seat) {
                     self.pointer_seat = Some(seat);
@@ -53,12 +62,20 @@ impl State {
                 if self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay()) {
                     self.pointer_over.remove(&seat);
                     self.pointer_axes.remove(&seat);
+                    let lost_capture = self.take_held_pointer_buttons(seat);
                     if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
                     self.sync_over_summary();
+                    if lost_capture {
+                        // Wayland keeps an implicit grab while a button is held, so a leave with a
+                        // button still down means the grab is gone and no release will follow.
+                        self.input.push(Input::Cancel);
+                    }
                     if !self.over.inside_overlay() {
                         self.last_pointer_local = None;
                         self.step_pinch(pinch::Event::Reset);
-                        self.input.push(Input::Leave);
+                        if !lost_capture {
+                            self.input.push(Input::Leave);
+                        }
                     }
                 }
             }
@@ -77,6 +94,7 @@ impl State {
                             self.reset_compose();
                             self.input.push(Input::Move(x, y));
                             self.input_serial_seat = Some(seat);
+                            self.last_press = Some((seat, serial, 0));
                         }
                         self.input_serial.step(activation_machine::InputEvent::PointerButton {
                             serial,
@@ -84,6 +102,7 @@ impl State {
                             pressed,
                         });
                         self.dnd.record_pointer_button(serial, true, pressed);
+                        self.record_pointer_button(seat, button, pressed);
                         match pointer::button_from_linux(button) {
                             crate::PointerButton::Primary => {
                                 self.input.push(Input::Button(pressed));
@@ -142,8 +161,12 @@ impl State {
             RoutedSeatEvent::PointerGone { seat, reset_dnd } => {
                 let was_overlay = self.pointer_over.remove(&seat).is_some_and(|o| o.inside_overlay());
                 self.pointer_axes.remove(&seat);
+                let lost_capture = self.take_held_pointer_buttons(seat);
                 if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
                 self.sync_over_summary();
+                if was_overlay && lost_capture {
+                    self.input.push(Input::Cancel);
+                }
                 if was_overlay && !self.over.inside_overlay() {
                     self.last_pointer_local = None;
                     self.step_pinch(pinch::Event::Reset);
@@ -161,6 +184,7 @@ impl State {
                 self.record_overlay_pointer(x, y);
                 self.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
                 self.input_serial_seat = Some(seat);
+                self.last_press = Some((seat, serial, 1));
                 self.dnd.record_touch_down(serial, true);
                 self.apply_touch(seat, touch::Event::Down { id, x, y });
             }
@@ -292,6 +316,7 @@ impl State {
                             pressed: true,
                         });
                         self.input_serial_seat = Some(seat);
+                        self.last_press = Some((seat, serial, 2));
                         let emitted = self.emit_key(seat, key, true, false);
                         let kb = self.keyboards.entry(seat).or_default();
                         kb.seeded_entered.retain(|&(k, _, _)| k != key);
@@ -358,6 +383,9 @@ impl State {
                     self.input_serial.step(activation_machine::InputEvent::Reset);
                     self.input_serial_seat = None;
                 }
+                if self.last_press.is_some_and(|(s, _, _)| s == seat) {
+                    self.last_press = None;
+                }
                 if !remaining_keyboard {
                     self.stop_surface_repeats();
                     self.compose.clear();
@@ -407,6 +435,24 @@ impl State {
 
     fn seat_over_overlay(&self, seat: u32) -> bool {
         self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay())
+    }
+
+    fn record_pointer_button(&mut self, seat: u32, button: u32, pressed: bool) {
+        if pressed {
+            let held = self.pointer_buttons.entry(seat).or_default();
+            if !held.contains(&button) {
+                held.push(button);
+            }
+        } else if let Some(held) = self.pointer_buttons.get_mut(&seat) {
+            held.retain(|&b| b != button);
+            if held.is_empty() {
+                self.pointer_buttons.remove(&seat);
+            }
+        }
+    }
+
+    fn take_held_pointer_buttons(&mut self, seat: u32) -> bool {
+        self.pointer_buttons.remove(&seat).is_some_and(|held| !held.is_empty())
     }
 
     fn apply_touch(&mut self, seat: u32, event: touch::Event) {

@@ -2,13 +2,15 @@
 
 mod marks;
 mod scratch;
+mod whitespace;
 
 use std::collections::HashMap;
 
-use super::{HtmlPill, ListKind, decode_entities_cow, extract_attr};
+use super::{HtmlPill, ListKind, WhiteSpace, decode_entities_cow, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, MarkRange, TextEdit};
 use marks::{InlineMarks, TagMarks};
 use scratch::{HtmlParseScratch, TagFrame, TagKey, TagName, with_html_parse_scratch};
+use whitespace::{append_preserved_text, next_is_block_child};
 
 const MAX_DEPTH: usize = 512;
 const MAX_KNOWN_TAG_LEN: usize = 10;
@@ -22,7 +24,7 @@ const _: () = assert!(MAX_DEPTH <= u16::MAX as usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
 pub(super) enum KnownTag {
-    P, Div, Span, Br, Img, Hr, Ul, Ol, Li, Blockquote, Pre, H1, H2, H3, H4, H5, H6,
+    P, Div, Span, Br, Img, Hr, Ul, Ol, Li, Blockquote, Pre, Table, Tr, Th, Td, H1, H2, H3, H4, H5, H6,
     B, Strong, I, Em, U, Ins, S, Del, Strike, A, Code, Font, Script, Style, Head,
     Area, Base, Col, Embed, Input, Link, Meta, Source, Track, Wbr,
 }
@@ -34,10 +36,11 @@ impl KnownTag {
         let table: &[(&str, Self)] = match raw.len() {
             1 => &[("p", Self::P), ("a", Self::A), ("b", Self::B), ("i", Self::I), ("s", Self::S), ("u", Self::U)],
             2 => &[("br", Self::Br), ("li", Self::Li), ("em", Self::Em), ("hr", Self::Hr), ("ul", Self::Ul), ("ol", Self::Ol),
+                   ("tr", Self::Tr), ("th", Self::Th), ("td", Self::Td),
                    ("h1", Self::H1), ("h2", Self::H2), ("h3", Self::H3), ("h4", Self::H4), ("h5", Self::H5), ("h6", Self::H6)],
             3 => &[("div", Self::Div), ("img", Self::Img), ("pre", Self::Pre), ("del", Self::Del), ("ins", Self::Ins), ("col", Self::Col), ("wbr", Self::Wbr)],
             4 => &[("span", Self::Span), ("code", Self::Code), ("font", Self::Font), ("head", Self::Head), ("link", Self::Link), ("meta", Self::Meta), ("area", Self::Area), ("base", Self::Base)],
-            5 => &[("style", Self::Style), ("input", Self::Input), ("embed", Self::Embed), ("track", Self::Track)],
+            5 => &[("style", Self::Style), ("input", Self::Input), ("embed", Self::Embed), ("track", Self::Track), ("table", Self::Table)],
             6 => &[("strong", Self::Strong), ("script", Self::Script), ("strike", Self::Strike), ("source", Self::Source)],
             10 => &[("blockquote", Self::Blockquote)],
             _ => return None,
@@ -54,7 +57,8 @@ impl KnownTag {
     #[rustfmt::skip]
     fn is_block_child(self) -> bool {
         matches!(self, Self::P | Self::Div | Self::Ul | Self::Ol | Self::Li | Self::Blockquote
-            | Self::Pre | Self::H1 | Self::H2 | Self::H3 | Self::H4 | Self::H5 | Self::H6 | Self::Hr)
+            | Self::Pre | Self::Table | Self::Tr | Self::Th | Self::Td
+            | Self::H1 | Self::H2 | Self::H3 | Self::H4 | Self::H5 | Self::H6 | Self::Hr)
     }
 
     fn rawtext_end(self) -> Option<&'static [u8]> {
@@ -182,8 +186,11 @@ fn parse_into(
     let mut custom_open_tags: Option<HashMap<TagName, usize>> = None;
     let list_stack = &mut scratch.list_stack;
     let mut in_pre: usize = 0;
+    let mut ws_mode = WhiteSpace::Normal;
     let mut in_quote: usize = 0;
     let mut in_li: usize = 0;
+    let mut in_cell: usize = 0;
+    let mut row_stack: Vec<bool> = Vec::new();
     // Whether the current line has been claimed by a block tag or text, whether that block is
     // still open awaiting its first content, and whether text/br has been written on this line.
     let mut line_has_block = false;
@@ -430,6 +437,26 @@ fn parse_into(
                     Some(KnownTag::Li) => { in_li += 1; Some(current_default_block(list_stack, in_pre, in_quote, in_li)) }
                     Some(KnownTag::Blockquote) => { in_quote += 1; Some(current_default_block(list_stack, in_pre, in_quote, in_li)) }
                     Some(KnownTag::Pre) => { in_pre += 1; Some(Block::Code) }
+                    Some(KnownTag::Table) => { if line_has_content { line_open = false; } None }
+                    Some(KnownTag::Tr) => {
+                        row_stack.push(false);
+                        Some(current_default_block(list_stack, in_pre, in_quote, in_li))
+                    }
+                    Some(KnownTag::Th | KnownTag::Td) => {
+                        in_cell += 1;
+                        if in_pre == 0 && let Some(has_cell) = row_stack.last_mut() {
+                            if *has_cell {
+                                deferred_br = None;
+                                text.push('\t');
+                                line_has_content = true;
+                            } else {
+                                *has_cell = true;
+                            }
+                            line_has_block = true;
+                            line_open = true;
+                        }
+                        None
+                    }
                     Some(KnownTag::P | KnownTag::Div) => Some(current_default_block(list_stack, in_pre, in_quote, in_li)),
                     Some(k @ (KnownTag::H1 | KnownTag::H2 | KnownTag::H3 | KnownTag::H4 | KnownTag::H5 | KnownTag::H6)) => {
                         Some(if in_pre > 0 { Block::Code } else { Block::Heading(k as u8 - KnownTag::H1 as u8 + 1) })
@@ -439,11 +466,15 @@ fn parse_into(
                 if let Some(block) = block {
                     start_new_paragraph(&mut text, &mut blocks, &mut marks, &mut line_has_block, &mut line_open, &mut line_has_content, block, in_pre);
                 }
-                let tag_marks = if in_pre > 0 {
-                    TagMarks::EMPTY
+                let prev_ws = ws_mode;
+                let (tag_marks, tag_ws) = if in_pre > 0 {
+                    (TagMarks::EMPTY, None)
                 } else {
                     marks.open(known, attrs, text.len(), keep_data_pills)
                 };
+                if let Some(next_ws) = tag_ws {
+                    ws_mode = next_ws;
+                }
                 let tag = match known {
                     Some(k) => { known_open[k as usize] = known_open[k as usize].saturating_add(1); TagKey::Known(k) }
                     None => {
@@ -453,7 +484,7 @@ fn parse_into(
                         TagKey::Custom(tag_name)
                     }
                 };
-                stack.push(TagFrame { tag, marks: tag_marks });
+                stack.push(TagFrame { tag, marks: tag_marks, prev_ws });
             } else {
                 // Closing tag
                 let pos = text.len();
@@ -472,6 +503,7 @@ fn parse_into(
                 if let Some(frame_idx) = frame_idx {
                     while stack.len() > frame_idx {
                         let Some(frame) = stack.pop() else { break };
+                        ws_mode = frame.prev_ws;
                         match &frame.tag {
                             TagKey::Known(k) => known_open[*k as usize] = known_open[*k as usize].saturating_sub(1),
                             TagKey::Custom(name) => if let Some(n) = custom_open_tags.as_mut().and_then(|m| m.get_mut(name)) {
@@ -492,6 +524,9 @@ fn parse_into(
                                     if in_pre == 0 { marks.restart(pos); }
                                     line_open = false;
                                 }
+                                KnownTag::Table => line_open = false,
+                                KnownTag::Tr => { row_stack.pop(); line_open = false; }
+                                KnownTag::Th | KnownTag::Td => in_cell = in_cell.saturating_sub(1),
                                 KnownTag::P | KnownTag::Div | KnownTag::H1 | KnownTag::H2
                                 | KnownTag::H3 | KnownTag::H4 | KnownTag::H5 | KnownTag::H6 => line_open = false,
                                 _ => {}
@@ -514,18 +549,20 @@ fn parse_into(
                 // Skip a full UTF-8 scan whenever the first non-whitespace byte is ASCII.
                 let all_ws = dec_bytes.get(ws_end)
                     .is_none_or(|&b| b >= 0x80 && decoded[ws_end..].chars().all(char::is_whitespace));
-                // Outside `<pre>`: ignore pure inter-block whitespace if we're between closed blocks and a `<` follows
-                if !line_open && all_ws && (!line_has_block || line_has_content) { continue; }
-                if line_open && !line_has_content && all_ws && i < bytes.len() && html[i..].starts_with('<') {
-                    let rest_tag = html[i + 1..].trim_start();
-                    let name_end = rest_tag.as_bytes().iter().take(MAX_KNOWN_TAG_LEN)
-                        .position(|&b| b >= 0x80 || is_ascii_flow_ws(b) || b == b'>' || b == b'/')
-                        .unwrap_or(rest_tag.len().min(MAX_KNOWN_TAG_LEN));
-                    if rest_tag[name_end..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                        && KnownTag::from_ascii_ci(&rest_tag[..name_end]).is_some_and(KnownTag::is_block_child)
-                    {
-                        continue;
-                    }
+                let preserve_ws = ws_mode != WhiteSpace::Normal;
+                // Outside `<pre>`: ignore pure inter-block whitespace between closed blocks.
+                if !line_open
+                    && all_ws
+                    && (!line_has_block || line_has_content)
+                    && (!preserve_ws
+                        || next_is_block_child(html, i)
+                        || (line_has_block && dec_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n'))))
+                {
+                    continue;
+                }
+                if all_ws && !row_stack.is_empty() && in_cell == 0 { continue; }
+                if line_open && !line_has_content && all_ws && next_is_block_child(html, i) {
+                    continue;
                 }
                 if !line_open && !decoded.is_empty() && (!line_has_block || line_has_content) {
                     let blk = current_default_block(list_stack, in_pre, in_quote, in_li);
@@ -535,7 +572,7 @@ fn parse_into(
                         }
                         line_has_block = true;
                         line_open = true;
-                    } else if !all_ws {
+                    } else if !all_ws || preserve_ws {
                         // Loose text after a closed block (`<p>A</p>B`) starts its own line.
                         start_new_paragraph(
                             &mut text,
@@ -549,8 +586,8 @@ fn parse_into(
                         );
                     }
                 }
-                // Collapse ASCII whitespace runs (newlines/tabs/spaces) to single spaces in HTML flow
-                if all_ws {
+                // Collapse ASCII whitespace runs to single spaces unless CSS preserves them.
+                if all_ws && !preserve_ws {
                     if deferred_br == Some((text.len(), blocks.len())) {
                         continue;
                     }
@@ -560,7 +597,12 @@ fn parse_into(
                     }
                     deferred_br = None;
                 }
-                if append_flow_text(&decoded, ws_end, &mut text) {
+                let wrote = if preserve_ws {
+                    append_preserved_text(&decoded, ws_mode, &mut text, &mut blocks, &mut soft_breaks, &mut marks)
+                } else {
+                    append_flow_text(&decoded, ws_end, &mut text)
+                };
+                if wrote {
                     (line_has_block, line_open, line_has_content) = (true, true, true);
                 }
             }
@@ -630,7 +672,7 @@ fn append_pre_text(
 /// preserves NBSP (`U+00A0`), and drops other controls. Returns `true` iff any scalar was written.
 fn append_flow_text(decoded: &str, ws_end: usize, text: &mut String) -> bool {
     let bytes = decoded.as_bytes();
-    let mut prev_space = text.is_empty() || text.ends_with('\n') || text.ends_with(' ');
+    let mut prev_space = text.is_empty() || text.ends_with('\n') || text.ends_with(' ') || text.ends_with('\t');
     let mut wrote = false;
     if ws_end > 0 && !prev_space { text.push(' '); prev_space = true; wrote = true; }
     let mut pos = ws_end;

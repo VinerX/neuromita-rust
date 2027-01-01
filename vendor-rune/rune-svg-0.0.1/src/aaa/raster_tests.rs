@@ -412,27 +412,40 @@ fn fill_bounded_rejects_short_slices_and_fixed_point_overflow_coordinates() {
     assert_eq!(wide[8185], 255);
     assert_eq!(wide[8179], 0);
 
+    // Coordinates past 8191 are clipped in f64 to the padded target viewport without overflow.
     let over_limit = rect_path(8180.0, 0.0, 8192.0, 4.0);
     let mut wide_guard = vec![0x5Au8; 8192 * 4];
     assert_eq!(
         fill_bounded(&over_limit, Rule::NonZero, 8192, 4, &mut wide_guard),
-        None
+        Some([8180, 0, 8192, 4])
     );
-    assert!(wide_guard.iter().all(|&b| b == 0x5A));
+    assert_eq!(wide_guard[8179], 0x5A);
+    assert!(wide_guard[8180..8192].iter().all(|&b| b == 255));
 
     let frac_over = rect_path(8180.0, 0.0, 8191.5, 4.0);
+    wide_guard.fill(0x5A);
     assert_eq!(
         fill_bounded(&frac_over, Rule::NonZero, 8192, 4, &mut wide_guard),
-        None
+        Some([8180, 0, 8192, 4])
     );
-    assert!(wide_guard.iter().all(|&b| b == 0x5A));
+    assert_eq!(wide_guard[8179], 0x5A);
+    assert!(wide_guard[8180..8191].iter().all(|&b| b == 255));
+    assert!((120..=136).contains(&wide_guard[8191]), "half-covered edge: {}", wide_guard[8191]);
 
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 8192.0, -8192.0] {
+    // Non-finite coordinates are still rejected without touching the output buffer.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut mutated = rect_path(1.0, 1.0, 5.0, 5.0);
         mutated.points[0].x = bad;
         let mut buf = vec![0x5Au8; 64];
         assert_eq!(fill_bounded(&mutated, Rule::NonZero, 8, 8, &mut buf), None);
         assert!(buf.iter().all(|&b| b == 0x5A));
+    }
+    // Finite mutated points past ±8191 (even with stale bounds) clip cleanly without overflow.
+    for huge in [8192.0, -8192.0] {
+        let mut mutated = rect_path(1.0, 1.0, 5.0, 5.0);
+        mutated.points[0].x = huge;
+        let mut buf = vec![0u8; 64];
+        assert!(fill_bounded(&mutated, Rule::NonZero, 8, 8, &mut buf).is_some());
     }
 }
 
@@ -854,8 +867,9 @@ fn fill_tight_with_scratch_matches_fill_bounded_and_reuses_dirty_buffer() {
     let mut fresh = vec![0x5Au8; 8];
     let empty = PathBuf::new();
     let offscreen = rect_path(100.0, 100.0, 120.0, 120.0);
-    let over = rect_path(0.0, 0.0, 9000.0, 4.0);
-    for p in [&empty, &offscreen, &over] {
+    let mut non_finite = rect_path(0.0, 0.0, 4.0, 4.0);
+    non_finite.points[1].x = f32::NAN;
+    for p in [&empty, &offscreen, &non_finite] {
         assert_eq!(fill_tight_with_scratch(p, Rule::NonZero, 32, 32, &mut scratch, &mut fresh), None);
     }
     assert_eq!(fill_tight_with_scratch(&tiny, Rule::NonZero, 0, 8, &mut scratch, &mut fresh), None);
@@ -865,6 +879,12 @@ fn fill_tight_with_scratch_matches_fill_bounded_and_reuses_dirty_buffer() {
         None
     );
     assert_eq!(fresh, vec![0x5Au8; 8]);
+    let over = rect_path(0.0, 0.0, 9000.0, 4.0);
+    assert_eq!(
+        fill_tight_with_scratch(&over, Rule::NonZero, 32, 32, &mut scratch, &mut fresh),
+        Some([0, 0, 32, 4])
+    );
+    assert!(fresh[..32 * 4].iter().all(|&b| b == 255));
 }
 
 #[test]
@@ -909,4 +929,53 @@ fn aaa_mask_span_mut_and_blit_full_alpha_match_at_on_sentinels_and_overflow() {
     extreme.left = i32::MIN;
     extreme.top = i32::MIN;
     assert!(extreme.span_mut(i32::MAX, i32::MAX, 16).is_empty());
+}
+
+#[test]
+fn dx_dy_f32_overflow_does_not_poison_scanline() {
+    let cmds = [
+        Command::MoveTo(Point::new(2e38, 0.0)),
+        Command::LineTo(Point::new(-2e38, 0.5)),
+        Command::LineTo(Point::new(-2e38, 8.0)),
+        Command::LineTo(Point::new(2e38, 8.0)),
+        Command::Close,
+    ];
+    let (pixels, _placement) = Mask::new(&cmds).size(8, 8).render();
+    assert!(pixels[32..40].iter().all(|&v| v == 255));
+    assert!(pixels[0..8].iter().all(|&v| v > 0), "row 0 was blanked: {:?}", &pixels[0..8]);
+}
+
+#[test]
+fn aaa_inverse_fill_rules_and_hairline_stroker() {
+    let rings = concentric_squares();
+    let mut nz = vec![0u8; 32 * 32];
+    let mut inv_nz = vec![0u8; 32 * 32];
+    let mut eo = vec![0u8; 32 * 32];
+    let mut inv_eo = vec![0u8; 32 * 32];
+    super::fill(&rings, Rule::NonZero, 32, 32, &mut nz);
+    super::fill(&rings, Rule::InverseNonZero, 32, 32, &mut inv_nz);
+    super::fill(&rings, Rule::EvenOdd, 32, 32, &mut eo);
+    super::fill(&rings, Rule::InverseEvenOdd, 32, 32, &mut inv_eo);
+    for i in 0..nz.len() {
+        assert_eq!(inv_nz[i], 255 - nz[i], "InverseNonZero mismatch at {i}");
+        assert_eq!(inv_eo[i], 255 - eo[i], "InverseEvenOdd mismatch at {i}");
+    }
+    let mut empty_inv = vec![0u8; 8 * 8];
+    let empty = crate::path_stroke::PathBuf::new();
+    assert_eq!(fill_bounded(&empty, Rule::InverseNonZero, 8, 8, &mut empty_inv), Some([0, 0, 8, 8]));
+    assert!(empty_inv.iter().all(|&v| v == 255));
+
+    // Hairline stroker expands width == 0.0 to 1.0 / res_scale while stroke_into still rejects it.
+    let mut pb = crate::path_stroke::PathBuilder::new();
+    pb.move_to(0.0, 5.0);
+    pb.line_to(10.0, 5.0);
+    let line = pb.finish().expect("line path");
+    let mut stroker = crate::path_stroke::PathStroker::default();
+    let mut out = crate::path_stroke::PathBuf::new();
+    let hair = crate::path_stroke::Stroke::hairline();
+    assert!(hair.is_hairline());
+    assert!(!stroker.stroke_into(&line, &hair, 2.0, &mut out));
+    assert!(stroker.stroke_or_hairline_into(&line, &hair, 2.0, &mut out));
+    let b = out.bounds();
+    assert!((b.bottom() - b.top() - 0.5).abs() <= 1e-4, "expected 0.5pt (=1px at 2x), got {b:?}");
 }

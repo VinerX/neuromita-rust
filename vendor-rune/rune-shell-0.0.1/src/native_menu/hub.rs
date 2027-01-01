@@ -41,6 +41,8 @@ impl Presence {
     /// guard that drained one, is stale. It is the version of `descriptions`, so it outlives a run.
     #[doc(hidden)] pub revision: Seq,
     #[doc(hidden)] pub presence: Presence,
+    /// Number of live `MenuGuard`s attached to this core across the app's windows.
+    #[doc(hidden)] pub guards: usize,
     #[doc(hidden)] pub errors: Vec<MenuError>,
     dispatch: Option<Dispatch>,
     #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
@@ -48,6 +50,23 @@ impl Presence {
 }
 
 impl CoreState {
+    #[doc(hidden)] pub fn attach_guard(&mut self, headless: bool) {
+        self.guards += 1;
+        self.presence = Presence::Running { headless };
+    }
+
+    /// Releases one guard; returns whether it was the last one and cleared the core.
+    #[doc(hidden)] pub fn detach_guard(&mut self) -> bool {
+        self.guards = self.guards.saturating_sub(1);
+        if self.guards == 0 {
+            self.presence = Presence::Absent;
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
     #[doc(hidden)] pub fn clear(&mut self) {
         self.descriptions.clear();
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
@@ -80,6 +99,7 @@ impl Default for HubCore {
                 clear_gen: 0,
                 revision: Seq::default(),
                 presence: Presence::Absent,
+                guards: 0,
                 errors: Vec::new(),
                 dispatch: None,
                 #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
@@ -239,8 +259,10 @@ fn validate_entries<'a>(
     ids: &mut rune_core::fx::FxHashSet<&'a str>,
     has_about: &mut bool,
 ) -> Result<(), MenuError> {
-    for d in descriptions {
-        if nested {
+    let mut stack: Vec<(&'a Description, bool)> =
+        descriptions.iter().rev().map(|d| (d, nested)).collect();
+    while let Some((d, is_nested)) = stack.pop() {
+        if is_nested {
             if d.meta.location != Location::App {
                 return Err(MenuError::Invalid("submenu item cannot set menu or dock".into()));
             }
@@ -281,7 +303,7 @@ fn validate_entries<'a>(
                 if d.meta.title.trim().is_empty() {
                     return Err(MenuError::Invalid("empty submenu title".into()));
                 }
-                validate_entries(children, true, ids, has_about)?;
+                stack.extend(children.iter().rev().map(|child| (child, true)));
             }
         }
     }
@@ -300,7 +322,9 @@ fn walk_leaves<'a>(
     next_index: &mut usize,
     visit: &mut impl FnMut(usize, &'a Description, bool),
 ) {
-    for d in entries {
+    let mut stack: Vec<(&'a Description, bool)> =
+        entries.iter().rev().map(|d| (d, ancestors_enabled)).collect();
+    while let Some((d, parent_enabled)) = stack.pop() {
         match &d.kind {
             EntryKind::Separator => {}
             EntryKind::Action => {
@@ -311,10 +335,11 @@ fn walk_leaves<'a>(
                     *next_index += 1;
                     index
                 };
-                visit(index, d, ancestors_enabled && d.meta.enabled);
+                visit(index, d, parent_enabled && d.meta.enabled);
             }
             EntryKind::Submenu(children) => {
-                walk_leaves(children, ancestors_enabled && d.meta.enabled, next_index, visit);
+                let child_enabled = parent_enabled && d.meta.enabled;
+                stack.extend(children.iter().rev().map(|child| (child, child_enabled)));
             }
         }
     }

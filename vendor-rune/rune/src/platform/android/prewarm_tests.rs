@@ -681,3 +681,158 @@ fn acquire_android_gpu_and_surface_configured_reuses_healthy_vulkan_and_handles_
     assert_eq!(reprobed.gpu.0, "vk-surface-adapter");
     assert_eq!(probed, [rune_gpu::Backends::VULKAN]);
 }
+
+#[test]
+fn specs_and_stack_union_compositor_features_and_evict_underfeatured_cached_gpu() {
+    use super::prewarm::{CachedGpuOrigin, keep_cached_for_features, specs_compositor_features};
+    use crate::compose::{Compositor, Frame};
+    use crate::{App, AppSpec, Cx, El, WindowSpec, el};
+
+    struct Wants(rune_gpu::Features);
+    impl Compositor<()> for Wants {
+        fn features(&self) -> rune_gpu::Features { self.0 }
+        fn render(&mut self, f: &mut Frame<'_, ()>) { f.draw_ui(); }
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El { el() }
+
+    let a = App::new(AppSpec::new("A", (360.0, 800.0), || (), view))
+        .compositor(Wants(rune_gpu::Features::IMMEDIATES));
+    let b = App::new(AppSpec::new("B", (360.0, 800.0), || (), view))
+        .compositor(Wants(rune_gpu::Features::POLYGON_MODE_LINE));
+    let specs: Vec<crate::windows::AnyWindowSpec> = vec![
+        WindowSpec::from_app("a", a).into(),
+        WindowSpec::from_app("b", b).into(),
+    ];
+    let expected = rune_gpu::Features::IMMEDIATES | rune_gpu::Features::POLYGON_MODE_LINE;
+    assert_eq!(specs_compositor_features(&specs), expected);
+
+    let mut stack = super::stack::PageStack::new(Arc::new(|| {}));
+    stack.set_initial(specs);
+    assert_eq!(stack.compositor_features(), expected);
+
+    // Healthy cached GPU missing requested features is dropped before discard_cached runs so the
+    // caller re-probes the full backend list from Vulkan instead of skipping to GL.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut discarded_after_drop = false;
+    let kept = keep_cached_for_features(
+        Some((DropCounter { drops: Arc::clone(&drops) }, CachedGpuOrigin::SurfacelessPrewarm)),
+        |_| false,
+        |_| false,
+        || discarded_after_drop = drops.load(Ordering::SeqCst) == 1,
+    );
+    assert!(kept.is_none());
+    assert!(discarded_after_drop);
+
+    // Healthy cached GPU that already serves the features is kept untouched.
+    let mut discarded = false;
+    let kept = keep_cached_for_features(
+        Some(("vk-ok", CachedGpuOrigin::SurfacelessPrewarm)),
+        |_| false,
+        |_| true,
+        || discarded = true,
+    );
+    assert_eq!(kept, Some(("vk-ok", CachedGpuOrigin::SurfacelessPrewarm)));
+    assert!(!discarded);
+
+    // Lost cached GPU is left to device-loss recovery rather than evicted as a feature mismatch.
+    let kept = keep_cached_for_features(
+        Some(("vk-lost", CachedGpuOrigin::SurfacelessPrewarm)),
+        |_| true,
+        |_| false,
+        || discarded = true,
+    );
+    assert_eq!(kept, Some(("vk-lost", CachedGpuOrigin::SurfacelessPrewarm)));
+    assert!(!discarded);
+}
+
+#[test]
+fn explicit_android_gpu_reuses_supplied_device_and_reports_incompatibility() {
+    use std::cell::Cell;
+    use super::prewarm::acquire_explicit_android_gpu_and_surface_configured;
+
+    // Healthy, compatible GPU is reused verbatim with replaced_gpu = false and policy installed.
+    let mut policy_installed = false;
+    let ok = acquire_explicit_android_gpu_and_surface_configured(
+        "caller-vk",
+        |_| false,
+        |_| Ok("surface-1"),
+        |_, _| true,
+        |_| ("SwiftShader".to_owned(), rune_gpu::Backend::Vulkan),
+        |_| policy_installed = true,
+        |_, _| Ok(42u32),
+    )
+    .expect("compatible explicit GPU must succeed");
+    assert_eq!(ok.gpu, "caller-vk");
+    assert_eq!(ok.configured, 42);
+    assert!(!ok.replaced_gpu);
+    assert!(policy_installed);
+
+    // Lost GPU fails before creating a surface or installing error policy.
+    let touched = Cell::new(false);
+    let err = acquire_explicit_android_gpu_and_surface_configured::<_, &str, ()>(
+        "caller-lost",
+        |_| true,
+        |_| { touched.set(true); Ok("s") },
+        |_, _| true,
+        |_| ("SwiftShader".to_owned(), rune_gpu::Backend::Vulkan),
+        |_| touched.set(true),
+        |_, _| Ok(()),
+    )
+    .err().expect("lost explicit GPU must fail");
+    assert!(err.contains("lost"), "unexpected error: {err}");
+    assert!(!touched.get());
+
+    // Surface creation failure is surfaced without fallback.
+    let err = acquire_explicit_android_gpu_and_surface_configured::<_, &str, ()>(
+        "caller-vk",
+        |_| false,
+        |_| Err("no VK_KHR_android_surface".to_owned()),
+        |_, _| true,
+        |_| ("SwiftShader".to_owned(), rune_gpu::Backend::Vulkan),
+        |_| touched.set(true),
+        |_, _| Ok(()),
+    )
+    .err().expect("surface creation error must fail");
+    assert!(err.contains("VK_KHR_android_surface"), "unexpected error: {err}");
+    assert!(!touched.get());
+
+    // Unsupported adapter/surface fails before installing policy or configuring.
+    let err = acquire_explicit_android_gpu_and_surface_configured::<_, &str, ()>(
+        "caller-vk",
+        |_| false,
+        |_| Ok("s"),
+        |_, _| false,
+        |_| ("SwiftShader".to_owned(), rune_gpu::Backend::Vulkan),
+        |_| touched.set(true),
+        |_, _| { touched.set(true); Ok(()) },
+    )
+    .err().expect("unsupported surface must fail");
+    assert!(err.contains("SwiftShader") && err.contains("cannot present"), "unexpected error: {err}");
+    assert!(!touched.get());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn android_page_stack_forwards_app_with_gpu_once() {
+    use crate::render::Gpu;
+    use crate::{App, AppSpec, Cx, El, WindowSpec, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el() }
+
+    let mut plain = super::stack::PageStack::new(Arc::new(|| {}));
+    plain.set_initial(vec![
+        WindowSpec::from_app("main", App::new(AppSpec::new("Plain", (360.0, 800.0), || (), view))).into(),
+    ]);
+    assert!(plain.take_initial_gpu().is_none());
+
+    let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty()) else {
+        return;
+    };
+    let expected_key = gpu.device.key();
+    let app = App::new(AppSpec::new("WithGpu", (360.0, 800.0), || (), view)).with_gpu(gpu);
+    let mut stack = super::stack::PageStack::new(Arc::new(|| {}));
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    let taken = stack.take_initial_gpu().expect("PageStack must preserve App::with_gpu");
+    assert_eq!(taken.device.key(), expected_key);
+    assert!(stack.take_initial_gpu().is_none(), "initial GPU must be consumed once");
+}

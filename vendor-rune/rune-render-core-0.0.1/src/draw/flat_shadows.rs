@@ -228,7 +228,7 @@ fn warn_unsupported_kind(kind: RunKind) {
         "Uber::FlatCore skipped unsupported primitive {kind:?} because `uber-shaders` is disabled; enable `uber-shaders` on `rune` to render non-flat primitives"
     );
     #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("rune: {msg} (further warnings suppressed)");
+    rune_core::eprintln_lossy!("rune: {msg} (further warnings suppressed)");
     #[cfg(target_arch = "wasm32")]
     web_sys::console::warn_1(&format!("rune: {msg} (further warnings suppressed)").into());
     rune_core::diagnostic::emit(
@@ -284,7 +284,7 @@ pub(super) fn draw_wide_flat_run(
                 }
             }
             *local_draws = local_draws.saturating_add(1);
-            raw_pass.draw(0..4, seg_start..i);
+            raw_pass.draw(0..crate::draw::FAST_SHAPE_VERTICES, seg_start..i);
         } else if kind == RunKind::Shadow
             && let Some(fs) = flat_shadows
             && let Some(buf) = fs.buffer.as_ref()
@@ -312,7 +312,7 @@ pub(super) fn draw_wide_flat_run(
             }
             *local_draws = local_draws.saturating_add(1);
             let s = first_idx as u32;
-            raw_pass.draw(0..4, s..s + count);
+            raw_pass.draw(0..crate::draw::FAST_SHAPE_VERTICES, s..s + count);
             i += count;
         } else {
             if !WARNED_UNSUPPORTED.load(Ordering::Relaxed) {

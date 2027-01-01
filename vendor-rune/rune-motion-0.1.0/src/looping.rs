@@ -284,8 +284,9 @@ enum Phase {
     /// Playing, with phase 0 landing on `since`. A delayed start is a `since` still ahead.
     Playing { since: f64 },
     /// A finite track that played out: it holds its end pose, and enabling it again leaves
-    /// it there. It does not replay.
-    Done,
+    /// it there. It does not replay. `reported` records whether [`LoopTrack::take_sequence_end`]
+    /// has already claimed this play's completion (stored in the enum's padding).
+    Done { reported: bool },
 }
 
 #[inline]
@@ -323,7 +324,7 @@ impl LoopTrack {
         assert!(spec.period.is_finite() && spec.period > 0.0);
         assert!(spec.delay.is_finite() && spec.delay >= 0.0);
         let times = supports_times(spec.kind).then_some(times);
-        let phase = if times == Some(0) { Phase::Done } else { Phase::Playing { since: playing_since(now, spec.delay) } };
+        let phase = if times == Some(0) { Phase::Done { reported: false } } else { Phase::Playing { since: playing_since(now, spec.delay) } };
         Self { spec, times, phase, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
     }
@@ -353,7 +354,10 @@ impl LoopTrack {
     /// assert!(pulse.held_still(5.0, true));
     /// ```
     pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
-        let ignores_envelope = match self.spec.kind {
+        self.held(reduced_motion) && (self.ignores_envelope() || !now.is_finite() || self.amplitude.is_settled(now))
+    }
+    fn ignores_envelope(&self) -> bool {
+        match self.spec.kind {
             LoopKind::OpacityCycle(_)
             | LoopKind::Rotation
             | LoopKind::RotationPaced { .. }
@@ -365,8 +369,21 @@ impl LoopTrack {
             LoopKind::Sequence(frames) => !frames.is_repeating(),
             LoopKind::Shadow(frames) => !frames.is_repeating(),
             _ => false,
+        }
+    }
+    /// Whether a finite track has played to its end and its resting pose no longer changes with
+    /// time (for a finite slide, also once its [`Self::enabled`] envelope has settled). Periodic
+    /// tracks, delayed tracks waiting on [`Self::pending_start`], and tracks still mid-play return
+    /// `false`.
+    pub fn has_ended(&self, now: f64) -> bool {
+        if !self.is_finite() {
+            return false;
+        }
+        let done = match self.phase {
+            Phase::Done { .. } => true,
+            Phase::Playing { since } => now.is_finite() && now >= since + self.total_duration(),
         };
-        self.held(reduced_motion) && (ignores_envelope || !now.is_finite() || self.amplitude.is_settled(now))
+        done && (self.ignores_envelope() || !now.is_finite() || self.amplitude.is_settled(now))
     }
     /// The finite repetition count for a slide track, or `None` when the loop repeats forever.
     ///
@@ -402,7 +419,7 @@ impl LoopTrack {
         let since = match self.phase {
             Phase::Playing { since } => since,
             // A played-out finite track rests at its end pose.
-            Phase::Done => return 1.0,
+            Phase::Done { .. } => return 1.0,
         };
         if !now.is_finite() {
             return if self.is_finite() {
@@ -416,13 +433,16 @@ impl LoopTrack {
                 let n = self.times.unwrap_or(0);
                 if n == 0 { return 1.0; }
                 let elapsed = now - since;
-                if elapsed <= 0.0 { return 0.0; }
                 let total = self.spec.period * f64::from(n);
-                if elapsed >= total {
+                if elapsed >= total || now >= since + total {
                     return 1.0;
                 }
+                if elapsed <= 0.0 { return 0.0; }
                 let cycles = elapsed / self.spec.period;
                 return if cycles.is_finite() { cycles.rem_euclid(1.0) } else { 0.0 };
+            }
+            if now >= since + self.spec.period {
+                return 1.0;
             }
             let frac = (now - since) / self.spec.period;
             return if frac.is_nan() { 0.0 } else { frac.clamp(0.0, 1.0) };
@@ -522,14 +542,35 @@ impl LoopTrack {
     /// Lands a finite track at its end pose (an explicit settle, or reduced motion holding it);
     /// periodic loops keep their phase.
     pub fn finish(&mut self) {
-        if self.is_finite() { self.phase = Phase::Done; }
+        if self.is_finite() && !matches!(self.phase, Phase::Done { .. }) {
+            self.phase = Phase::Done { reported: false };
+        }
+    }
+    /// Whether this track is a finite (non-repeating) [`LoopKind::Sequence`].
+    #[inline]
+    pub fn is_one_shot_sequence(&self) -> bool {
+        matches!(self.spec.kind, LoopKind::Sequence(frames) if !frames.is_repeating())
+    }
+    /// Whether [`Self::take_sequence_end`] has already reported this play's completion.
+    #[inline]
+    pub fn sequence_end_reported(&self) -> bool {
+        matches!(self.phase, Phase::Done { reported: true })
+    }
+    /// Returns `true` once when an enabled one-shot [`LoopKind::Sequence`] has ended by `now`.
+    /// Subsequent calls return `false` until the track is replaced via [`Self::retime`].
+    pub fn take_sequence_end(&mut self, now: f64) -> bool {
+        if !self.is_enabled() || !self.is_one_shot_sequence() || self.sequence_end_reported() || !self.has_ended(now) {
+            return false;
+        }
+        self.phase = Phase::Done { reported: true };
+        true
     }
     pub fn active(&self, now: f64) -> bool {
         if !now.is_finite() {
             return false;
         }
         match self.phase {
-            Phase::Done => false,
+            Phase::Done { .. } => false,
             // A cooled finite track keeps its phase clock but draws nothing, so it asks for no
             // frames.
             Phase::Playing { since } if self.is_finite() => {
@@ -551,7 +592,7 @@ impl LoopTrack {
         }
     }
     /// Remaining track-clock seconds while an active `SlideEased` or `SlidePaced` track sits
-    /// inside a flat [`Easing::Piecewise`] dwell segment (extending across `1.0 -> 0.0` when
+    /// inside a flat [`Easing::Piecewise`] or [`Easing::Steps`] dwell segment (extending across `1.0 -> 0.0` when
     /// another period follows at the same eased value). Returns `None` while delayed, finished,
     /// cooling its amplitude envelope, moving, or within floating-point epsilon of the segment's
     /// end so callers never arm a zero-duration busy wake.
@@ -560,7 +601,7 @@ impl LoopTrack {
             LoopKind::SlideEased { easing, .. } | LoopKind::SlidePaced { easing, .. } => easing,
             _ => return None,
         };
-        if !matches!(easing, Easing::Piecewise(_)) {
+        if !matches!(easing, Easing::Piecewise(_) | Easing::Steps(_, _)) {
             return None;
         }
         if !now.is_finite() || !self.active(now) || !self.amplitude.is_settled(now) {
@@ -680,7 +721,7 @@ impl LoopTrack {
             }
             SequenceMode::Release if reduced || !self.active(now) => None,
             SequenceMode::Hold | SequenceMode::Release => {
-                let at = if reduced || self.phase == Phase::Done { frames.duration() } else { self.phase(now) * frames.duration() };
+                let at = if reduced || matches!(self.phase, Phase::Done { .. }) { frames.duration() } else { self.phase(now) * frames.duration() };
                 Some((frames.sample(at), 1.0))
             }
         }
@@ -740,7 +781,7 @@ impl LoopTrack {
             }
             SequenceMode::Release if reduced || !self.active(now) => Some(frames.rest()),
             SequenceMode::Hold | SequenceMode::Release => {
-                let at = if reduced || self.phase == Phase::Done { frames.duration() } else { self.phase(now) * frames.duration() };
+                let at = if reduced || matches!(self.phase, Phase::Done { .. }) { frames.duration() } else { self.phase(now) * frames.duration() };
                 Some(frames.sample(at))
             }
         }

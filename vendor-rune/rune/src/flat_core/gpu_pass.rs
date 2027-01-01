@@ -22,8 +22,9 @@ mod imp {
         ATLAS_W, DrawCmd, RawCompactGlyph, RawCompactStyle, STYLE_BLOCK_LEN,
     };
 
+    const RECT_FAST_VERTICES: u32 = 14;
     const RECT_FAST_SENTINEL: &str =
-        "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff";
+        "b3:79147f988c72afb4dcbc0e49de2872baa44b913e9c928165398ec5509cc24465";
     const GLYPH_COMPACT_UNFADED_SENTINEL: &str =
         "b3:a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676";
     const STYLE_BLOCK_BYTES: u64 = 4096;
@@ -403,7 +404,7 @@ mod imp {
                             pass.set_vertex_buffer(0, self.rect_buf.0.slice(..));
                             active = ActivePipe::Rect;
                         }
-                        pass.draw(0..4, r.clone());
+                        pass.draw(0..RECT_FAST_VERTICES, r.clone());
                     }
                     DrawCmd::GlyphRange {
                         glyphs: r,
@@ -432,10 +433,11 @@ mod imp {
         }
     }
 
-    /// Mirrors `rune-render`'s `supports_compact_glyphs` guard (rejecting pre-27 / Haswell Intel
-    /// DX12 drivers and adapters lacking the 2-group, 4-uniform, `4 KiB` dynamic style limits).
+    /// Mirrors `rune-render`'s `supports_compact_glyphs` guard (rejecting driver-quirked adapters
+    /// such as pre-27 / Haswell Intel DX12 and Linux Vulkan Qualcomm Adreno, plus adapters lacking
+    /// the 2-group, 4-uniform, `4 KiB` dynamic style limits).
     fn supports_compact_glyphs(info: &g::AdapterInfo, limits: &g::Limits) -> bool {
-        !g::present_policy::dx12_disables_compact_glyphs(info)
+        !g::present_policy::disables_compact_glyphs(info)
             && limits.max_bind_groups >= 2
             && limits.max_uniform_buffers_per_shader_stage >= MIN_UNIFORM_BUFFERS_PER_STAGE
             && limits.max_uniform_buffer_binding_size >= STYLE_BLOCK_BYTES

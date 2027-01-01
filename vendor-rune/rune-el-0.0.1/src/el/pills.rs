@@ -148,8 +148,8 @@ impl El {
         if word == 0 {
             return self;
         }
-        let (start, end) = (at as u32, (at + word) as u32);
-        let Some(at) = disjoint_insert_at(&t.cold.pills, start, end, |p| (p.start, p.end)) else {
+        let (start, word_end) = (at as u32, (at + word) as u32);
+        let Some((at, end, trim_prev)) = inline_icon_slot(&t.cold.pills, start, word_end) else {
             return self;
         };
         let InlineIcon { icon, anim_rate, playback, image, size, gap, radius, color, label, help } = icon;
@@ -157,7 +157,7 @@ impl El {
             crate::el::used::mark_icon();
         }
         let bare = Some(Box::new(BareIcon { size, gap, radius, image, replace: None, label, help }));
-        insert_at(&mut t.cold.pills, at, PillChip { start, end, icon, icon_anim_rate: anim_rate, icon_playback: playback, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        insert_inline_icon(&mut t.cold.pills, at, trim_prev, PillChip { start, end, icon, icon_anim_rate: anim_rate, icon_playback: playback, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         self
     }
 
@@ -412,44 +412,83 @@ impl El {
         height: crate::text::LineWidgetHeight,
         child: El,
     ) -> Self {
-        let (fixed_height, auto) = match height {
-            crate::text::LineWidgetHeight::Fixed(h) => {
-                if !h.is_finite() || h <= 0.0 {
-                    return self;
-                }
-                (h, false)
+        let mut iter = std::iter::once((at, height, child));
+        self.line_widgets_inner(&mut iter);
+        self
+    }
+
+    /// Attaches multiple line widgets in one pass, matching repeated calls to
+    /// [`El::line_widget_with_height`] while rebuilding the field's rich-text mapping only once.
+    ///
+    /// Entries with a non-positive or non-finite fixed height, or an out-of-range /
+    /// non-char-boundary UTF-8 byte offset, are skipped individually. On a non-`text_input`,
+    /// [`El::single_line`], or [`El::secure`] element, this is a no-op.
+    pub fn line_widgets(
+        mut self,
+        widgets: impl IntoIterator<Item = (usize, crate::text::LineWidgetHeight, El)>,
+    ) -> Self {
+        let mut iter = widgets.into_iter();
+        self.line_widgets_inner(&mut iter);
+        self
+    }
+
+    fn line_widgets_inner(
+        &mut self,
+        widgets: &mut dyn Iterator<Item = (usize, crate::text::LineWidgetHeight, El)>,
+    ) {
+        let can_attach = self.text.is_some()
+            && self.cold.input.as_deref().is_some_and(|inp| !inp.single_line && !inp.edit.is_secure());
+        if !can_attach {
+            return;
+        }
+        let (lower, _) = widgets.size_hint();
+        let reserve = lower.min(4096);
+        if reserve > 0 {
+            self.children.reserve(reserve);
+            if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                inp.line_widgets.reserve(reserve);
             }
-            crate::text::LineWidgetHeight::Auto => (0.0, true),
-        };
+        }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
-        let valid = self.cold.input.as_deref().is_some_and(|inp| {
-            !inp.single_line
-                && !inp.edit.is_secure()
-                && at <= inp.edit.text.len()
-                && inp.edit.text.is_char_boundary(at)
-        });
-        if !valid || self.text.is_none() {
-            return self;
-        }
-        let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
-        self.flags.propagate_from(child.flags);
-        self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
-        let ord = memo_len + self.children.len();
-        self.children.push(child);
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.line_widgets.push(crate::text::LineWidgetRun {
-                at: at as u32,
-                height: fixed_height,
-                child: ord as u32,
-                auto,
+        let mut added = false;
+        for (at, height, child) in widgets {
+            let (fixed_height, auto) = match height {
+                crate::text::LineWidgetHeight::Fixed(h) => {
+                    if !h.is_finite() || h <= 0.0 {
+                        continue;
+                    }
+                    (h, false)
+                }
+                crate::text::LineWidgetHeight::Auto => (0.0, true),
+            };
+            let valid = self.cold.input.as_deref().is_some_and(|inp| {
+                at <= inp.edit.text.len() && inp.edit.text.is_char_boundary(at)
             });
+            if !valid {
+                continue;
+            }
+            let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
+            self.flags.propagate_from(child.flags);
+            self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+            let ord = memo_len + self.children.len();
+            self.children.push(child);
+            if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                inp.line_widgets.push(crate::text::LineWidgetRun {
+                    at: at as u32,
+                    height: fixed_height,
+                    child: ord as u32,
+                    auto,
+                });
+            }
+            added = true;
         }
-        self.sync_input_rich();
-        if let Some(t) = self.text.as_mut() {
-            t.clear_shape();
+        if added {
+            self.sync_input_rich();
+            if let Some(t) = self.text.as_mut() {
+                t.clear_shape();
+            }
         }
-        self
     }
 
     #[doc(hidden)] pub fn drop_widget_children(&mut self, mut ords: Vec<usize>) {
@@ -642,6 +681,11 @@ impl InlineIcon {
         self.help = (!text.is_empty()).then_some(text);
         self
     }
+    /// Horizontal room (in points) this icon reserves ahead of the following text (`size + gap`).
+    #[doc(hidden)]
+    pub fn extra_width(&self) -> f32 {
+        self.size + self.gap
+    }
 }
 
 impl PillStyle {
@@ -679,6 +723,36 @@ pub(crate) fn disjoint_insert_at<T>(
         return None;
     }
     Some(at)
+}
+
+/// Returns `(insert_at, end, trim_prev)` for a bare inline icon at `start` whose following
+/// non-whitespace run ends at `word_end`, trimming an enclosing bare icon and clamping `end` to
+/// the next entry so touching icons stay disjoint in any call order. Returns `None` when `start`
+/// lands at or inside a pill, an inline image, or another icon's start byte.
+fn inline_icon_slot(pills: &[PillChip], start: u32, word_end: u32) -> Option<(usize, u32, bool)> {
+    if pills.last().is_none_or(|last| last.end <= start) {
+        return Some((pills.len(), word_end, false));
+    }
+    let idx = pills.partition_point(|p| p.end <= start);
+    let Some(cur) = pills.get(idx) else { return Some((idx, word_end, false)) };
+    if cur.start == start {
+        return None;
+    }
+    if cur.start < start {
+        if !cur.bare.as_deref().is_some_and(|b| b.replace.is_none()) {
+            return None;
+        }
+        let end = pills.get(idx + 1).map_or(word_end, |next| word_end.min(next.start));
+        return Some((idx + 1, end, true));
+    }
+    Some((idx, word_end.min(cur.start), false))
+}
+
+fn insert_inline_icon(pills: &mut Vec<PillChip>, at: usize, trim_prev: bool, chip: PillChip) {
+    if trim_prev {
+        pills[at - 1].end = chip.start;
+    }
+    insert_at(pills, at, chip);
 }
 
 /// Pushes at the tail in `O(1)` or inserts at `at` otherwise.
@@ -844,5 +918,87 @@ mod tests {
     fn inline_icon_color_does_not_tint_spans_after_plain_pill() {
         let el = text("aa bb").inline_icon(0, InlineIcon::glyph(&ICON).color(RED)).pill(3..5, PillStyle::new());
         assert!(el.text.as_deref().unwrap().spans.is_empty());
+    }
+
+    #[test]
+    fn touching_inline_icons_split_word_in_any_order_and_respect_pills() {
+        let items = [(0, RED), (6, GREEN), (11, BLUE)];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let want = [(0, 6, Some(RED)), (6, 11, Some(GREEN)), (11, 16, Some(BLUE))];
+        for order in orders {
+            let mut el = text("alpha/beta/gamma");
+            for i in order {
+                let (at, color) = items[i];
+                el = el.inline_icon(at, InlineIcon::glyph(&ICON).color(color));
+            }
+            // Duplicate offset keeps the first icon.
+            el = el.inline_icon(6, InlineIcon::glyph(&ICON).color(RED));
+            let got: Vec<(u32, u32, Option<Color>)> = el
+                .text
+                .as_deref()
+                .unwrap()
+                .cold
+                .pills
+                .iter()
+                .map(|p| (p.start, p.end, p.fg))
+                .collect();
+            assert_eq!(got, want, "order={order:?}");
+        }
+
+        // Icons at or inside a regular pill or inline image are still refused; icons strictly
+        // before or after a touching pill stay disjoint.
+        let with_pill = text("alpha/beta")
+            .pill(0..5, PillStyle::new().bg(RED))
+            .inline_icon(0, InlineIcon::glyph(&ICON))
+            .inline_icon(2, InlineIcon::glyph(&ICON))
+            .inline_icon(6, InlineIcon::glyph(&ICON).color(GREEN));
+        let got_pill: Vec<(u32, u32, bool)> = with_pill
+            .text
+            .as_deref()
+            .unwrap()
+            .cold
+            .pills
+            .iter()
+            .map(|p| (p.start, p.end, p.bare.is_some()))
+            .collect();
+        assert_eq!(got_pill, [(0, 5, false), (6, 10, true)]);
+
+        let before_pill = text("alpha/beta")
+            .pill(6..10, PillStyle::new().bg(RED))
+            .inline_icon(0, InlineIcon::glyph(&ICON).color(GREEN));
+        let got_before: Vec<(u32, u32, bool)> = before_pill
+            .text
+            .as_deref()
+            .unwrap()
+            .cold
+            .pills
+            .iter()
+            .map(|p| (p.start, p.end, p.bare.is_some()))
+            .collect();
+        assert_eq!(got_before, [(0, 6, true), (6, 10, false)]);
+
+        let with_img = text("abcd")
+            .inline_image(0..4, InlineImage::new(crate::Pixels::new(), 10.0, 8.0, 2.0))
+            .inline_icon(2, InlineIcon::glyph(&ICON));
+        let got_img: Vec<(u32, u32)> =
+            with_img.text.as_deref().unwrap().cold.pills.iter().map(|p| (p.start, p.end)).collect();
+        assert_eq!(got_img, [(0, 4)]);
+
+        // Multi-byte UTF-8 boundaries split cleanly.
+        let body = "café/naïve";
+        let second = body.find("naïve").unwrap();
+        let utf8 = text(body)
+            .inline_icon(0, InlineIcon::glyph(&ICON))
+            .inline_icon(second, InlineIcon::glyph(&ICON));
+        let got_utf8: Vec<(u32, u32)> =
+            utf8.text.as_deref().unwrap().cold.pills.iter().map(|p| (p.start, p.end)).collect();
+        assert_eq!(got_utf8, [(0, second as u32), (second as u32, body.len() as u32)]);
     }
 }

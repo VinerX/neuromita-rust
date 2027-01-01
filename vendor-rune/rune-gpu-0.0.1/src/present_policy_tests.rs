@@ -2,14 +2,16 @@ use super::{
     ARM_VENDOR_ID, CPU_FIRST_ENV, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
     MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR,
     MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, NVIDIA_VENDOR_ID, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    defer_macos_intel_for, dx12_disables_compact_glyphs,
+    defer_macos_intel_for, disables_compact_glyphs, dx12_disables_compact_glyphs,
     dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
     dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
     is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, is_nvidia_kepler_device_id, is_nvidia_kepler_nvk,
     outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_macos_intel_defer_override, parse_outline_glide_override,
-    pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu, warp_handover_prefers_hwnd,
+    pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu,
+    vulkan_disables_compact_glyphs, vulkan_disables_compact_glyphs_for_target,
+    warp_handover_prefers_hwnd,
     whole_frames_reason, whole_frames_reason_for_build,
 };
 
@@ -55,8 +57,8 @@ fn parse_dx12_driver_version_accepts_four_part_versions_and_rejects_malformed() 
 }
 
 #[test]
-fn legacy_intel_driver_classifier_targets_pre_dch_only() {
-    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 26);
+fn legacy_intel_driver_classifier_targets_pre_31_only() {
+    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 31);
 
     for legacy in [
         "1.0.0.0",
@@ -68,6 +70,12 @@ fn legacy_intel_driver_classifier_targets_pre_dch_only() {
         "21.20.16.4550",
         "25.20.100.6519",
         "25.99.99.9999",
+        "26.0.0.0",
+        "26.20.100.8141",
+        "27.20.100.9664",
+        "30.0.101.1660",
+        "30.0.101.1934",
+        "30.99.99.9999",
     ] {
         assert!(is_legacy_intel_dx12_driver(legacy), "expected legacy for {legacy:?}");
     }
@@ -76,10 +84,7 @@ fn legacy_intel_driver_classifier_targets_pre_dch_only() {
         "",
         "0.0.0.0",
         "Mesa 20.3.4",
-        "26.0.0.0",
-        "26.20.100.8141",
-        "27.20.100.9664",
-        "30.0.101.1660",
+        "31.0.0.0",
         "31.0.101.5590",
         "32.0.101.6078",
     ] {
@@ -183,20 +188,19 @@ fn whole_frames_policy_catches_haswell_and_warp_while_leaving_modern_hardware_un
     );
     assert_eq!(whole_frames_reason(&warp_headless), Some("dx12 warp"));
 
-    // Skylake on pre-DCH WDDM 2.1 driver 21.20.16.4550 is guarded by the DCH major-26 baseline.
-    let skylake_pre_dch = adapter(
-        Backend::Dx12,
-        DeviceType::IntegratedGpu,
-        INTEL_VENDOR_ID,
-        0x1916,
-        "Intel(R) HD Graphics 520",
-        "21.20.16.4550",
-    );
-    assert_eq!(whole_frames_reason(&skylake_pre_dch), Some("legacy intel dx12"));
+    // Pre-31 Intel DX12 drivers (including Skylake 21.x/26.x and Iris Xe 30.0.101.1934) are guarded.
+    for (device, name, driver) in [
+        (0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550"),
+        (0x1912, "Intel(R) HD Graphics 530", "26.20.100.8141"),
+        (0x9A49, "Intel(R) Iris(R) Xe Graphics", "30.0.101.1934"),
+    ] {
+        let pre_31 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, device, name, driver);
+        assert_eq!(whole_frames_reason(&pre_31), Some("legacy intel dx12"), "expected whole frames for {name} ({driver})");
+    }
 
     // Modern Intel, NVIDIA, AMD on DX12 and all non-DX12 adapters stay on partial frames.
     let untouched = [
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "26.20.100.8141"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "31.0.101.2125"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "0.0.0.0"),
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
@@ -431,9 +435,13 @@ fn legacy_intel_dx12_glyph_atlas_and_compact_policies_match_driver_and_device_ma
     let haswell_unknown = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "0.0.0.0");
     assert_eq!(flags(&haswell_unknown), (true, true, true, true));
 
-    // Skylake on 26.20.100.x DCH allows partial present while keeping CPU fills and disabling T2T copy and compact glyphs.
+    // Skylake on 26.20.100.x DCH is below the major-31 partial-present floor and triggers all four.
     let hd520_dch26 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "26.20.100.8141");
-    assert_eq!(flags(&hd520_dch26), (false, true, true, true));
+    assert_eq!(flags(&hd520_dch26), (true, true, true, true));
+
+    // Iris Xe on 30.0.101.1934 forces whole frames and disables sub-4-byte T2T copy, keeping GPU fills and compact glyphs.
+    let iris_xe_30 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "30.0.101.1934");
+    assert_eq!(flags(&iris_xe_30), (true, true, false, false));
 
     // Skylake on modern 31.0.101.2125 triggers ONLY sub-4-byte T2T copy disablement.
     let hd520_31 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "31.0.101.2125");
@@ -496,9 +504,9 @@ fn direct_dx12_driver_info_adapter_shape_matches_wgpu_driver_shape() {
     assert_eq!(dx12_driver_version(&hd520_31), Some([31, 0, 101, 2125]));
     assert_eq!(flags(&hd520_31), (false, true, false, false));
 
-    // Skylake on direct_dx12 driver_info "26.20.100.8141" allows partial present, keeps CPU fills/no T2T/no compact.
+    // Skylake on direct_dx12 driver_info "26.20.100.8141" forces whole frames and keeps CPU fills/no T2T/no compact.
     let hd520_26 = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "26.20.100.8141");
-    assert_eq!(flags(&hd520_26), (false, true, true, true));
+    assert_eq!(flags(&hd520_26), (true, true, true, true));
 
     // Non-zero driver_info wins over a placeholder "0.0.0.0" driver string.
     let zero_driver_real_info = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "0.0.0.0", "21.20.16.4550");
@@ -805,4 +813,63 @@ fn macos_intel_defer_override_honors_cpu_first_opt_outs() {
     }
     assert!(defer_macos_intel_for(true, None));
     assert!(!defer_macos_intel_for(false, None));
+}
+
+#[test]
+fn linux_vulkan_qualcomm_disables_compact_glyphs_only_on_linux_vulkan() {
+    use crate::{Backend, DeviceType};
+
+    // Real native Vulkan backend shape: driver == "Vulkan", driver_info == "".
+    let turnip_x1 = adapter(
+        Backend::Vulkan,
+        DeviceType::IntegratedGpu,
+        QUALCOMM_VENDOR_ID,
+        0x0704_0001,
+        "Turnip Adreno (TM) X1-85",
+        "Vulkan",
+    );
+    let turnip_a740 = adapter(
+        Backend::Vulkan,
+        DeviceType::IntegratedGpu,
+        QUALCOMM_VENDOR_ID,
+        0x0703_0001,
+        "Turnip Adreno (TM) 740",
+        "Vulkan",
+    );
+    for info in [&turnip_x1, &turnip_a740] {
+        assert!(vulkan_disables_compact_glyphs_for_target(info, true), "{}", info.name);
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, false), "{}", info.name);
+        assert_eq!(vulkan_disables_compact_glyphs(info), cfg!(target_os = "linux"));
+        assert_eq!(disables_compact_glyphs(info), cfg!(target_os = "linux"));
+    }
+
+    // Non-Qualcomm Linux Vulkan adapters keep compact glyphs enabled.
+    let other_vk = [
+        adapter(Backend::Vulkan, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX (RADV)", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x2684, "NVIDIA GeForce RTX 4090", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Xe Graphics (TGL GT2)", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Mali-G610", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::Cpu, 0x10005, 0, "llvmpipe (LLVM 19.1.0)", "Vulkan"),
+    ];
+    for info in &other_vk {
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, true), "{}", info.name);
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, false), "{}", info.name);
+        assert!(!disables_compact_glyphs(info), "{}", info.name);
+    }
+
+    // Non-Vulkan Qualcomm adapters (e.g. Windows DX12 Adreno X1, GLES) stay enabled.
+    let other_backends = [
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Qualcomm(R) Adreno(TM) X1-85 GPU", "31.0.96.0"),
+        adapter(Backend::Gl, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "FD740", ""),
+    ];
+    for info in &other_backends {
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, true), "{}", info.name);
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, false), "{}", info.name);
+        assert!(!disables_compact_glyphs(info), "{}", info.name);
+    }
+
+    // Combined predicate still disables legacy Intel DX12 adapters.
+    let hd520_old = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
+    assert!(!vulkan_disables_compact_glyphs_for_target(&hd520_old, true));
+    assert!(disables_compact_glyphs(&hd520_old));
 }

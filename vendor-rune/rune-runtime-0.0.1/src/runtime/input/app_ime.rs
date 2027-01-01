@@ -291,20 +291,32 @@ impl RuntimeCore {
                 composition_gen: self.edit.composition_gen,
             });
         }
-        for i in self.tree.walk_present() {
-            let n = self.tree.node(i);
-            if n.ime_cursor()
+        let i = self.active_app_ime_cursor()?;
+        Some(KeyboardTarget::App {
+            path: self.tree.node(i).path.to_string(),
+            composition_gen: self.edit.composition_gen,
+        })
+    }
+
+    /// Node index of the active `El::ime_cursor` when no focused editable field owns the keyboard.
+    fn active_app_ime_cursor(&self) -> Option<usize> {
+        if self.focused_editable_input().is_some() { return None; }
+        self.tree.walk_present().find(|&i| {
+            self.tree.node(i).ime_cursor()
                 && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !is_elided_inline_child_tree(&self.tree, self.geom(), i)
-            {
-                return Some(KeyboardTarget::App {
-                    path: n.path.to_string(),
-                    composition_gen: self.edit.composition_gen,
-                });
-            }
+        })
+    }
+
+    /// Marks a touch tap on `ti` as a field tap when it hits the active `El::ime_cursor` surface,
+    /// so platforms reopen a dismissed soft keyboard without requiring a refocus.
+    pub(super) fn note_app_ime_tap(&mut self, ti: usize) {
+        if !self.node_disabled(ti)
+            && self.active_app_ime_cursor().is_some_and(|c| self.node_holds(ti, c) || self.node_holds(c, ti))
+        {
+            self.edit.field_tap = true;
         }
-        None
     }
 
     /// Queues one edit from an active platform soft-keyboard session scoped to `target`.
@@ -612,7 +624,7 @@ impl RuntimeCore {
         self.edit.dead_key_reset = true;
     }
 
-    fn queued_ime_composition_state(&self, mut visible: bool, mut empty_start: bool) -> (bool, bool) {
+    pub(crate) fn queued_ime_composition_state(&self, mut visible: bool, mut empty_start: bool) -> (bool, bool) {
         for action in self.frame.queue.iter() {
             match action {
                 Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev {
@@ -643,7 +655,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn has_visible_or_queued_ime_composition(&self) -> bool {
         let visible = self.edit.app_ime_composing()
-            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+            || self.focused_input().is_some_and(|i| i.edit.is_composing()) || self.shared_popup_ime_composing();
         self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit).0
     }
 
@@ -652,7 +664,7 @@ impl RuntimeCore {
     /// accounting for any IME actions already queued ahead of this event in the same turn.
     #[doc(hidden)] pub fn has_active_or_queued_ime_composition(&self) -> bool {
         let visible = self.edit.app_ime_composing()
-            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+            || self.focused_input().is_some_and(|i| i.edit.is_composing()) || self.shared_popup_ime_composing();
         let (visible, empty_start) =
             self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit);
         visible || empty_start
@@ -661,7 +673,7 @@ impl RuntimeCore {
     /// Like [`Self::has_active_or_queued_ime_composition`], also checking bound `text_input`
     /// fields via `app` state accessors so pre-commit edits to a bound `TextEdit` are observed.
     #[doc(hidden)] pub fn has_active_or_queued_ime_composition_for(&mut self, app: &mut dyn AppDriver) -> bool {
-        let visible = self.app_ime_composing(app) || self.composing(app);
+        let visible = self.app_ime_composing(app) || self.composing(app) || self.shared_popup_ime_composing();
         let (visible, empty_start) =
             self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit);
         visible || empty_start

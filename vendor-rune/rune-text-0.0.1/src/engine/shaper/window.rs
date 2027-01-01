@@ -330,7 +330,7 @@ impl Shaper {
         edit: Option<(usize, usize, usize)>,
         old_certified: Option<NonZeroU64>,
     ) -> AsciiCert {
-        if !self.ascii_fast_path {
+        if crate::fonts::WEB_PLATFORM_TEXT || !self.ascii_fast_path {
             return AsciiCert::Rejected;
         }
         let old_bytes = old_text.as_bytes();
@@ -338,7 +338,7 @@ impl Shaper {
         let Some(new_mask) = scan_plain_ascii(new_check) else {
             return AsciiCert::Rejected;
         };
-        build_shaper_features(style, blob_data, face_index, &mut self.features_scratch);
+        build_shaper_features(style, true, blob_data, face_index, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
         let synth = synthesis.variation_settings();
         let font_ref = (!synth.is_empty() || !style.variations.is_empty())

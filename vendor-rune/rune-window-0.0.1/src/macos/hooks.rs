@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use rune_objc::app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSView, NSWindow,
+    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWindow,
 };
 use rune_objc::foundation::NSArray;
 use rune_objc::{AnyObject, Block, NSPoint, NSString, Retained, Sel, msg_send, sel};
@@ -41,15 +41,23 @@ pub(crate) fn has_shared_application() -> bool {
 pub(crate) type DockMenuProvider = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 pub(crate) type ReopenHandler = Box<dyn Fn(bool) -> bool>;
 pub(crate) type ShouldTerminateHandler = fn() -> usize;
+pub(crate) type WillTerminateDeferHandler = fn() -> bool;
+pub(crate) type DidFinishLaunchingHandler = fn();
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
 pub(crate) type RemoteNotificationHandler = fn(Option<&AnyObject>);
 pub(crate) type StandardMenuActionHandler = fn(&NSView, Sel);
+pub(crate) type StandardMenuValidator = fn(&NSView, &NSMenuItem) -> bool;
 
 thread_local! {
     static STANDARD_MENU_HANDLER: Cell<Option<StandardMenuActionHandler>> = const { Cell::new(None) };
+    static STANDARD_MENU_VALIDATOR: Cell<Option<StandardMenuValidator>> = const { Cell::new(None) };
     static DOCK_MENU_PROVIDER: RefCell<Option<DockMenuProvider>> = const { RefCell::new(None) };
     static REOPEN_HANDLER: RefCell<Option<ReopenHandler>> = const { RefCell::new(None) };
     static SHOULD_TERMINATE_HANDLER: Cell<Option<ShouldTerminateHandler>> = const { Cell::new(None) };
+    static WILL_TERMINATE_DEFER_HANDLER: Cell<Option<WillTerminateDeferHandler>> =
+        const { Cell::new(None) };
+    static DID_FINISH_LAUNCHING_HANDLER: Cell<Option<DidFinishLaunchingHandler>> =
+        const { Cell::new(None) };
     static CONTINUE_USER_ACTIVITY_HANDLER: Cell<Option<ContinueUserActivityHandler>> =
         const { Cell::new(None) };
     static DID_REGISTER_REMOTE_NOTIFICATIONS: Cell<Option<RemoteNotificationHandler>> =
@@ -99,6 +107,33 @@ pub(crate) fn has_standard_menu_handler() -> bool {
 pub(crate) fn invoke_standard_menu_handler(view: &NSView, selector: Sel) {
     if let Some(handler) = STANDARD_MENU_HANDLER.get() {
         handler(view, selector);
+    }
+}
+
+pub(crate) fn set_standard_menu_validator(validator: Option<StandardMenuValidator>) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    STANDARD_MENU_VALIDATOR.set(validator);
+}
+
+/// `-[RuneView validateMenuItem:]` (`NSMenuItemValidation`).
+///
+/// # Safety
+/// Called by AppKit on the main thread with a live `RuneView` receiver and `NSMenuItem` argument.
+pub(crate) unsafe extern "C-unwind" fn imp_validate_menu_item(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    item: *const AnyObject,
+) -> rune_objc::BOOL {
+    let Some(validator) = STANDARD_MENU_VALIDATOR.get() else {
+        return rune_objc::YES;
+    };
+    // SAFETY: AppKit passes a live `RuneView` (`NSView` subclass) and `NSMenuItem` on the main thread.
+    let (view, item) = unsafe { (this.cast::<NSView>().as_ref(), item.cast::<NSMenuItem>().as_ref()) };
+    match (view, item) {
+        (Some(v), Some(i)) => rune_objc::objc_bool(validator(v, i)),
+        _ => rune_objc::YES,
     }
 }
 
@@ -198,6 +233,43 @@ pub(crate) fn invoke_should_terminate_handler() -> usize {
     .unwrap_or(NSTERMINATE_NOW)
 }
 
+pub(crate) fn set_will_terminate_defer_handler(handler: Option<WillTerminateDeferHandler>) {
+    if MainThreadMarker::new().is_some() {
+        WILL_TERMINATE_DEFER_HANDLER.set(handler);
+    }
+}
+
+pub(crate) fn set_did_finish_launching_handler(handler: Option<DidFinishLaunchingHandler>) {
+    if MainThreadMarker::new().is_some() {
+        DID_FINISH_LAUNCHING_HANDLER.set(handler);
+    }
+}
+
+pub(crate) fn invoke_did_finish_launching_handler() {
+    std::panic::catch_unwind(|| {
+        if let Some(handler) = DID_FINISH_LAUNCHING_HANDLER.get() {
+            handler();
+        }
+    })
+    .ok();
+}
+
+pub(crate) fn should_defer_will_terminate() -> bool {
+    std::panic::catch_unwind(|| {
+        WILL_TERMINATE_DEFER_HANDLER.get().is_some_and(|handler| handler())
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn trigger_internal_exit() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(delegate) = RuneApplicationDelegate::get(mtm) {
+        delegate.internal_exit();
+    }
+}
+
 pub(crate) fn has_foreign_continue_user_activity_delegate() -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
@@ -283,6 +355,22 @@ pub(crate) fn detach_panel_for_source(source: &NSWindow) {
     }
 }
 
+/// Delivers a synthetic `effectiveAppearance` KVO change dictionary to `window`'s
+/// [`RuneWindowDelegate`] appearance observer.
+pub(crate) fn deliver_appearance_kvo_change(
+    window: &NSWindow,
+    change: &rune_objc::foundation::NSDictionary,
+) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    if let Some(delegate) = window.delegate()
+        && let Some(delegate) = RuneWindowDelegate::downcast_ref(&delegate)
+    {
+        delegate.deliver_appearance_change(change);
+    }
+}
+
 // --- Direct IME commit rules (non-marked `insertText:` inside `keyDown:`) ---
 
 /// IOKit device-dependent Option key masks (`NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`).
@@ -315,6 +403,19 @@ pub(crate) struct ActiveDirectKeyDown {
     pub(crate) option_as_alt: bool,
     pub(crate) commit: Option<String>,
     pub(crate) replacement: Option<Range<usize>>,
+    pub(crate) defer_dead_key_preedit: bool,
+    pub(crate) deferred_preedit: Option<(String, Option<(usize, usize)>)>,
+}
+
+impl ActiveDirectKeyDown {
+    /// Takes a buffered direct commit and its paired replacement range before a subsequent
+    /// `setMarkedText:` opens a new preedit in the same `keyDown:`, canceling Option dead-key
+    /// deferral because text has already been committed.
+    pub(crate) fn take_commit_for_preedit(&mut self) -> Option<(String, Option<Range<usize>>)> {
+        let commit = self.commit.take()?;
+        self.defer_dead_key_preedit = false;
+        Some((commit, self.replacement.take()))
+    }
 }
 
 /// Decides whether an `insertText:replacementRange:` call without marked text during `keyDown:`
@@ -360,6 +461,7 @@ pub(crate) struct KeyEventMetadata {
     pub(crate) key_commands: Vec<String>,
     pub(crate) direct_commit: Option<String>,
     pub(crate) direct_commit_replacement: Option<Option<Range<usize>>>,
+    pub(crate) dead_key_preedit: Option<(String, Option<(usize, usize)>)>,
 }
 
 /// FIFO queue + active dispatch slot ensuring reentrant deferred keyboard events never overwrite
@@ -392,6 +494,7 @@ impl KeyMetadataQueue {
         self.active.key_commands.clear();
         self.active.direct_commit = None;
         self.active.direct_commit_replacement = None;
+        self.active.dead_key_preedit = None;
     }
 
     pub(crate) fn take_key_commands(&mut self) -> Vec<String> {
@@ -404,6 +507,10 @@ impl KeyMetadataQueue {
 
     pub(crate) fn take_direct_commit_replacement(&mut self) -> Option<Option<Range<usize>>> {
         self.active.direct_commit_replacement.take()
+    }
+
+    pub(crate) fn take_dead_key_preedit(&mut self) -> Option<(String, Option<(usize, usize)>)> {
+        self.active.dead_key_preedit.take()
     }
 }
 
@@ -505,7 +612,7 @@ impl super::view::RuneView {
     }
 
     pub(crate) fn record_fn_flags_changed(&self, event: &NSEvent) {
-        if self.view_state().fn_tracking_enabled.get() && event.key_code() == 0x3f {
+        if self.view_state().fn_tracking_enabled.get() && event.key_code() == Some(0x3f) {
             let pressed = event.modifier_flags().contains(NSEventModifierFlags::Function);
             self.view_state().fn_transitions.borrow_mut().push(pressed);
         }
@@ -602,7 +709,8 @@ impl super::view::RuneView {
 
     pub(crate) fn mouse_click(&self, event: &NSEvent, state: crate::event::ElementState) {
         use crate::event::{MouseButton, WindowEvent};
-        let button = match event.button_number() {
+        let Some(button_num) = event.button_number() else { return };
+        let button = match button_num {
             0 => MouseButton::Left,
             1 => MouseButton::Right,
             2 => MouseButton::Middle,
@@ -610,8 +718,14 @@ impl super::view::RuneView {
             4 => MouseButton::Forward,
             n => MouseButton::Other(n as u16),
         };
+        if button == MouseButton::Left {
+            match state {
+                crate::event::ElementState::Pressed => super::drag::note_left_mouse_down(event),
+                crate::event::ElementState::Released => super::drag::note_left_mouse_up(),
+            }
+        }
         self.update_modifiers(event, false);
-        self.queue_event(WindowEvent::MouseInput { device_id: super::DEVICE_ID, state, button });
+        self.queue_event(WindowEvent::MouseInput { device_id: super::DEVICE_ID, state, button, time: super::gestures::event_time(event) });
     }
 
     pub(crate) fn mouse_motion(&self, event: &NSEvent) {
@@ -619,6 +733,9 @@ impl super::view::RuneView {
     }
 
     pub(crate) fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
+        if !dedup && super::drag::handle_window_drag_motion(self, event) {
+            return;
+        }
         let window_point = event.location_in_window();
         let view_point = self.convert_point_from_view(window_point, None);
         let frame = self.frame();
@@ -632,8 +749,9 @@ impl super::view::RuneView {
             return;
         }
 
+        let Some(scale) = self.scale_factor() else { return };
         let position = crate::dpi::LogicalPosition::new(view_point.x, view_point.y)
-            .to_physical::<f64>(self.scale_factor());
+            .to_physical::<f64>(scale);
         if dedup
             && !super::gestures::should_emit_synthetic_mouse_motion(
                 self.view_state().last_mouse_location.get(),
@@ -650,6 +768,8 @@ impl super::view::RuneView {
         self.queue_event(crate::event::WindowEvent::CursorMoved {
             device_id: super::DEVICE_ID,
             position,
+            time: super::gestures::event_time(event),
         });
+        super::cursor::retry_pending_cursor(self);
     }
 }

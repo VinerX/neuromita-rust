@@ -677,6 +677,53 @@ fn rejects_symlinks_on_verify_and_write() {
     symlink(&outside, link_manifest.join("manifest.json")).unwrap();
     assert!(write_bundle(&link_manifest, &bundle).is_err());
     assert!(load_manifest(&link_manifest).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"secret");
+}
+
+#[test]
+fn write_file_no_symlink_overwrites_regular_file_and_refuses_directory() {
+    let dir = TempDir::new("write-existing");
+    let target = dir.path().join("payload.txt");
+    fs_safe::write_file_no_symlink(&target, b"longer-initial-content").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"longer-initial-content");
+
+    // Overwriting an existing regular file must truncate to the new length.
+    fs_safe::write_file_no_symlink(&target, b"short").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"short");
+
+    // Existing directories must be refused on the AlreadyExists fallback path.
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let err = fs_safe::write_file_no_symlink(&subdir, b"nope").unwrap_err();
+    assert!(
+        err.contains("refusing to overwrite symlink or non-file"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn write_file_no_symlink_rejects_file_symlink_without_truncating_target() {
+    use std::os::windows::fs::symlink_file;
+
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    let dir = TempDir::new("win-symlink");
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"secret").unwrap();
+    let link = dir.path().join("manifest.json");
+    match symlink_file(&outside, &link) {
+        Ok(()) => {
+            let err = fs_safe::write_file_no_symlink(&link, b"overwritten").unwrap_err();
+            assert!(
+                err.contains("refusing to overwrite symlink or non-file"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(fs::read(&outside).unwrap(), b"secret");
+        }
+        Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
+        Err(err) => panic!("unexpected symlink_file error: {err}"),
+    }
 }
 
 #[test]
@@ -699,6 +746,218 @@ fn parse_action_script_aligns_with_script_rs_tap_and_key_rules() {
 
     let obj = r#"{"events": [{"t": 1.25, "text": "hello"}]}"#;
     assert_eq!(parse_action_script_json(obj).unwrap()[0].kind, "text");
+    let waits = parse_action_script_json(r#"[
+        {"t": 0.5, "key": "later", "wait_s": 5.0},
+        {"t": 0.6, "type": "wait", "key": "later", "wait_s": 5.0}
+    ]"#).unwrap();
+    assert_eq!(waits[0].kind, "tap");
+    assert_eq!(waits[0].target.as_deref(), Some("later"));
+    assert_eq!(waits[1].kind, "wait");
+    assert_eq!(waits[1].target.as_deref(), Some("later"));
     assert!(parse_action_script_json(r#"[{"t": -1.0, "mark": "bad"}]"#).is_err());
     assert!(parse_action_script_json(r#"{"nope": []}"#).is_err());
 }
+
+#[test]
+fn sanitizer_and_svg_validator_block_aliased_xlink_css_escapes_srcset_and_bogus_comments() {
+    // 1. Namespace-aliased XLink `href` (including dotted/non-ASCII XML prefixes) and safe `https:` preserved.
+    for (label, svg) in [
+        (
+            "aliased-x",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink"><a x:href="javascript:void(0)"><rect width="10" height="10"/></a></svg>"#,
+        ),
+        (
+            "aliased-dot",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:a.b="http://www.w3.org/1999/xlink"><a a.b:href="javascript:void(0)"><rect width="10" height="10"/></a></svg>"#,
+        ),
+        (
+            "aliased-non-ascii",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:ä="http://www.w3.org/1999/xlink"><a ä:href="javascript:void(0)"><rect width="10" height="10"/></a></svg>"#,
+        ),
+    ] {
+        assert!(
+            validate_svg_still(svg.as_bytes()).is_err(),
+            "{label} bypassed validate_svg_still"
+        );
+        let out_xlink = sanitize_html_fragment(svg);
+        assert!(
+            !out_xlink.to_ascii_lowercase().contains("javascript:"),
+            "{label} leaked aliased xlink href: {out_xlink}"
+        );
+    }
+    for (label, svg) in [
+        (
+            "dot-script",
+            r#"<svg xmlns:a.b="http://www.w3.org/2000/svg"><a.b:script>void(0)</a.b:script></svg>"#,
+        ),
+        (
+            "leading-non-ascii-script",
+            r#"<svg xmlns:ä="http://www.w3.org/2000/svg"><ä:script>void(0)</ä:script></svg>"#,
+        ),
+        (
+            "mid-non-ascii-xä-script",
+            r#"<svg xmlns:xä="http://www.w3.org/2000/svg"><xä:script>void(0)</xä:script></svg>"#,
+        ),
+        (
+            "mid-non-ascii-aä-script",
+            r#"<svg xmlns:aä="http://www.w3.org/2000/svg"><aä:script>void(0)</aä:script></svg>"#,
+        ),
+    ] {
+        assert!(
+            validate_svg_still(svg.as_bytes()).is_err(),
+            "{label} bypassed validate_svg_still"
+        );
+    }
+    let svg_xlink_ok = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink"><a x:href="https://example.com"><rect width="10" height="10"/></a></svg>"#;
+    assert!(validate_svg_still(svg_xlink_ok.as_bytes()).is_ok());
+    assert!(sanitize_html_fragment(svg_xlink_ok).contains(r#"x:href="https://example.com""#));
+
+    // 2. CSS hex escapes, entity-encoded CSS functions/backslashes, and `image-set()`.
+    for (label, style) in [
+        (
+            "hex-escape",
+            r"background:\75 rl(https://example.invalid/x)",
+        ),
+        (
+            "entity-bsol",
+            "background:&bsol;75 rl(https://example.invalid/x)",
+        ),
+        (
+            "numeric-bsol",
+            "background:&#x5c;75 rl(https://example.invalid/x)",
+        ),
+        (
+            "entity-url-semi",
+            "background:&#117;rl(https://example.invalid/x)",
+        ),
+        (
+            "entity-lpar",
+            "background:url&lpar;https://example.invalid/x&rpar;",
+        ),
+        (
+            "image-set",
+            "background:image-set('https://example.invalid/x' 1x)",
+        ),
+        (
+            "webkit-image-set",
+            "background:-webkit-image-set('https://example.invalid/x' 1x)",
+        ),
+    ] {
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="{style}"/></svg>"#);
+        assert!(
+            validate_svg_still(svg.as_bytes()).is_err(),
+            "{label} bypassed validate_svg_still"
+        );
+        let html = format!(r#"<span style="color:#4fd18b;{style}">ok</span>"#);
+        let out = sanitize_html_fragment(&html);
+        assert!(
+            !out.contains("example.invalid"),
+            "{label} bypassed sanitize_html_fragment: {out}"
+        );
+        assert!(
+            out.contains(r#"style="color:#4fd18b""#),
+            "{label} dropped safe sibling style: {out}"
+        );
+    }
+    // Deeply nested `&amp;` in inline style must converge without escaping sibling markup,
+    // and safe entity-encoded inline styles must not double-decode and must be idempotent.
+    let nested_amp = format!(
+        r#"<span style="color:red;font-family:&{}lt;">x</span><b>y</b>"#,
+        "amp;".repeat(20)
+    );
+    let nested_out = sanitize_html_fragment(&nested_amp);
+    assert!(
+        nested_out.contains("<b>y</b>"),
+        "deeply nested &amp; style broke sibling markup: {nested_out}"
+    );
+    assert_eq!(sanitize_html_fragment(&nested_out), nested_out);
+    for stable_html in [
+        r#"<span style="font-family:&quot;A&amp;B&quot;">x</span>"#,
+        r#"<span style="content:'&amp;lt;'">x</span>"#,
+    ] {
+        let once = sanitize_html_fragment(stable_html);
+        assert_eq!(once, stable_html);
+        assert_eq!(sanitize_html_fragment(&once), once);
+    }
+
+    // 3. `srcset` / `imagesrcset` per-candidate URL validation (safe srcset preserved).
+    for (label, srcset) in [
+        ("single-js", "javascript:void(0) 1x"),
+        (
+            "second-candidate-js",
+            "https://ok.example/a.png 1x, javascript:void(0) 2x",
+        ),
+        (
+            "data-candidate",
+            "https://ok.example/a.png 1x, data:text/html,<script>void(0)</script> 2x",
+        ),
+        ("vt-obfuscated", "java&#x0b;script:void(0) 1x"),
+        (
+            "entity-comma",
+            "https://ok.example/a.png 1x&#44; javascript:void(0) 2x",
+        ),
+    ] {
+        let html = format!(r#"<img srcset="{srcset}">"#);
+        let out = sanitize_html_fragment(&html);
+        assert!(
+            !out.to_ascii_lowercase().contains("srcset"),
+            "{label} survived sanitize_html_fragment: {out}"
+        );
+        let svg = format!(r#"<svg><image srcset="{srcset}"/></svg>"#);
+        assert!(
+            validate_svg_still(svg.as_bytes()).is_err(),
+            "{label} bypassed validate_svg_still"
+        );
+    }
+    let safe_srcset = r#"<img srcset="https://ok.example/a.png 1x, https://ok.example/b.png 2x">"#;
+    assert_eq!(sanitize_html_fragment(safe_srcset), safe_srcset);
+    assert!(
+        validate_svg_still(
+            br#"<svg><image srcset="https://ok.example/a.png 1x, https://ok.example/b.png 2x"/></svg>"#
+        )
+        .is_ok()
+    );
+
+    // 4. HTML5 bogus-comment quote smuggling, abrupt comment closers, and malformed XML decls.
+    for (label, svg) in [
+        (
+            "bogus-comment-quote",
+            r#"<svg><!a="><script>void(0)</script>"></svg>"#,
+        ),
+        (
+            "cdata",
+            r#"<svg><![CDATA[<script>void(0)</script>]]></svg>"#,
+        ),
+        (
+            "abrupt-comment-1",
+            r#"<svg><!--><script>void(0)</script>--></svg>"#,
+        ),
+        (
+            "abrupt-comment-2",
+            r#"<svg><!---><script>void(0)</script>--></svg>"#,
+        ),
+        (
+            "bang-comment-close",
+            r#"<svg><!-- x --!><script>void(0)</script>--></svg>"#,
+        ),
+        (
+            "xml-decl-gt",
+            r#"<?xml version="1.0" a="><script>void(0)</script>"?>"#,
+        ),
+    ] {
+        assert!(
+            validate_svg_still(svg.as_bytes()).is_err(),
+            "{label} bypassed validate_svg_still"
+        );
+    }
+    assert!(
+        validate_svg_still(
+            br#"<?xml version="1.0" encoding="UTF-8"?><!-- safe comment --><svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#
+        )
+        .is_ok()
+    );
+}
+
+#[path = "sanitize_cdata_tests.rs"]
+mod sanitize_cdata_tests;

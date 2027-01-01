@@ -10,7 +10,8 @@ macro_rules! facade_parity_suite {
             use $exports as api;
             use crate::types::{
                 BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
-                ErrorFilter, MapMode, PollType, RequestAdapterOptions,
+                ErrorFilter, Extent3d, MapMode, PollType, RequestAdapterOptions, TextureDimension,
+                TextureFormat, TextureUsages, TextureViewDescriptor,
             };
 
             #[test]
@@ -142,6 +143,90 @@ macro_rules! facade_parity_suite {
                     "record-while-mapped -> unmap -> submit must not emit a validation error"
                 );
             }
+
+            #[test]
+            fn facade_contract_copy_only_texture_view_reports_no_validation_error() {
+                let instance: api::Instance = $make_instance;
+                let Ok(adapter) = rune_core::task::block_on(
+                    instance.request_adapter(&RequestAdapterOptions::default()),
+                ) else {
+                    return;
+                };
+                let Ok((device, _queue)) =
+                    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                else {
+                    return;
+                };
+
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                let copy_only = device.create_texture(&api::TextureDescriptor {
+                    label: Some("parity_copy_only"),
+                    size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let _default_view = copy_only.create_view(&TextureViewDescriptor::default());
+                let _narrow_view = copy_only.create_view(&TextureViewDescriptor {
+                    usage: Some(TextureUsages::COPY_SRC),
+                    ..Default::default()
+                });
+
+                let sampled_copy = device.create_texture(&api::TextureDescriptor {
+                    label: Some("parity_sampled_copy"),
+                    size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let _copy_override = sampled_copy.create_view(&TextureViewDescriptor {
+                    usage: Some(TextureUsages::COPY_SRC),
+                    ..Default::default()
+                });
+                let _sampled_override = sampled_copy.create_view(&TextureViewDescriptor {
+                    usage: Some(TextureUsages::TEXTURE_BINDING),
+                    ..Default::default()
+                });
+                assert!(
+                    rune_core::task::block_on(scope.pop()).is_none(),
+                    "copy-only texture views must not emit a validation error"
+                );
+            }
+
+            #[test]
+            #[forbid(unsafe_code)]
+            fn facade_contract_create_empty_pipeline_cache_is_safe() {
+                let _ctor: fn(&api::Device, crate::types::Label<'_>) -> api::PipelineCache =
+                    api::Device::create_empty_pipeline_cache;
+
+                let instance: api::Instance = $make_instance;
+                let Ok(adapter) = rune_core::task::block_on(
+                    instance.request_adapter(&RequestAdapterOptions::default()),
+                ) else {
+                    return;
+                };
+                let Ok((device, _queue)) =
+                    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                else {
+                    return;
+                };
+
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                let named = device.create_empty_pipeline_cache(Some("parity_empty_cache"));
+                let unnamed = device.create_empty_pipeline_cache(None);
+                let _named_data: Option<Vec<u8>> = named.get_data();
+                let _unnamed_data: Option<Vec<u8>> = unnamed.get_data();
+                assert!(
+                    rune_core::task::block_on(scope.pop()).is_none(),
+                    "create_empty_pipeline_cache must not emit a validation error"
+                );
+            }
         }
     };
 }
@@ -162,7 +247,7 @@ facade_parity_suite!(
     )
 );
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 facade_parity_suite!(
     dx12_parity,
     crate::dx12::exports,
@@ -179,3 +264,71 @@ facade_parity_suite!(
         crate::types::InstanceDescriptor::new_without_display_handle()
     )
 );
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn vulkan_and_noop_device_interop_queries_preserve_contract() {
+    use crate::types::{DeviceDescriptor, InstanceDescriptor, PollType, RequestAdapterOptions};
+    use crate::vulkan::vk_ffi as vk;
+
+    let mut noop_desc = InstanceDescriptor::new_without_display_handle();
+    noop_desc.backends = crate::types::Backends::NOOP;
+    noop_desc.backend_options.noop.enable = true;
+    let noop_instance = crate::noop::exports::Instance::new(noop_desc);
+    let noop_adapter = rune_core::task::block_on(
+        noop_instance.request_adapter(&RequestAdapterOptions::default()),
+    )
+    .expect("noop adapter");
+    let (noop_device, _noop_queue) =
+        rune_core::task::block_on(noop_adapter.request_device(&DeviceDescriptor::default()))
+            .expect("noop device");
+    assert!(noop_device.try_raw_vk_get_instance_proc_addr().is_none());
+    assert_eq!(noop_device.raw_vk_device_api_version(), 0);
+    assert!(!noop_device.uses_timeline_semaphore());
+    assert!(!noop_device.is_hardware_lost());
+    assert!(!noop_device.has_external_fence_fd());
+    noop_device.destroy();
+    noop_device.poll(PollType::Poll).expect("poll noop destroy");
+    assert!(noop_device.is_lost());
+    assert!(!noop_device.is_hardware_lost());
+
+    let vk_instance = crate::vulkan::exports::Instance::new(
+        InstanceDescriptor::new_without_display_handle(),
+    );
+    let Ok(vk_adapter) = rune_core::task::block_on(
+        vk_instance.request_adapter(&RequestAdapterOptions::default()),
+    ) else {
+        return;
+    };
+    let Ok((vk_device, _vk_queue)) =
+        rune_core::task::block_on(vk_adapter.request_device(&DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let gipa: vk::PFN_vkGetInstanceProcAddr = vk_device.raw_vk_get_instance_proc_addr();
+    let try_gipa = vk_device
+        .try_raw_vk_get_instance_proc_addr()
+        .expect("vulkan device exposes vkGetInstanceProcAddr");
+    assert!(core::ptr::fn_addr_eq(gipa, try_gipa));
+    assert!(core::ptr::fn_addr_eq(
+        gipa,
+        vk_device.0.shared.instance.entry.get_instance_proc_addr(),
+    ));
+    assert_eq!(
+        vk_device.raw_vk_device_api_version(),
+        vk_device.0.physical_properties().api_version,
+    );
+    assert!(vk_device.raw_vk_device_api_version() >= vk::API_VERSION_1_0);
+    assert_eq!(vk_device.uses_timeline_semaphore(), vk_device.0.uses_timeline_semaphore());
+    let expected_fence_fd = vk_adapter.0.device_api_version >= vk::API_VERSION_1_1
+        && vk_adapter.0.supports_extension(vk::KHR_EXTERNAL_FENCE_FD_NAME);
+    assert_eq!(vk_device.has_external_fence_fd(), expected_fence_fd);
+    assert!(!vk_device.is_lost());
+    assert!(!vk_device.is_hardware_lost());
+    vk_device.destroy();
+    vk_device.poll(PollType::Poll).expect("poll vulkan destroy");
+    assert!(vk_device.is_lost());
+    assert!(!vk_device.is_hardware_lost());
+    vk_device.0.shared.mark_hardware_lost_locked();
+    assert!(vk_device.is_hardware_lost());
+}

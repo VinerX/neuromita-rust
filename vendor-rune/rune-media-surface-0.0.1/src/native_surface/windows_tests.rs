@@ -583,7 +583,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
 #[test]
 fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     use rune_gpu::win_com::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
+        D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
         D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
 
@@ -598,32 +598,36 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         return;
     };
 
-    // 1. Non-shared D3D11 NV12 4-slice array is rejected by from_d3d11_texture and imported via
+    // 1. Non-shared D3D11 NV12 texture is rejected by from_d3d11_texture and imported via
     //    D3d11FrameBridge with crop + automatic ProducerFence + independent on_release.
-    let non_shared_desc = D3D11_TEXTURE2D_DESC {
-        Width: 16,
-        Height: 16,
-        MipLevels: 1,
-        ArraySize: 4,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut non_shared: Option<ID3D11Texture2D> = None;
-    // SAFETY: valid descriptor and out-pointer on live D3D11 device.
-    unsafe {
-        d3d11
-            .device
-            .CreateTexture2D(&non_shared_desc, None, Some(&mut non_shared))
+    //    D3D11 requires `D3D11_BIND_DECODER` for `NV12` arrays (`ArraySize > 1`); adapters without
+    //    decoder binding support (such as WARP) fall back to a single-slice SRV texture.
+    let mut created_nv12 = None;
+    for (array_size, bind_flags) in [
+        (4u32, D3D11_BIND_DECODER.0 as u32),
+        (1u32, D3D11_BIND_SHADER_RESOURCE.0 as u32),
+    ] {
+        let non_shared_desc = D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: array_size,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind_flags,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: valid descriptor and out-pointer on live D3D11 device.
+        let res = unsafe { d3d11.device.CreateTexture2D(&non_shared_desc, None, Some(&mut tex)) };
+        if let (Ok(()), Some(tex)) = (res, tex) {
+            created_nv12 = Some((tex, array_size));
+            break;
+        }
     }
-    .expect("CreateTexture2D non-shared NV12 array");
-    let non_shared = non_shared.expect("non-shared texture");
+    let (non_shared, array_size) = created_nv12.expect("CreateTexture2D non-shared NV12");
     assert!(
         SharedTexture::from_d3d11_texture(&non_shared, 0)
             .unwrap_err()
@@ -642,7 +646,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             .import_slice_rect(
                 &d3d11_ctx,
                 &non_shared,
-                (seq % 4) as u32,
+                (seq % u64::from(array_size)) as u32,
                 [0, 0, 12, 12],
             )
             .unwrap()
@@ -808,6 +812,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
     );
 }
 
+#[cfg(feature = "dx12-backend")]
 #[test]
 fn import_decoded_tracks_combined_shader_resource_state() {
     use rune_gpu::win_com::{
@@ -836,7 +841,10 @@ fn import_decoded_tracks_combined_shader_resource_state() {
     let planes = Arc::new(DecodedPlanes {
         resource,
         size: [16, 16],
-        fences: Arc::new(VideoFences { ready, release }),
+        format: Format::Nv12Video,
+        crop: None,
+        fences: Some(Arc::new(VideoFences { ready, release })),
+        d3d12_sync: None,
         device: raw.as_raw() as usize,
     });
     let expected =
@@ -856,6 +864,7 @@ fn import_decoded_tracks_combined_shader_resource_state() {
         1,
         Format::Nv12Video,
         ColorInfo::default(),
+        None,
         Orient::default(),
     );
     let _ = render(
@@ -880,7 +889,7 @@ fn import_decoded_tracks_combined_shader_resource_state() {
         assert_eq!(raw_tex.committed_subresource_state(plane as u32), expected);
     }
     // SAFETY: plain read of the completed fence value after draining past `release_decoded`.
-    let completed = unsafe { planes.fences.release.GetCompletedValue() };
+    let completed = unsafe { planes.fences.as_ref().unwrap().release.GetCompletedValue() };
     assert_ne!(
         completed,
         u64::MAX,
@@ -890,4 +899,47 @@ fn import_decoded_tracks_combined_shader_resource_state() {
         completed >= 1,
         "expected release fence >= 1, got {completed}"
     );
+}
+
+#[test]
+fn from_raw_nt_handle_preserves_caller_handle_on_error() {
+    use rune_win32::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    assert!(
+        // SAFETY: null is explicitly rejected without closing.
+        unsafe { SharedTexture::from_raw_nt_handle(std::ptr::null_mut(), 16, 16, Format::Bgra) }
+            .is_err()
+    );
+    assert!(
+        // SAFETY: INVALID_HANDLE_VALUE is explicitly rejected without closing.
+        unsafe {
+            SharedTexture::from_raw_nt_handle(
+                std::ptr::without_provenance_mut((-1_isize) as usize),
+                16,
+                16,
+                Format::Bgra,
+            )
+        }
+        .is_err()
+    );
+
+    // SAFETY: creates a live unnamed Win32 event handle uniquely owned by this test.
+    let raw_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    assert!(!raw_ev.is_null(), "CreateEventW returned null");
+
+    for cpu_only in [Format::Rgbx, Format::Bgrx] {
+        // SAFETY: `raw_ev` is a live uniquely owned Win32 handle; `Err` must leave it open.
+        let err = unsafe { SharedTexture::from_raw_nt_handle(raw_ev, 16, 16, cpu_only) }.unwrap_err();
+        assert!(err.contains("CPU ByteFrame"), "{cpu_only:?}: {err}");
+    }
+    // SAFETY: `raw_ev` is still a live uniquely owned Win32 handle; `Err` must leave it open.
+    assert!(unsafe { SharedTexture::from_raw_nt_handle(raw_ev, 0, 16, Format::Bgra) }.is_err());
+    // SAFETY: `raw_ev` is still a live uniquely owned Win32 handle; `Err` must leave it open.
+    assert!(unsafe { SharedTexture::from_raw_nt_handle(raw_ev, 15, 16, Format::Nv12Video) }.is_err());
+
+    // Proves `from_raw_nt_handle` did not close `raw_ev` on any of the `Err` paths above.
+    // SAFETY: `raw_ev` remains live and uniquely owned by this test until `CloseHandle` below.
+    assert_ne!(unsafe { SetEvent(raw_ev) }, 0, "handle must remain open after Err returns");
+    // SAFETY: closes the still-owned event handle once.
+    assert_ne!(unsafe { CloseHandle(raw_ev) }, 0, "caller CloseHandle must succeed once");
 }

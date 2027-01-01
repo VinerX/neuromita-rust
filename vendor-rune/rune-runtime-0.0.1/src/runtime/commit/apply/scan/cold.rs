@@ -63,6 +63,7 @@ pub(super) fn reset_hidden_scroll_cold(e: &mut ScrollState) {
     e.fold_range = None;
     e.halt();
     e.spring = None;
+    e.tween = [None, None];
     e.x.motion = XMotion::Rest;
     e.clear_fling_axis(0);
     e.clear_fling_axis(1);
@@ -376,7 +377,7 @@ pub(super) fn node_lists_mask(n: &Node) -> u16 {
         }
     }
     if let Some(h) = n.handlers.get() {
-        if h.on_layout.is_some() { mask |= 1 << 1; }
+        if h.on_layout.is_some() || h.rare_get().is_some_and(|r| r.on_layout_bounds.is_some()) { mask |= 1 << 1; }
         if h.on_screen_layout.is_some() { mask |= 1 << 2; }
         if h.on_drawn_layout.is_some() { mask |= 1 << 3; }
         if h.drawn_rect.is_some() { mask |= 1 << 10; }
@@ -389,7 +390,7 @@ pub(super) fn node_lists_mask(n: &Node) -> u16 {
             mask |= 1 << 5;
         }
         if h.on_scroll_offset.is_some() { mask |= 1 << 6; }
-        if h.on_scroll_offset_tx.is_some() { mask |= 1 << 14; }
+        if h.on_scroll_offset_tx.is_some() || h.on_scroll_end.is_some() || h.on_scroll_end_tx.is_some() { mask |= 1 << 14; }
         if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some() {
             mask |= 1 << 7;
         }

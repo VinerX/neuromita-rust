@@ -142,6 +142,7 @@ impl HostedWindow {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         rune_host::app::headless_run::note_headless_runtime();
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((size.0, size.1, scale)));
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
             let (spec, state, shared, mut runtime) = app
@@ -289,6 +290,7 @@ impl HostedWindow {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_auth_sessions();
         self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
@@ -306,6 +308,7 @@ impl HostedWindow {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_auth_sessions();
             self.app.cancel_user_presence();
             self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             self.app.drop_compositor();
@@ -382,6 +385,7 @@ impl HostedWindow {
         for event in queued {
             match event {
                 WakeEvent::Window(_, req) => self.request(req, &mut changes, quitting),
+                WakeEvent::FullScreen(_, _) => {}
                 WakeEvent::Place(_, place) => {
                     if is_capture {
                         changes.place = Some(*place);
@@ -455,7 +459,9 @@ impl HostedWindow {
                     self.app.cancel_popups();
                     self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
                     self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+                    self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
                     self.app.rt_mut().refuse_user_presence();
+                    self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
                 }
                 if self.app.rt().shell_request.is_none()
                     && !self.app.rt().has_quit_consent()

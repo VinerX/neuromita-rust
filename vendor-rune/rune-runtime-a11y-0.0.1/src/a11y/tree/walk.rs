@@ -20,6 +20,7 @@ use crate::runtime::semantic::SemanticView;
 #[doc(hidden)] pub fn own_content_print(n: &Node) -> u64 {
     if n.a11y.hidden
         || n.hidden()
+        || n.inert()
         || n.role() == "list-marker"
         || n.vis.opacity <= 0.01
         || n.is_secure()
@@ -156,7 +157,8 @@ fn repeats_control(
                 && t.cold.links.is_empty()
                 && !named_icon
                 && (name.contains(words)
-                    || (resolved_role == Role::Label
+                    || (!view.labelled_buttons_keep_text()
+                        && resolved_role == Role::Label
                         && matches!(slot.role, Role::Button | Role::DefaultButton)
                         && node::acc_author_name(view.node(c), |k| {
                             rels.keyed(view, c, k).map(|j| node::words(view, j))
@@ -225,6 +227,7 @@ fn control_words(
     if !w.flags.has(WalkFlags::GONE)
         && (n.a11y.hidden
             || n.hidden()
+            || n.inert()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)

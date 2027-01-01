@@ -190,6 +190,11 @@ impl OverlayCore {
                 let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
                 live.compositor_pace.on_display_changed(hz, monitor);
             }
+            if (app.rt().window_scale() - scale).abs() > f32::EPSILON {
+                app.rt_mut().set_viewport(self.at.size, scale);
+                self.publish_screen_transform(app.rt());
+                self.dirty = true;
+            }
             return;
         }
         live.scale = scale;
@@ -494,11 +499,13 @@ impl OverlayCore {
         } else {
             self.surface.park(Backing::Window(window));
         }
+        self.sync_raw_handles();
     }
 
     /// Drops the surface and every native owner of its window; the next show makes new ones.
     #[doc(hidden)] pub fn release(&mut self) {
         self.assert_no_live_frame_texture();
+        self.clear_raw_handles();
         self.cancel_pending_layer();
         // The surface must disappear before returning the adopted view or removing subclasses.
         // Keep winit's Window alive until after those native owners have unwound, too.
@@ -518,6 +525,8 @@ impl OverlayCore {
                     wayland_backdrop,
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_present,
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    native_views,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                     materials,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -528,7 +537,7 @@ impl OverlayCore {
                 drop(materials);
                 // Destroy per-surface Wayland proxies strictly before `backing`'s `wl_surface`.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                drop((wayland_present, wayland_backdrop));
+                drop((native_views, wayland_present, wayland_backdrop));
                 drop(alpha);
                 drop(surface);
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -538,6 +547,11 @@ impl OverlayCore {
             Some(SurfaceEffect::Parked(backing)) => Some(backing),
             None => None,
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let window = backing.as_ref().and_then(Backing::window).map(std::sync::Arc::as_ref);
+            self.drop_target.clear(window);
+        }
         #[cfg(target_os = "macos")]
         self.panel.take();
         #[cfg(target_os = "windows")]
@@ -556,6 +570,7 @@ impl OverlayCore {
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.staged_layer_deadline = None;
         self.position_owner.step(input::PositionEvent::WindowReleased);
+        self.pending_scale = None;
         self.clear_screen_transform();
         crate::sync::lock_unpoisoned(&self.shared.native).0 = None;
     }

@@ -16,14 +16,23 @@ use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 use rune_win32::Win32::System::Variant::VT_UI8;
 use rune_win32::core::PCWSTR;
 
+mod audio_tracks;
 mod error;
+mod foreign;
+
+mod video_streams;
+
+pub(super) use audio_tracks::{list_audio_tracks, list_audio_tracks_raw, select_audio_stream};
+pub(super) use video_streams::{list_video_streams, list_video_streams_raw};
 mod format;
 mod reader_state;
 
 pub(super) use error::no_decoder;
+pub(super) use foreign::{open_audio, open_audio_with_cancel};
 use error::{mf_message, open_error};
-use format::rotation;
-pub(super) use format::{Picture, Sound};
+#[cfg(test)]
+pub(super) use format::is_ten_bit_native_profile;
+pub(super) use format::{Picture, Sound, sample_bytes};
 pub(super) use reader_state::{ReaderEvent, ReaderState, SeekAction, step_reader};
 
 /// `MF_VERSION`: `MF_SDK_VERSION << 16 | MF_API_VERSION`.
@@ -186,6 +195,10 @@ impl Library {
     /// and wildcard handler sniffing), or a remote URL whose first bytes say what it holds.
     /// It needs no GPU, so it runs while the decoders' device comes up.
     pub(super) fn resolve(&self, target: &Target) -> Result<IMFMediaSource, String> {
+        self.resolve_with_cancel(target, crate::video::ReadCancel::new())
+    }
+
+    pub(super) fn resolve_with_cancel(&self, target: &Target, cancel: crate::video::ReadCancel) -> Result<IMFMediaSource, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`; then a blocking resolve into an owned `IMFMediaSource`.
         unsafe {
@@ -208,7 +221,7 @@ impl Library {
                     resolver.CreateObjectFromByteStream(&stream, hint.as_ptr(), flags, None, &mut kind, &mut object).map_err(open_error)?;
                 }
                 Target::Stream { stream, ext } => {
-                    let byte_stream = super::stream::ByteStreamCom::create(stream.clone());
+                    let byte_stream = super::stream::ByteStreamCom::create_with_cancel(stream.clone(), cancel);
                     // The same extension-matched, read-only, plugin-free resolution as a local
                     // file, but from the in-memory byte stream instead of the filesystem.
                     let flags = (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_READ | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS).0 as u32;
@@ -235,6 +248,28 @@ impl Library {
     }
 }
 
+/// Shuts down an owned `IMFMediaSource` if dropped before ownership moves into [`open`].
+pub(super) struct SourceGuard(Option<IMFMediaSource>);
+
+impl SourceGuard {
+    pub(super) fn new(source: IMFMediaSource) -> Self {
+        Self(Some(source))
+    }
+
+    pub(super) fn take(mut self) -> Result<IMFMediaSource, String> {
+        self.0.take().ok_or_else(|| "missing media source".into())
+    }
+}
+
+impl Drop for SourceGuard {
+    fn drop(&mut self) {
+        if let Some(source) = self.0.take() {
+            // SAFETY: `source` is uniquely owned by this guard and was not transferred to `open`.
+            unsafe { source.Shutdown() }.ok();
+        }
+    }
+}
+
 /// Owns an `IMFMediaSource` and its active `IMFSourceReader`, disconnected on reader release
 /// (`MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN`) so software video seeks can replace
 /// the reader on the same open media source without reopening files or network streams.
@@ -246,10 +281,27 @@ pub(super) struct Reader {
     manager: Option<IMFDXGIDeviceManager>,
     video: Option<u32>,
     audio: Option<u32>,
+    p010: bool,
+    d3d12: bool,
     state: ReaderState,
+    /// Decoded temporary WAV backing `source` for foreign audio (`ogg-audio`). Declared after
+    /// `reader` and `source` so `Reader::drop` shuts down and releases both COM objects before
+    /// `Wav::drop` unlinks the file and its private directory.
+    #[cfg(feature = "ogg-audio")]
+    _decoded: Option<crate::video::foreign::Wav>,
 }
 
 impl Reader {
+    #[cfg(feature = "ogg-audio")]
+    fn keep_decoded(&mut self, wav: crate::video::foreign::Wav) {
+        self._decoded = Some(wav);
+    }
+
+    #[cfg(all(test, feature = "ogg-audio"))]
+    fn decoded_path(&self) -> Option<&std::path::Path> {
+        self._decoded.as_ref().map(crate::video::foreign::Wav::path)
+    }
+
     /// Marks this reader as backed by a DXVA hardware video decoder so subsequent seeks stay
     /// in place without recreating the hardware decoder session.
     pub(super) fn confirm_hardware(&mut self) {
@@ -265,7 +317,7 @@ impl Reader {
         // Release the old reader (and its `msmpeg2vdec.dll` instance) before creating a new one.
         self.reader = None;
         let decode = self.manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-        let reader = build_reader(self.lib, &self.source, decode, self.video, self.audio)?;
+        let reader = build_reader(self.lib, &self.source, decode, self.video, self.audio, self.p010)?;
         self.reader = Some(reader);
         Ok(())
     }
@@ -273,7 +325,10 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.reader = None;
+        if let Some(reader) = self.reader.take() && self.d3d12 {
+            // SAFETY: `reader` is live and uniquely owned; flush drains queued D3D12 decoder work.
+            unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) }.ok();
+        }
         // SAFETY: `MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN` kept `source` alive
         // across reader releases; now that no reader holds it, shut it down cleanly.
         unsafe { self.source.Shutdown() }.ok();
@@ -324,6 +379,7 @@ fn build_reader(
     decode: Decode<'_>,
     video: Option<u32>,
     audio: Option<u32>,
+    allow_p010: bool,
 ) -> Result<IMFSourceReader, String> {
     let reader = create_raw_reader(lib, source, decode)?;
     // SAFETY: stream selection and type negotiation on the fresh reader this thread owns.
@@ -331,10 +387,7 @@ fn build_reader(
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
         if let Some(index) = video {
             reader.SetStreamSelection(index, true).map_err(mf_message)?;
-            let wanted = lib.media_type()?;
-            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
-            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
-            reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
+            let _ = format::configure_video_type(lib, &reader, index, || allow_p010)?;
             cap_decoder_threads(&reader, index);
         }
         if let Some(index) = audio {
@@ -345,61 +398,77 @@ fn build_reader(
 }
 
 /// Reads `source` and sets up the streams `kind` plays: for video the first video stream as
-/// NV12 and, when `audio`, the first audio stream as float; for audio only the audio stream.
-/// Takes ownership of `source` and shuts it down when the returned `Reader` drops (or on error).
+/// P010 (for 10-bit/HDR sources when supported) or NV12, and when `audio`, the first audio stream
+/// as float; for audio only the audio stream. Takes ownership of `source` and shuts it down when
+/// the returned `Reader` drops (or on error).
 pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode<'_>, audio: bool) -> Result<Opened, String> {
-    let manager = match decode {
-        Decode::Gpu(m) => Some(m.clone()),
-        Decode::Cpu => None,
-    };
-    struct Setup {
-        raw: IMFSourceReader,
-        video: Option<u32>,
-        picture: Option<Picture>,
-        audio: Option<u32>,
-        sound: Option<Sound>,
-        has_sound: bool,
-        duration: f64,
-    }
-    let setup = (|| -> Result<Setup, String> {
-        let reader = create_raw_reader(lib, &source, decode)?;
-        // SAFETY: stream selection and type negotiation on the reader this thread made.
-        unsafe {
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
-            let (video, audio_index) = streams(&reader);
-            let (video, picture) = match video.filter(|_| kind == Kind::Video) {
-                Some(index) => {
-                    reader.SetStreamSelection(index, true).map_err(mf_message)?;
-                    let wanted = lib.media_type()?;
-                    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
-                    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
-                    reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
-                    cap_decoder_threads(&reader, index);
-                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(mf_message)?)?))
+    open_with_p010(lib, source, kind, decode, audio, || true)
+}
+
+struct Setup {
+    raw: IMFSourceReader,
+    video: Option<u32>,
+    picture: Option<Picture>,
+    p010: bool,
+    audio: Option<u32>,
+    sound: Option<Sound>,
+    has_sound: bool,
+    duration: f64,
+}
+
+fn setup_reader(
+    lib: &Library,
+    source: &IMFMediaSource,
+    kind: Kind,
+    decode: Decode<'_>,
+    audio: bool,
+    allow_p010: impl FnOnce() -> bool,
+) -> Result<Setup, String> {
+    let reader = create_raw_reader(lib, source, decode)?;
+    // SAFETY: stream selection and type negotiation on the reader this thread made.
+    unsafe {
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
+        let (video, audio_index) = streams(&reader);
+        let (video, picture, p010) = match video.filter(|_| kind == Kind::Video) {
+            Some(index) => {
+                reader.SetStreamSelection(index, true).map_err(mf_message)?;
+                let p010 = format::configure_video_type(lib, &reader, index, allow_p010)?;
+                cap_decoder_threads(&reader, index);
+                let native = reader.GetNativeMediaType(index, 0).ok();
+                let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
+                let pic = format::picture_with_native(&current, native.as_ref())?;
+                (Some(index), Some(pic), p010)
+            }
+            None if kind == Kind::Video => return Err("no playable video track".into()),
+            None => (None, None, false),
+        };
+        let mut has_sound = audio_index.is_some();
+        let (audio, sound) = match audio_index.filter(|_| audio || kind == Kind::Audio) {
+            Some(index) => match sound(lib, &reader, index) {
+                Ok(sound) => (Some(index), Some(sound)),
+                Err(e) if kind == Kind::Audio => return Err(e),
+                Err(_) => {
+                    has_sound = false;
+                    (None, None)
                 }
-                None if kind == Kind::Video => return Err("no playable video track".into()),
-                None => (None, None),
-            };
-            let mut has_sound = audio_index.is_some();
-            let (audio, sound) = match audio_index.filter(|_| audio || kind == Kind::Audio) {
-                Some(index) => match sound(lib, &reader, index) {
-                    Ok(sound) => (Some(index), Some(sound)),
-                    Err(e) if kind == Kind::Audio => return Err(e),
-                    Err(_) => {
-                        has_sound = false;
-                        (None, None)
-                    }
-                },
-                None if kind == Kind::Audio => return Err("no playable audio track".into()),
-                None => (None, None),
-            };
-            let duration = duration(&reader);
-            Ok(Setup { raw: reader, video, picture, audio, sound, has_sound, duration })
-        }
-    })();
+            },
+            None if kind == Kind::Audio => return Err("no playable audio track".into()),
+            None => (None, None),
+        };
+        let duration = duration(&reader);
+        Ok(Setup { raw: reader, video, picture, p010, audio, sound, has_sound, duration })
+    }
+}
+
+fn finish_open(lib: &'static Library, source: IMFMediaSource, manager: Option<IMFDXGIDeviceManager>, d3d12: bool, setup: Result<Setup, String>) -> Result<Opened, String> {
     match setup {
-        Ok(Setup { raw, video, picture, audio, sound, has_sound, duration }) => {
-            let reader = Reader { lib, reader: Some(raw), source, manager, video, audio, state: ReaderState::Fresh };
+        Ok(Setup { raw, video, picture, p010, audio, sound, has_sound, duration }) => {
+            let reader = Reader {
+                lib, reader: Some(raw), source, manager, video, audio, p010, d3d12,
+                state: ReaderState::Fresh,
+                #[cfg(feature = "ogg-audio")]
+                _decoded: None,
+            };
             Ok(Opened { reader, video, picture, audio, sound, has_sound, duration })
         }
         Err(e) => {
@@ -408,6 +477,52 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
             Err(e)
         }
     }
+}
+
+/// Like [`open`], consulting `allow_p010` lazily only when the native video stream requests
+/// 10-bit/HDR `MFVideoFormat_P010` output.
+pub(super) fn open_with_p010(
+    lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode<'_>, audio: bool,
+    allow_p010: impl FnOnce() -> bool,
+) -> Result<Opened, String> {
+    let manager = match decode { Decode::Gpu(m) => Some(m.clone()), Decode::Cpu => None };
+    let setup = setup_reader(lib, &source, kind, decode, audio, allow_p010);
+    finish_open(lib, source, manager, false, setup)
+}
+
+/// Tries opening `source` on a Windows 11+ D3D12 `IMFDXGIDeviceManager` first, keeping it only
+/// when `require_aware` is `false` or the selected video decoder MFT advertises
+/// `MF_SA_D3D12_AWARE`; otherwise disconnects and falls back to `d3d11_mgr` on the same open
+/// `IMFMediaSource`. Returns `(opened, is_d3d12)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_gpu_prefer_d3d12(
+    lib: &'static Library, source: IMFMediaSource, kind: Kind,
+    d3d12_mgr: Option<&IMFDXGIDeviceManager>, d3d11_mgr: &IMFDXGIDeviceManager,
+    require_aware: bool, audio: bool, mut allow_p010: impl FnMut() -> bool,
+) -> Result<(Opened, bool), String> {
+    if let Some(d12) = d3d12_mgr
+        && let Ok(s) = setup_reader(lib, &source, kind, Decode::Gpu(d12), audio, &mut allow_p010)
+        // SAFETY: `s.raw` is a live reader owned by this thread.
+        && (!require_aware || s.video.is_some_and(|idx| unsafe { format::raw_is_d3d12_aware(&s.raw, idx) }))
+    {
+        return finish_open(lib, source, Some(d12.clone()), true, Ok(s)).map(|o| (o, true));
+    }
+    let setup = setup_reader(lib, &source, kind, Decode::Gpu(d3d11_mgr), audio, allow_p010);
+    finish_open(lib, source, Some(d3d11_mgr.clone()), false, setup).map(|o| (o, false))
+}
+
+/// Rebuilds `reader` on a D3D11 `manager` using the same open `IMFMediaSource`, returning the
+/// refreshed video picture metadata if present.
+pub(super) fn switch_manager(reader: &mut Reader, manager: IMFDXGIDeviceManager) -> Result<Option<Picture>, String> {
+    if let Some(old) = reader.reader.take() && reader.d3d12 {
+        // SAFETY: `old` is live and uniquely owned; flush before releasing the D3D12 reader.
+        unsafe { old.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) }.ok();
+    }
+    reader.d3d12 = false;
+    reader.manager = Some(manager);
+    reader.state = ReaderState::Fresh;
+    reader.rebuild()?;
+    reader.video.map(|i| current_picture(reader, i)).transpose()
 }
 
 /// Caps the video decoder MFT's internal worker threads before streaming starts.
@@ -527,42 +642,21 @@ pub(super) fn deselect_stream(reader: &mut Reader, index: u32) {
     }
 }
 
-/// Facts about the decoded picture from the reader's NV12 type.
+/// Facts about the decoded picture from a single media type.
 pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
-    // SAFETY: attribute reads on a live media type.
+    // SAFETY: caller guarantees `t` is a live `IMFMediaType`.
+    unsafe { format::picture_with_native(t, None) }
+}
+
+/// Re-reads the current video picture metadata for stream `index`, inheriting missing color/HDR
+/// attributes from the stream's native media type.
+pub(super) fn current_picture(reader: &Reader, index: u32) -> Result<Picture, String> {
+    let raw = reader.reader.as_ref().ok_or("no active source reader")?;
+    // SAFETY: `raw` is live and owned by this thread.
     unsafe {
-        let size = t.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| "video track has no size".to_string())?;
-        let coded = ((size >> 32) as u32, size as u32);
-        super::machine::validate_mf_coded_size(coded)?;
-        let mut area = MFVideoArea::default();
-        let bytes = std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>());
-        let crop = match t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) {
-            Ok(()) => super::machine::clamp_aperture(coded, area.OffsetX.value, area.OffsetY.value, area.Area.cx, area.Area.cy),
-            Err(_) => (0, 0, coded.0 & !1, coded.1 & !1),
-        };
-        const _: () = {
-            assert!(MFNominalRange_0_255.0 == 1);
-            assert!(MFVideoTransferMatrix_BT709.0 == 1);
-            assert!(MFVideoTransferMatrix_BT601.0 == 2);
-        };
-        let (format, color) = super::machine::mf_picture_color(
-            t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok(),
-            t.GetUINT32(&MF_MT_YUV_MATRIX).ok().map(|m| m as i32),
-            crop.3,
-        );
-        let width = super::machine::par_display_width(crop.2, t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok());
-        let orient = rotation(t.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0));
-        let natural = orient.upright([width, crop.3]);
-        let rate = t.GetUINT64(&MF_MT_FRAME_RATE).ok().map(|r| ((r >> 32) as f64, (r as u32) as f64)).filter(|(n, d)| *n > 0.0 && *d > 0.0);
-        Ok(Picture {
-            coded,
-            crop,
-            natural: (natural[0], natural[1]),
-            format,
-            color,
-            orient,
-            frame_duration: rate.map(|(n, d)| d / n),
-        })
+        let native = raw.GetNativeMediaType(index, 0).ok();
+        let current = raw.GetCurrentMediaType(index).map_err(mf_message)?;
+        format::picture_with_native(&current, native.as_ref())
     }
 }
 
@@ -637,8 +731,9 @@ impl Drop for MfBufferLockGuard<'_> {
     }
 }
 
-/// A system-memory NV12 sample as packed planes of `picture.crop`'s size.
+/// A system-memory NV12 or P010 sample as packed planes of `picture.crop`'s size.
 pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFrame, String> {
+    let bpc = sample_bytes(picture.format).ok_or("unsupported decoded video format")?;
     // SAFETY: the buffer is locked for the copy, bounds-checked against `avail`, and unlocked
     // unconditionally by `MfBufferLockGuard` on return or unwind.
     unsafe {
@@ -651,7 +746,7 @@ pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFr
             }
             _ => {
                 buffer.Lock(&mut base, None, Some(&mut len)).map_err(mf_message)?;
-                pitch = i32::try_from(picture.coded.0).unwrap_or(0);
+                pitch = i32::try_from((picture.coded.0 as usize).saturating_mul(bpc)).unwrap_or(0);
                 MfBufferLockGuard::OneD(&buffer)
             }
         };
@@ -662,27 +757,28 @@ pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFr
         };
         let Some(rows) = avail
             .filter(|_| !base.is_null())
-            .and_then(|a| super::machine::nv12_luma_rows(pitch, a, picture.coded.1, picture.crop))
+            .and_then(|a| super::machine::biplanar_luma_rows(pitch, a, picture.coded.1, picture.crop, bpc))
         else {
-            return Err("decoded NV12 buffer is smaller than picture".into());
+            return Err("decoded video buffer is smaller than picture".into());
         };
         let (pitch, (x, y, w, h)) = (
             pitch as usize,
             (picture.crop.0 as usize, picture.crop.1 as usize, picture.crop.2 as usize, picture.crop.3 as usize),
         );
-        let alloc_err = || "decoded NV12 frame allocation failed".to_string();
-        let luma_len = w.checked_mul(h).ok_or_else(alloc_err)?;
+        let (x_bytes, w_bytes) = (x * bpc, w * bpc);
+        let alloc_err = || "decoded video frame allocation failed".to_string();
+        let luma_len = w_bytes.checked_mul(h).ok_or_else(alloc_err)?;
         let chroma_len = luma_len / 2;
         let mut luma = Vec::new();
         luma.try_reserve_exact(luma_len).map_err(|_| alloc_err())?;
         let mut chroma = Vec::new();
         chroma.try_reserve_exact(chroma_len).map_err(|_| alloc_err())?;
         for row in y..y + h {
-            luma.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch + x), w));
+            luma.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch + x_bytes), w_bytes));
         }
         let uv = base.add(rows * pitch);
         for row in y / 2..(y + h) / 2 {
-            chroma.extend_from_slice(std::slice::from_raw_parts(uv.add(row * pitch + x), w));
+            chroma.extend_from_slice(std::slice::from_raw_parts(uv.add(row * pitch + x_bytes), w_bytes));
         }
         drop(lock);
         Ok(ByteFrame { width: w as u32, height: h as u32, format: picture.format, color: picture.color, planes: [luma, chroma] })

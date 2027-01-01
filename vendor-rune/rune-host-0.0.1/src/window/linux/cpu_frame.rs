@@ -86,7 +86,58 @@ impl RetiredCpu {
     }
 }
 
-#[doc(hidden)] pub use crate::window::cpu_first::opens_on_cpu;
+/// Whether a Linux window opens on the CPU renderer.
+///
+/// Opaque windows follow [`crate::window::CpuFirst::opens_on_cpu_with_pool`]. On Wayland, visible
+/// transparent windows also open on the CPU (with `wl_shm` `ARGB8888` buffers) under
+/// [`crate::window::CpuFirst::Auto`] or [`crate::window::CpuFirst::Gpu`] with
+/// [`crate::gpu::fallback::Policy::Automatic`], then hand over to the GPU once ready.
+/// `CpuFirst::Off`, `CpuFirst::Only`, a pinned `WGPU_ADAPTER_NAME`, and X11 transparent windows
+/// keep the GPU-first path (with `transparent_gpu_fallback` on pre-swapchain failure).
+#[doc(hidden)]
+pub const fn opens_on_cpu_with_pool(
+    mode: crate::window::CpuFirst,
+    policy: crate::gpu::fallback::Policy,
+    wayland: bool,
+    transparent: bool,
+    has_gpu: bool,
+    pool_gpu: Option<rune_gpu::DeviceType>,
+) -> bool {
+    let allow_transparent = wayland
+        && matches!(mode, crate::window::CpuFirst::Auto | crate::window::CpuFirst::Gpu)
+        && matches!(policy, crate::gpu::fallback::Policy::Automatic);
+    mode.opens_on_cpu_with_pool(policy, transparent && !allow_transparent, has_gpu, pool_gpu)
+}
+
+/// Whether `host` opens on the CPU renderer on Linux.
+#[doc(hidden)]
+pub fn opens_on_cpu(host: &Host) -> bool {
+    let mode = host.effective_cpu_first();
+    if host.first_present.bypasses_cpu_first(mode, true) {
+        return false;
+    }
+    let pool_gpu = host
+        .gpu_pool
+        .borrow()
+        .upgrade()
+        .filter(|gpu| !gpu.is_lost())
+        .map(|gpu| gpu.adapter.get_info());
+    let ty = pool_gpu.as_ref().map(|info| {
+        if crate::gpu::pick::is_auto_deferred_info(info) {
+            rune_gpu::DeviceType::Cpu
+        } else {
+            info.device_type
+        }
+    });
+    opens_on_cpu_with_pool(
+        mode,
+        crate::gpu::pick::env_policy(),
+        host.wayland,
+        host.options.transparent,
+        host.gpu.is_some() || host.has_parked_gpu() || host.initial_gpu.is_some(),
+        ty,
+    )
+}
 
 /// Creation flags forwarded from `Host::try_create` / `Host::create_gpu` into Linux CPU open.
 #[derive(Clone, Copy)]
@@ -104,7 +155,7 @@ impl RetiredCpu {
 );
 
 impl Host {
-    /// The rest of `try_create` for an opaque window that opens on the CPU: no GPU, no surface. A
+    /// The rest of `try_create` for a window that opens on the CPU: no GPU, no surface. A
     /// Wayland window comes on screen with its first frame (it has no buffer, and so isn't
     /// shown, before). `Err` gives the window back when the display takes no CPU frames, for
     /// `try_create` to open it on the GPU.
@@ -249,6 +300,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         // The display threw away what the window showed and asks for it again: the window is in
         // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
         // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
+        let cpu_has_alpha = cpu.frames.has_alpha();
         let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
         let backing_mismatch = cpu.frames.painted_size() != Some(size)
             || !cpu.painter.has_retained_size(size)
@@ -258,7 +310,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
+        let under_state = l.native.wayland_under_alpha;
         let meter_paced = l.paced_for_stats();
+        let suppress = !host.wayland || !cpu_has_alpha || under_state.is_unsupported();
+        host.app.rt_mut().paint.set_suppress_under_punch(suppress);
         state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 
@@ -293,6 +348,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             cpu.frames.forget();
         }
         let Cpu { frames, painter, needs_gpu_log, .. } = &mut *cpu;
+        let has_alpha = frames.has_alpha();
         let opts = CpuPaintOpts { size, dt: state.dt, update_ms: state.update_ms, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
             frames, painter, &mut *host.app, &host.frame_capture, opts,
@@ -324,6 +380,14 @@ impl CpuFrameBackend for LinuxCpuFrame {
                 }
                 if !kept { state.owed = true; }
                 if radius > 0. { plan.clear_scroll_blit(); }
+                if host.wayland
+                    && !has_alpha
+                    && !gpu_failed
+                    && !matches!(mode, crate::window::CpuFirst::Only)
+                    && !host.app.rt().native_views().is_empty()
+                {
+                    host.start_gpu_probe_hardware_only(first_frame_ready);
+                }
                 RenderPrep::Ready(Some(plan))
             }
             Err(None) => {
@@ -373,6 +437,26 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let visible = host.life.shown() && !l.minimized();
         {
             let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
+            if host.wayland && !host.options.transparent && !l.is_panel() {
+                use crate::window::surface::under_alpha::{
+                    WaylandUnderAlphaEffect, WaylandUnderAlphaEvent, draws_need_under_alpha,
+                };
+                let needed = draws_need_under_alpha(nv_draws);
+                let cpu_alpha = l.native.mode.cpu().is_some_and(|c| c.frames.has_alpha());
+                if cpu_alpha {
+                    for eff in l.native.wayland_under_alpha.step(WaylandUnderAlphaEvent::Observe {
+                        needed,
+                        alpha_is_opaque: false,
+                        client_frame: true,
+                    }) {
+                        match eff {
+                            WaylandUnderAlphaEffect::Enable { .. } => l.window.set_transparent(true),
+                            WaylandUnderAlphaEffect::Restore { .. } => l.window.set_transparent(false),
+                        }
+                        state.owed = true;
+                    }
+                }
+            }
             l.native.native_views.sync(&l.window, nv_draws, nv_scale);
         }
         let Some(cpu) = l.native.mode.cpu() else { return false };
@@ -390,6 +474,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let armed = owed || !plan.is_empty();
         if armed { l.window.pre_present_notify(); }
         let sent = cpu.frames.present(put);
+        if sent { l.native.native_views.after_present(); }
         if armed && !sent { l.window.cancel_present_notify(); l.window.request_redraw(); }
         state.presented = sent && visible;
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

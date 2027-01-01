@@ -308,6 +308,7 @@ fn clear_subresources_accumulates_passes_across_calls_and_flushes_held_on_rotate
         MetalTexture::new(
             &shared,
             Features::empty(),
+            &crate::types::Limits::default(),
             &crate::TextureDescriptor {
                 label: Some(label),
                 size: Extent3d {
@@ -494,7 +495,11 @@ fn chunk_pacing_retires_all_serials_in_fifo_order_without_running_callbacks_mid_
     }
 
     for (_, cb) in shared.pending_cbs() {
-        cb.wait_until_completed();
+        #[allow(unsafe_code)]
+        // SAFETY: `pending_cbs` returns committed command buffers from `st.retire`.
+        unsafe {
+            cb.wait_until_completed();
+        }
     }
     for expected in seed_serial..=submitted.index {
         assert_eq!(

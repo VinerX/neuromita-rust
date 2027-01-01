@@ -380,6 +380,28 @@ fn lone_alt_tap_physical_and_logical_activates_and_dismisses_returning_focus() {
     tap_alt_physical(&mut rt);
     assert_eq!(focused_key(&rt), None);
     assert!(!rt.keyboard_cues());
+
+    // Host-path Windows WM_SYSKEYUP at rest: Modifiers(none) arrives via `physical_observation`
+    // before the physical AltLeft release and must still focus the first menu trigger (#13776).
+    let alt = Mods { alt: true, ..Mods::default() };
+    let none = Mods::default();
+    let alt_key = |mods, pressed| PhysicalInput::Key {
+        key: Code::AltLeft,
+        mods,
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: none,
+    };
+    let _ = rt.physical_observation(PhysicalInput::Modifiers(alt));
+    let _ = rt.physical_with_fallback(alt_key(alt, true), None);
+    settle(&mut rt);
+    assert!(rt.keyboard_cues());
+    assert!(rt.physical_observation(PhysicalInput::Modifiers(none)));
+    let _ = rt.physical_with_fallback(alt_key(none, false), None);
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    assert!(rt.keyboard_cues());
 }
 
 #[test]
@@ -413,6 +435,49 @@ fn f10_activates_and_dismisses_while_shift_f10_stays_context_menu() {
     settle(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("ctx-target"));
     assert!(!rt.keyboard_cues());
+}
+
+#[test]
+fn menubar_escape_restores_saved_focus_after_window_blur_and_focus_lost() {
+    let mut rt = make_rt(Some(true));
+    rt.window_focus(true);
+    rt.update(|_, tx| tx.focus("editor", true));
+    settle(&mut rt);
+
+    // F10 moves focus to the menubar; losing and regaining window focus clears cues but keeps
+    // the saved return target so Escape returns to `editor` (#11685).
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    rt.window_focus(false);
+    settle(&mut rt);
+    assert!(!rt.keyboard_cues());
+    rt.window_focus(true);
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+
+    // Same across PhysicalInput::FocusLost.
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    rt.physical_input(PhysicalInput::FocusLost);
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+
+    // Leaving the bar for another control clears the old saved target.
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods::default() });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("other-btn", true));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("file-button", true));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("editor"));
 }
 
 #[test]
@@ -772,4 +837,136 @@ fn popup_menu_fallback_forwards_item_and_submenu_access_keys_and_el_stays_192_by
     rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
     settle(&mut rt);
     assert_eq!(rt.state.picked, Some(Some("export".into())));
+}
+
+fn press_layout_key<S: 'static>(
+    rt: &mut Runtime<S>,
+    code: Code,
+    text: &str,
+    base: Option<char>,
+    mods: Mods,
+) {
+    for pressed in [true, false] {
+        rt.physical_input(PhysicalInput::Modifiers(mods));
+        let phys = PhysicalInput::Key {
+            key: code,
+            mods,
+            pressed,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        };
+        rt.physical_key_input(phys, KeyEvent { key: Key::Text(text.into()), mods }, base);
+    }
+    settle(rt);
+}
+
+#[test]
+fn non_latin_layouts_fall_back_to_physical_us_key_for_menu_mnemonics() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let shift = Mods { shift: true, ..Mods::default() };
+    let none = Mods::default();
+
+    // Greek and Russian layouts: unfocused Alt+F, open-menu duplicate cycling (S),
+    // Alt+E menu switching, armed closed-bar F, and shifted/plain open-menu activation (N).
+    for (f, e, s, n, n_up) in [('φ', 'ε', 'σ', 'ν', 'Ν'), ('а', 'у', 'ы', 'т', 'Т')] {
+        let mut rt = make_rt(Some(true));
+        press_layout_key(&mut rt, Code::KeyF, &f.to_string(), Some(f), alt);
+        assert_eq!(rt.state.open.as_deref(), Some("file"), "Alt+{f} should open File");
+
+        press_layout_key(&mut rt, Code::KeyS, &s.to_string(), Some(s), none);
+        assert_eq!(focused_key(&rt).as_deref(), Some("file-save"));
+        press_layout_key(&mut rt, Code::KeyS, &s.to_string(), Some(s), none);
+        assert_eq!(focused_key(&rt).as_deref(), Some("file-save-as"));
+        assert!(rt.state.picked.is_empty(), "duplicate {s} must cycle without activating");
+
+        press_layout_key(&mut rt, Code::KeyE, &e.to_string(), Some(e), alt);
+        assert_eq!(rt.state.open.as_deref(), Some("edit"), "Alt+{e} should switch to Edit");
+
+        tap_alt_physical(&mut rt);
+        assert_eq!(rt.state.open, None);
+        tap_alt_physical(&mut rt);
+        press_layout_key(&mut rt, Code::KeyF, &f.to_string(), Some(f), none);
+        assert_eq!(rt.state.open.as_deref(), Some("file"), "armed bar {f} should open File");
+
+        press_layout_key(&mut rt, Code::KeyN, &n_up.to_string(), Some(n), shift);
+        assert_eq!(rt.state.picked, ["new"], "Shift+{n_up} should activate New");
+        assert_eq!(rt.state.open, None);
+
+        // Focused TextEdit: Alt+<non-Latin F> opens File without inserting text, even with no base.
+        rt.update(|_, tx| tx.focus("editor", true));
+        settle(&mut rt);
+        press_layout_key(&mut rt, Code::KeyF, &f.to_string(), None, alt);
+        assert_eq!(rt.state.open.as_deref(), Some("file"));
+        assert_eq!(rt.state.editor.text, "");
+    }
+
+    // Multi-scalar all-non-Latin text (Devanagari conjunct) falls back; mixed ASCII does not.
+    let mut rt = make_rt(Some(true));
+    press_layout_key(&mut rt, Code::KeyF, "a\u{0301}", None, alt);
+    assert_eq!(rt.state.open, None);
+    press_layout_key(&mut rt, Code::KeyF, "\u{0915}\u{094d}\u{0937}", None, alt);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    press_layout_key(&mut rt, Code::KeyN, "\u{0915}\u{094d}\u{0937}", None, none);
+    assert_eq!(rt.state.picked, ["new"]);
+}
+
+#[test]
+fn mnemonic_fallback_preserves_latin_layouts_altgr_and_logical_non_latin_precedence() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+    let none = Mods::default();
+
+    // Dvorak (KeyF -> 'u', KeyE -> '.'), AZERTY (KeyW -> 'z'), and accented Latin (BÉPO KeyW -> 'é',
+    // Turkish KeyE -> 'ğ') must not fall back to the US physical key.
+    let mut rt = make_rt(Some(true));
+    press_layout_key(&mut rt, Code::KeyF, "u", Some('u'), alt);
+    press_layout_key(&mut rt, Code::KeyE, ".", Some('.'), alt);
+    press_layout_key(&mut rt, Code::KeyE, "ğ", Some('ğ'), alt);
+    assert_eq!(rt.state.open, None);
+
+    // Alt-composed character with an ASCII key_base (e.g. Option+F -> 'ƒ') resolves via key_base.
+    press_layout_key(&mut rt, Code::KeyF, "ƒ", Some('f'), alt);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    press_layout_key(&mut rt, Code::KeyW, "z", Some('z'), none);
+    press_layout_key(&mut rt, Code::KeyW, "é", Some('é'), none);
+    assert!(!rt.state.wrap);
+
+    // AltGr and Windows Ctrl+Alt must never trigger the physical-key fallback.
+    rt.set_key_modifier_state(KeyModifierState::default().with_alt_graph(true));
+    press_layout_key(&mut rt, Code::KeyN, "€", None, none);
+    press_layout_key(&mut rt, Code::KeyE, "€", None, alt);
+    assert!(rt.state.picked.is_empty());
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+    rt.set_key_modifier_state(KeyModifierState::default());
+    press_layout_key(&mut rt, Code::KeyE, "у", Some('у'), ctrl_alt);
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+
+    // An explicit non-Latin mnemonic matching the logical key wins over the US physical fallback.
+    #[derive(Default)]
+    struct Mixed {
+        open: Option<String>,
+        picked: Vec<&'static str>,
+    }
+    fn mixed_view(s: &Mixed, _: &mut Cx<Mixed>) -> El {
+        let mut layer = Vec::new();
+        let archive = Menu::new("archive")
+            .item(MenuItem::new("Save").key("save").access_key('s').on_select(|s: &mut Mixed| s.picked.push("save")))
+            .item(MenuItem::new("Выход").key("exit").access_key('ы').on_select(|s: &mut Mixed| s.picked.push("exit")));
+        let file = Menu::new("file").item(MenuItem::new("New").key("new"));
+        let bar = Menubar::new("bar")
+            .open(s.open.as_deref())
+            .on_open_change(|s: &mut Mixed, o| s.open = o.map(str::to_owned))
+            .menu(MenubarMenu::new("File", file).access_key('f'))
+            .menu(MenubarMenu::new("Архив", archive).access_key('а'))
+            .alt_activation(true)
+            .build(&Kit::neutral(true), &mut layer);
+        root(col().size(400.0, 300.0).child(bar), layer)
+    }
+    let mut mixed = Runtime::new(Mixed::default(), mixed_view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut mixed);
+    press_layout_key(&mut mixed, Code::KeyF, "а", Some('а'), alt);
+    assert_eq!(mixed.state.open.as_deref(), Some("archive"));
+    press_layout_key(&mut mixed, Code::KeyS, "ы", Some('ы'), none);
+    assert_eq!(mixed.state.picked, ["exit"]);
 }

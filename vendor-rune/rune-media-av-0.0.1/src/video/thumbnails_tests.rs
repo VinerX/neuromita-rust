@@ -600,7 +600,7 @@ fn reference_wgsl_convert(y_u8: u8, cb_u8: u8, cr_u8: u8, format: Format, color:
         let out = match color.transfer {
             Transfer::Srgb => x,
             Transfer::Bt709 => {
-                let lin = if x < 0.081 { x / 4.5 } else { ((x + 0.099) / 1.099).powf(1.0 / 0.45) }.clamp(0.0, 1.0);
+                let lin = x.clamp(0.0, 1.0).powf(1.9609375);
                 if lin <= 0.003_130_8 { lin * 12.92 } else { 1.055 * lin.powf(1.0 / 2.4) - 0.055 }
             }
             Transfer::Linear => {
@@ -697,7 +697,7 @@ fn nv12_applies_all_eight_orient_transforms() {
     }
 }
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
 #[test]
 fn unsupported_platform_settles_immediately_with_error_and_no_blank_image() {
     let wakes = Arc::new(AtomicUsize::new(0));

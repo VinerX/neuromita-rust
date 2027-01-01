@@ -11,6 +11,7 @@
 
 #![allow(unsafe_code)]
 
+mod adopt;
 pub mod command;
 mod pipeline_direct;
 pub mod resources;
@@ -261,6 +262,7 @@ impl Adapter {
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         PresentationTimestamp(super::query::presentation_timestamp().0)
     }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     pub fn request_device(
         &self,
@@ -532,7 +534,7 @@ impl Device {
             );
             return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
         }
-        let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
+        let texture = MetalTexture::new(&self.0.shared, self.0.features, &self.0.limits, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
             return Texture::new(texture);
@@ -633,6 +635,17 @@ impl Device {
         pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
+    /// Creates an empty pipeline cache with no initial serialized bytes.
+    ///
+    /// Safe for `#![forbid(unsafe_code)]` callers because no caller-supplied bytes reach Metal's
+    /// binary archive parser. Reloading persisted bytes remains on [`Self::create_pipeline_cache`].
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, label: Label<'_>) -> PipelineCache {
+        let desc = PipelineCacheDescriptor { label, data: None, fallback: true };
+        let (cache, _refused) = RawPipelineCache::new(&self.0.shared.device, &desc);
+        PipelineCache { raw: Arc::new(cache) }
+    }
+
     /// # Safety
     /// Caller guarantees serialized binary archive bytes come from a trusted source.
     #[must_use]
@@ -702,7 +715,13 @@ impl Device {
 }
 
 #[cfg(test)]
+mod adopt_tests;
+#[cfg(test)]
 mod bind_group_tests;
+#[cfg(test)]
+mod binding_array_tests;
+#[cfg(test)]
+mod pipeline_direct_tests;
 #[cfg(test)]
 mod tests;
 

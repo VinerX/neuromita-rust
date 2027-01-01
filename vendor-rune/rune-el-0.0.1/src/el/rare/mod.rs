@@ -116,6 +116,12 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub unmirrored: bool,
     /// `El::lang`: `None` = inherit, `Some(None)` = explicit clear (`""`), `Some(Some(lang))` = canonical tag.
     #[doc(hidden)] pub lang: Option<Option<crate::text::Language>>,
+    /// `El::text_wrap`: inherited wrapping style (`None` = inherit or global default).
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
+    /// `El::font_synthesis`: `None` = inherit, `Some(policy)` = override for this subtree.
+    #[doc(hidden)] pub font_synthesis: Option<crate::text::FontSynthesis>,
+    /// `El::calibrate_baseline`: `None` = inherit, `Some(on)` = override for this subtree.
+    #[doc(hidden)] pub calibrate_baseline: Option<bool>,
     /// `El::width_leads`: the X axis springs faster when resizing or traveling.
     #[doc(hidden)] pub width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
@@ -124,24 +130,38 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
     #[doc(hidden)] pub modal_exempt: bool,
+    /// `El::contents`: drop this element's own layout box (CSS `display: contents`).
+    #[doc(hidden)] pub contents: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     #[doc(hidden)] pub option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
     #[doc(hidden)] pub ime_purpose: ImePurpose,
+    /// `El::private_input`.
+    #[doc(hidden)] pub private_input: bool,
     /// `El::window_drag_only` / `El::window_drag_thresholded` / `El::window_resize` mode, read when `ElFlags` holds the cold drag tag.
     #[doc(hidden)] pub window_drag_cold: WindowDrag,
     pub transition_motion: Option<Box<(Anim, Anim)>>,
     #[doc(hidden)] pub transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
     #[doc(hidden)] pub enter_in_instant: bool,
+    /// `El::opacity_in_unprompted`: animate `opacity_motion` in a `Commit::Unprompted` commit.
+    #[doc(hidden)] pub opacity_in_unprompted: bool,
     pub matched: Option<Rc<str>>,
     #[doc(hidden)] pub matched_motion: Option<Box<Anim>>,
     /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls.
     #[doc(hidden)] pub wheel_scrolls: Option<Box<str>>,
     /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard for `stick_bottom`.
     #[doc(hidden)] pub stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// `El::maintain_visible_content_position` configuration.
+    #[doc(hidden)] pub maintain_visible: Option<crate::el::MaintainVisibleContentPosition>,
     /// Cold CSS Scroll Snap viewport and/or child configuration (`El::scroll_snap_*`, `scroll_padding*`).
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
+    /// `El::scroll_physics`: per-viewport touch and phased-trackpad physics override.
+    #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
+    /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
+    #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
+    /// `El::focus_reveal`: per-viewport focus-reveal scrolling override.
+    #[doc(hidden)] pub focus_reveal: Option<crate::el::FocusReveal>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,

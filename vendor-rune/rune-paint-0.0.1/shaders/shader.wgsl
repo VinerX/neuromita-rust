@@ -69,6 +69,132 @@ fn vs(i: In) -> Out {
     return base_vs(i);
 }
 
+// A triangle's oriented box along its longest edge: `len` along `dir` from `origin`, `lo..hi` across.
+struct TriangleBox {
+    origin: vec2<f32>,
+    dir: vec2<f32>,
+    len: f32,
+    lo: f32,
+    hi: f32,
+};
+
+fn triangle_box(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> TriangleBox {
+    let ab = length(b - a);
+    let bc = length(c - b);
+    let ca = length(a - c);
+    var o = a;
+    var e = b;
+    var q = c;
+    if (bc >= ab && bc >= ca) {
+        o = b;
+        e = c;
+        q = a;
+    } else if (ca >= ab) {
+        o = c;
+        e = a;
+        q = b;
+    }
+    let len = max(max(ab, bc), ca);
+    if (!(len > 1e-6)) {
+        return TriangleBox(o, vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0);
+    }
+    let dir = (e - o) / len;
+    let h = dot(q - o, vec2<f32>(-dir.y, dir.x));
+    return TriangleBox(o, dir, len, min(h, 0.0), max(h, 0.0));
+}
+
+// The kind of shape a fragment draws: the instance's, or, in a pipeline built for one kind (render/variant.rs
+// `pinned_wgsl`), that kind, fixed when the shader compiles, so the compiler drops every other kind's code
+// and a fragment no longer pays for shapes it isn't. -1 is the shader every kind can draw with.
+const PINNED_KIND: f32 = -1.0;
+
+// Inset from a box's sides (`size`, circular or negative continuous corner radii `r`) so every
+// pixel inside has `sd_rounded <= -m`. `1 - 1/sqrt(2)` is rounded up to `0.293`, which also
+// conservatively bounds `sd_continuous` (whose diagonal inset is `~0.2899 * r`).
+fn core_inset(size: vec2<f32>, r: vec4<f32>, m: f32) -> f32 {
+    let a = abs(r);
+    let rc = min(max(max(a.x, a.y), max(a.z, a.w)), min(size.x, size.y) * 0.5);
+    return m + max(rc - m, 0.0) * 0.293;
+}
+
+// Intersects `core` (instance-local `x0, y0, x1, y1`) with `clip` (in coordinates shifted by
+// `+off`), inset conservatively for hard AA, packed soft-edge fades (including stop-tagged and
+// shifted-origin ramps), and circular or continuous rounded clip radii. Returns an empty box when
+// any unpacked fade/radius is non-finite or a rounded clip lies outside `±1e5`.
+// Vertex-only `abs(unpack_f16(h))`: kept separate from `clip.wgsl`'s fragment helpers so
+// `native_vs.air` and `native_fs.air` share no duplicate helper symbols when linked into one
+// `uber*_native.metallib`.
+fn core_unpack_f16_abs(h: u32) -> f32 {
+    let exp = (h >> 10u) & 0x1Fu;
+    let mant = h & 0x03FFu;
+    let sub = bitcast<u32>(f32(mant) * (1.0 / 16777216.0));
+    let norm = ((exp + 112u) << 23u) | (mant << 13u);
+    let inf_nan = 0x7F800000u | (mant << 13u) | select(0u, 0x00400000u, mant != 0u);
+    return bitcast<f32>(select(select(norm, inf_nan, exp == 31u), sub, exp == 0u));
+}
+
+fn core_within_clip(core: vec4<f32>, clip: vec4<f32>, off: vec2<f32>, packed: vec4<u32>) -> vec4<f32> {
+    var pad = vec4<f32>(1.0);
+    if ((packed.x | packed.y) != 0u) {
+        let f = vec4<f32>(
+            core_unpack_f16_abs(packed.x & 0xFFFFu),
+            core_unpack_f16_abs(packed.x >> 16u),
+            core_unpack_f16_abs(packed.y & 0xFFFFu),
+            core_unpack_f16_abs(packed.y >> 16u),
+        );
+        if (!all((bitcast<vec4<u32>>(f) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u))) {
+            return vec4<f32>(0.0);
+        }
+        pad = f + vec4<f32>(1.0);
+    }
+    if (packed.w != 0u) {
+        if (!all(abs(clip) < vec4<f32>(1.0e5))) {
+            return vec4<f32>(0.0);
+        }
+        var cr: vec4<f32>;
+        if ((packed.w & 0x60000000u) != 0x60000000u) {
+            cr = vec4<f32>(bitcast<f32>(packed.w));
+        } else {
+            let step = select(0.5, 2.0, (packed.w & 0x10000000u) != 0u);
+            cr = vec4<f32>(
+                f32(packed.w & 0x7fu),
+                f32((packed.w >> 7u) & 0x7fu),
+                f32((packed.w >> 14u) & 0x7fu),
+                f32((packed.w >> 21u) & 0x7fu),
+            ) * step;
+        }
+        if (!all((bitcast<vec4<u32>>(cr) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u))) {
+            return vec4<f32>(0.0);
+        }
+        let ce = core_inset(max(clip.zw - clip.xy, vec2<f32>(0.0)), cr, 1.0);
+        pad = max(pad, vec4<f32>(ce));
+    }
+    let c = clamp(clip, vec4<f32>(-1.0e6), vec4<f32>(1.0e6)) - vec4<f32>(off, off);
+    return vec4<f32>(max(core.xy, c.xy + pad.xy), min(core.zw, c.zw - pad.zw));
+}
+
+// 14-vertex triangle strip covering `lo..hi` as an 8-triangle rim (`vi` 0..9), 2 degenerate bridge
+// triangles (`(8,9,10)` and `(9,10,11)`), and a 2-triangle core (`vi` 10..13) sharing exact inner
+// corner vertices so rim and core are watertight regardless of provoking-vertex convention.
+// When `has_core` is false, `vi` 0..3 emit the plain quad and `vi` 4..13 collapse to `hi`.
+fn core_vertex(vi: u32, lo: vec2<f32>, hi: vec2<f32>, core: vec4<f32>, has_core: bool) -> vec2<f32> {
+    if (!has_core) {
+        let k = min(vi, 3u);
+        return vec2<f32>(select(lo.x, hi.x, (k & 1u) != 0u), select(lo.y, hi.y, k > 1u));
+    }
+    if (vi >= 10u) {
+        let k = vi - 10u;
+        return vec2<f32>(select(core.x, core.z, (k & 1u) != 0u), select(core.y, core.w, k > 1u));
+    }
+    let k = (vi >> 1u) & 3u;
+    let right = k == 1u || k == 2u;
+    let low = k >= 2u;
+    if ((vi & 1u) != 0u) {
+        return vec2<f32>(select(core.x, core.z, right), select(core.y, core.w, low));
+    }
+    return vec2<f32>(select(lo.x, hi.x, right), select(lo.y, hi.y, low));
+}
+
 fn base_vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     let pb = bitcast<u32>(i.params.y);
@@ -136,7 +262,158 @@ fn base_vs(i: In) -> Out {
             }
         }
     }
-    let p = select(lo, hi, corner > vec2<f32>(0.5));
+    var p = select(lo, hi, corner > vec2<f32>(0.5));
+    // A thin slanted triangle covers little of its upright box. Along its longest edge the box is
+    // at most twice the triangle's area, and AA coverage ends 0.5 px past each edge, so a 1 px
+    // margin contains every shaded fragment.
+    if (kind > 5.5 && kind < 6.5 && hi.x > lo.x && hi.y > lo.y) {
+        let t = triangle_box(i.radii.xy, i.radii.zw, i.uv.xy);
+        if (t.len > 1e-6 && (t.len + 2.0) * (t.hi - t.lo + 2.0) < (hi.x - lo.x) * (hi.y - lo.y)) {
+            p = t.origin + t.dir * mix(-1.0, t.len + 1.0, corner.x)
+                + vec2<f32>(-t.dir.y, t.dir.x) * mix(t.lo - 1.0, t.hi + 1.0, corner.y);
+        }
+    }
+    // Multi-stop linear gradient segments (`KIND_RADIAL` with `uv.z == 0` and at least one `+ 2.0`
+    // open stop boundary) output zero outside `[t0, t1)`. Shrink the quad to the oriented strip
+    // spanning that stop range (with a conservative rounding margin) whenever it covers less area
+    // than the clipped bounding box, and collapse empty or clipped-out segments.
+    if (kind > 10.5 && kind < 11.5 && i.uv.z == 0.0 && quad_finite && hi.x > lo.x && hi.y > lo.y
+        && (i.params.x >= 1.5 || i.params.w >= 1.5)
+        && all(abs(vec4<f32>(lo, hi)) < vec4<f32>(1.0e6))
+        && all(abs(i.rect) < vec4<f32>(1.0e6)))
+    {
+        let grad_finite = all((bitcast<vec4<u32>>(vec4<f32>(i.uv.xy, i.params.x, i.params.w)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+        if (grad_finite) {
+            let lower_open = i.params.x >= 1.5;
+            let upper_open = i.params.w >= 1.5;
+            let t0 = i.params.x - 2.0;
+            let t1 = i.params.w - 2.0;
+            if (lower_open && upper_open && t1 <= t0) {
+                p = lo;
+            } else {
+                let len_d = length(i.uv.xy);
+                if (len_d > 1.0e-6 && len_d < 1.0e6) {
+                    let u = i.uv.xy / len_d;
+                    let v = vec2<f32>(-u.y, u.x);
+                    let center = i.rect.xy + i.rect.zw * 0.5;
+                    let bc = (lo + hi) * 0.5 - center;
+                    let bh = (hi - lo) * 0.5;
+                    let s_mid = dot(bc, u);
+                    let s_rad = dot(bh, abs(u));
+                    let n_mid = dot(bc, v);
+                    let n_rad = dot(bh, abs(v));
+                    let eps_pad = 1.0e-4 * (abs(s_mid) + s_rad + abs(n_mid) + n_rad);
+                    let pad = 2.0 + eps_pad;
+                    var s_min = s_mid - s_rad - (1.0 + eps_pad);
+                    var s_max = s_mid + s_rad + (1.0 + eps_pad);
+                    if (lower_open) {
+                        s_min = max(s_min, (t0 - 0.5) / len_d - pad);
+                    }
+                    if (upper_open) {
+                        s_max = min(s_max, (t1 - 0.5) / len_d + pad);
+                    }
+                    if (s_max <= s_min) {
+                        p = lo;
+                    } else {
+                        let n_min = n_mid - n_rad - (1.0 + eps_pad);
+                        let n_max = n_mid + n_rad + (1.0 + eps_pad);
+                        if ((s_max - s_min) * (n_max - n_min) < (hi.x - lo.x) * (hi.y - lo.y)) {
+                            p = center + u * mix(s_min, s_max, corner.x) + v * mix(n_min, n_max, corner.y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var out_fill = i.fill;
+    var out_border = i.border;
+    var out_sid = sid;
+    // Pinned `Kind::Rect` (0) and `Kind::Gradient` (4) draw as a 14-vertex core-and-rim triangle
+    // strip (`FAST_SHAPE_VERTICES`), keeping `Out`'s layout unchanged by tagging core vertices in
+    // unused high bits of `spatial_id` (`0x100u` solid fill, `0x200u` two-colour gradient fill).
+    if (PINNED_KIND == 0.0 || PINNED_KIND == 4.0) {
+        let is_rect = PINNED_KIND == 0.0;
+        var sp_a = 1.0;
+        var sp_clip = vec4<f32>(-1.0e6, -1.0e6, 1.0e6, 1.0e6);
+        var sp_fade = vec4<u32>(0u);
+        var sp_core_ok = true;
+        if (sid != 0u) {
+            let sn = spatial.nodes[sid];
+            sp_a = sn.opacity;
+            sp_clip = sn.clip;
+            sp_fade = sn.fade;
+            let sn_clip_ok = all((bitcast<vec4<u32>>(sn.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+            let sp_off_ok = all((bitcast<vec2<u32>>(sp_off) & vec2<u32>(0x7F800000u)) < vec2<u32>(0x71000000u))
+                && all(abs(sp_off) < vec2<f32>(1.0e5));
+            let sp_a_ok = sp_a > 0.0 && (bitcast<u32>(sp_a) & 0x7F800000u) < 0x71000000u;
+            sp_core_ok = sn_clip_ok && sp_off_ok && sp_a_ok && ((sn.sp_meta >> 8u) & 0xFFu) == 0u;
+        }
+        let params_finite = all((bitcast<vec2<u32>>(vec2<f32>(i.params.x, i.params.z)) & vec2<u32>(0x7F800000u)) < vec2<u32>(0x71000000u));
+        let radii_finite = all((bitcast<vec4<u32>>(i.radii) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+        let slanted = is_rect && i.uv.z == 0.0 && i.uv.w < 0.0;
+        let rect_uv_ok = !is_rect || (i.uv.z >= 0.0 && !slanted);
+        var core = vec4<f32>(0.0);
+        var has_core = false;
+        if (quad_finite && clip_finite && sp_core_ok && params_finite && radii_finite && rect_uv_ok
+            && hi.x > lo.x && hi.y > lo.y
+            && all(abs(vec4<f32>(lo, hi)) < vec4<f32>(1.0e5))
+            && all(abs(i.rect.xy) < vec2<f32>(1.0e5))
+            && all(i.rect.zw < vec2<f32>(1.0e5))
+            && all(abs(projection.xy) < vec2<f32>(1.0e5)))
+        {
+            let soft_m = max(i.params.z, 0.5) + 0.5;
+            let bw = max(i.params.x, 0.0);
+            let sides = is_rect && i.params.x > 0.0 && any(i.uv != vec4<f32>(0.0));
+            var shape_ok = true;
+            if (sides) {
+                let w = i.uv;
+                let w_ok = all(w >= vec4<f32>(0.0))
+                    && all((bitcast<vec4<u32>>(w) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+                if (w_ok) {
+                    let oe = core_inset(i.rect.zw, i.radii, soft_m);
+                    let outer_c = vec4<f32>(i.rect.xy + vec2<f32>(oe), i.rect.xy + i.rect.zw - vec2<f32>(oe));
+                    let ib = vec4<f32>(i.rect.x + w.w, i.rect.y + w.x, i.rect.x + i.rect.z - w.y, i.rect.y + i.rect.w - w.z);
+                    let isz = max(ib.zw - ib.xy, vec2<f32>(0.0));
+                    let cut = vec4<f32>(max(w.x, w.w), max(w.x, w.y), max(w.z, w.y), max(w.z, w.w));
+                    let ie = core_inset(isz, max(abs(i.radii) - cut, vec4<f32>(0.0)), soft_m);
+                    core = vec4<f32>(max(outer_c.xy, ib.xy + vec2<f32>(ie)), min(outer_c.zw, ib.zw - vec2<f32>(ie)));
+                } else {
+                    shape_ok = false;
+                }
+            } else {
+                let e = core_inset(i.rect.zw, i.radii, bw + soft_m);
+                core = vec4<f32>(i.rect.xy + vec2<f32>(e), i.rect.xy + i.rect.zw - vec2<f32>(e));
+            }
+            if (shape_ok) {
+                core = core_within_clip(core, i.clip, vec2<f32>(0.0), i.fade);
+                if (sid != 0u) {
+                    core = core_within_clip(core, sp_clip, sp_off, sp_fade);
+                }
+                core = vec4<f32>(max(core.xy, lo), min(core.zw, hi));
+                has_core = (core.z - core.x) >= 4.0 && (core.w - core.y) >= 4.0;
+            }
+        }
+        p = core_vertex(i.vi, lo, hi, core, has_core);
+        if (has_core && i.vi >= 10u) {
+            if (is_rect || i.params.x > 0.0) {
+                var cf = i.fill * sp_a;
+                if (is_rect && g.flags.y > 0.5 && projection.z == 0.0 && i.params.x == 0.0 && i.fill.a > 0.0 && i.fill.a < 1.0) {
+                    cf = round(clamp(cf, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
+                }
+                out_fill = cf;
+                out_sid = 0x100u;
+                if (all(cf == vec4<f32>(0.0))) {
+                    p = core.xy;
+                }
+            } else {
+                out_border = vec4<f32>(sp_off, sp_a, 0.0);
+                out_sid = 0x200u;
+                if (all(i.fill == vec4<f32>(0.0)) && all(i.uv == vec4<f32>(0.0))) {
+                    p = core.xy;
+                }
+            }
+        }
+    }
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.
     if (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) {
@@ -163,13 +440,13 @@ fn base_vs(i: In) -> Out {
     o.p = p;
     o.rect = i.rect;
     o.radii = i.radii;
-    o.fill = i.fill;
-    o.border = i.border;
+    o.fill = out_fill;
+    o.border = out_border;
     o.params = vec4<f32>(i.params.x, kind, i.params.z, i.params.w);
     o.uv = i.uv;
     o.clip = i.clip;
     o.fade = i.fade;
-    o.spatial_id = sid;
+    o.spatial_id = out_sid;
     return o;
 }
 
@@ -202,7 +479,9 @@ fn shadow(p: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
     // A big panel's shadow is mostly interior, and its erf rows there cost a 5K frame
     // milliseconds. 6σ in, each row is within 1e-6 of fully covered.
     let corner = max(max(radii.x, radii.y), max(radii.z, radii.w));
-    if (abs(p.x) <= half.x - 6.0 * sigma && abs(p.y) <= half.y - corner - 6.0 * sigma) {
+    let q = abs(p) - half + vec2<f32>(corner);
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+    if (d <= -6.0 * sigma) {
         return SHADOW_INSIDE;
     }
     let lo = p.y - half.y;
@@ -557,8 +836,6 @@ fn eval_spatial(sid: u32, screen_win: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(sp_off, spatial_a);
 }
 
-const PINNED_KIND: f32 = -1.0;
-
 fn fragment_kind(i: Out) -> f32 {
     if (PINNED_KIND >= 0.0) { return PINNED_KIND; }
     return i.params.y;
@@ -566,6 +843,20 @@ fn fragment_kind(i: Out) -> f32 {
 
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
+    if (PINNED_KIND == 0.0 || PINNED_KIND == 4.0) {
+        if ((i.spatial_id & 0x100u) != 0u) {
+            return i.fill;
+        }
+        if (PINNED_KIND == 4.0 && (i.spatial_id & 0x200u) != 0u) {
+            let screen = (i.pos.xy + projection.xy) - i.border.xy;
+            let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
+            var raw = mix(i.fill, i.uv, t);
+            if (dither_target_on(g.pad.y, projection.z)) {
+                raw = dither_gradient(raw, i.fill, i.uv, screen - i.rect.xy, g.flags.x > 0.5);
+            }
+            return raw * i.border.z;
+        }
+    }
     if (fragment_kind(i) == 8.0) {
         // Filters consume unmasked source pixels. Decode the same packed clip as primitives
         // only here, on the completed layer, including the radius in word 3.
@@ -584,7 +875,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         // Float intermediates accumulate One/One without saturation. Saturate each texel before
         // bilinear filtering and before applying this scope's opacity so resampling and nesting
         // preserve plus-lighter's bounded coverage.
-        let additive = i.params.x == 1.0;
+        let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+        let additive = (layer_flags & 1u) != 0u;
         var color: vec4<f32>;
         if (i.border.y != 0.0) {
             // Turned: sample the upright contents where this pixel turns back to, bilinearly,
@@ -613,7 +905,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         } else {
             color = layer_load(vec2<i32>(floor(p)), additive);
         }
-        return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
+        let out_c = color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
+        if (dither_target_on(g.pad.y, projection.z)) {
+            return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
+        }
+        return out_c;
     }
     let kind = fragment_kind(i);
     if (kind > 11.5) { discard; }
@@ -633,6 +929,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     }
     let half = i.rect.zw * 0.5;
     let center = i.rect.xy + half;
+    let dither_on = dither_target_on(g.pad.y, projection.z);
+    let dither_srgb = g.flags.x > 0.5;
     var col = vec4<f32>(0.0);
     if (kind < 0.5) {
         let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;
@@ -671,6 +969,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let hole = i.uv.zw * 0.5;
             col = col * clamp(0.5 + sd_rounded(screen - (i.rect.xy + i.uv.xy + hole), hole, vec4<f32>(i.radii.w)), 0.0, 1.0);
         }
+        if (dither_on && i.params.z > 0.5) {
+            col = dither_alpha(col, screen - i.rect.xy);
+        }
     } else if (kind > 6.5) {
         let d = sd_rounded(screen - center, half, i.radii);
         if (kind > 10.5) {
@@ -708,7 +1009,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = vec4<f32>(0.0);
             } else {
                 let u = select(clamp((t - t0) / (t1 - t0), 0.0, 1.0), select(0.0, 1.0, t >= t0), t1 <= t0 + 1e-6);
-                col = mix(i.fill, i.border, u) * cov;
+                var raw = mix(i.fill, i.border, u);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.border, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * cov;
             }
         } else if (kind > 9.5) {
             if (i.uv.w > 0.5) {
@@ -722,7 +1027,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let ring = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0) - clamp(0.5 - (d + bw) / (soft * 2.0), 0.0, 1.0);
                 let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
                 let arc = ring_arc(screen - i.rect.xy, i.rect.zw, i.radii, bw);
-                col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
+                var raw = mix(i.fill, i.border, t);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.border, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
             // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert, 128=opaque.
@@ -760,7 +1069,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 if (nearest) {
                     let b = vec2<i32>(floor(uv_pos));
                     let t = lo + vec2<i32>(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied, gamut, linear);
+                    if (tinted) {
+                        c = vec4<f32>(0.0, 0.0, 0.0, textureLoad(images, t, 0).a);
+                    } else {
+                        c = image_texel(t, premultiplied, gamut, linear);
+                    }
                 } else if (wrap < 3u && hw_bilinear) {
                     c = image_sample_clamped(uv_pos, lo, hi, false);
                 } else {
@@ -779,8 +1092,19 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                         let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
                         let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                         let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                        c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, gamut, linear), f.x),
-                                mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, gamut, linear), f.x), f.y);
+                        if (hw_bilinear && tx1 == tx0 + 1 && ty1 == ty0 + 1) {
+                            // Tile interior: one hardware bilinear tap stays strictly within [lo, hi].
+                            let inner_uv = vec2<f32>(f32(tx0 - lo.x), f32(ty0 - lo.y)) + vec2<f32>(0.5) + f;
+                            c = image_sample_clamped(inner_uv, lo, hi, false);
+                        } else if (tinted) {
+                            // Tinted images consume only alpha; skip RGB sRGB/gamut work on wrap seams.
+                            let a0 = mix(textureLoad(images, vec2<i32>(tx0, ty0), 0).a, textureLoad(images, vec2<i32>(tx1, ty0), 0).a, f.x);
+                            let a1 = mix(textureLoad(images, vec2<i32>(tx0, ty1), 0).a, textureLoad(images, vec2<i32>(tx1, ty1), 0).a, f.x);
+                            c = vec4<f32>(0.0, 0.0, 0.0, mix(a0, a1, f.y));
+                        } else {
+                            c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, gamut, linear), f.x),
+                                    mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, gamut, linear), f.x), f.y);
+                        }
                     }
                 }
             } else {
@@ -830,6 +1154,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 lit = shadow(q, ih, i.params.z, radii);
             }
             col = i.fill * box_cov(screen - center, half, i.radii) * (1.0 - clamp(lit, 0.0, 1.0));
+            if (dither_on && i.params.z >= 0.3) {
+                col = dither_alpha(col, screen - i.rect.xy);
+            }
         } else {
             // With a border width, kind 0 whose ring runs from `border` (top) to `uv` (bottom).
             let d = sd_rounded(screen - center, half, i.radii);
@@ -837,9 +1164,17 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let soft = max(i.params.z, 0.5);
             let bw = i.params.x;
             if (bw > 0.0) {
-                col = border_over(i.fill, mix(i.border, i.uv, t), d, d + bw, soft, bw, i.params.w, any(i.radii != vec4<f32>(0.0)));
+                var edge_col = mix(i.border, i.uv, t);
+                if (dither_on) {
+                    edge_col = dither_gradient(edge_col, i.border, i.uv, screen - i.rect.xy, dither_srgb);
+                }
+                col = border_over(i.fill, edge_col, d, d + bw, soft, bw, i.params.w, any(i.radii != vec4<f32>(0.0)));
             } else {
-                col = mix(i.fill, i.uv, t) * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
+                var raw = mix(i.fill, i.uv, t);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.uv, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
             }
         }
     } else {

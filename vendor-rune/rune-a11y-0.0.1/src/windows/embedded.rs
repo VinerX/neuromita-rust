@@ -55,7 +55,23 @@ pub(crate) enum DocEndpoint {
     DocEnd,
 }
 
-pub(super) type EpKey = (i8, Vec<usize>, usize, u8);
+/// Zero-allocation document-order key for a node relative to `root_id` (`None` = empty path).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RelNode<'a>(pub(super) NodeId, pub(super) Option<NodeRef<'a>>);
+impl PartialEq for RelNode<'_> { fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal } }
+impl Eq for RelNode<'_> {}
+impl PartialOrd for RelNode<'_> { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for RelNode<'_> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self.1, o.1) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => a.cmp_relative_order(&b, self.0),
+        }
+    }
+}
+pub(super) type EpKey<'a> = (i8, RelNode<'a>, usize, u8);
 
 pub(super) enum ResolvedEp<'a> {
     DocStart(TextPosition<'a>),
@@ -231,18 +247,18 @@ pub(super) fn cmp_run_positions<'a>(
     let (na, ia) = normalize_text_before_embedded(tree, &root, a);
     let (nb, ib) = normalize_text_before_embedded(tree, &root, b);
     let root_id = root.id();
-    Some((na.relative_index_path(root_id), ia).cmp(&(nb.relative_index_path(root_id), ib)))
+    Some(na.cmp_relative_order(&nb, root_id).then_with(|| ia.cmp(&ib)))
 }
 
-pub(super) fn ep_key<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedEp<'a>) -> EpKey {
+pub(super) fn ep_key<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedEp<'a>) -> EpKey<'a> {
     let root_id = root.id();
     match ep {
-        ResolvedEp::DocStart(_) => (-1, Vec::new(), 0, 0),
-        ResolvedEp::DocEnd(_) => (1, Vec::new(), 0, 0),
-        ResolvedEp::Embedded { child, offset, .. } => (0, child.relative_index_path(root_id), 0, *offset),
+        ResolvedEp::DocStart(_) => (-1, RelNode(root_id, None), 0, 0),
+        ResolvedEp::DocEnd(_) => (1, RelNode(root_id, None), 0, 0),
+        ResolvedEp::Embedded { child, offset, .. } => (0, RelNode(root_id, Some(*child)), 0, *offset),
         ResolvedEp::Text(p) => {
             let (node, idx) = normalize_text_before_embedded(tree, root, *p);
-            (0, node.relative_index_path(root_id), idx, 0)
+            (0, RelNode(root_id, Some(node)), idx, 0)
         }
     }
 }
@@ -703,12 +719,9 @@ impl PlatformRange {
 
     pub(super) fn mixed_get_text(&self, max_length: i32) -> Option<ComResult<BStr>> {
         self.read_mixed(|tree, root, start, end, empty_runs, _| {
-            if let Some((child, _, _)) = single_embedded(start, end) {
-                let _ = (max_length, resolve_child(tree, root.id(), child)?);
-                // Return empty text (while keeping `offset 0 < 1` non-collapsed) so NVDA's Elements
-                // List and browse-mode `UIAWebTextInfo` fall back to `obj.name` / `obj.value`
-                // instead of displaying literal `U+FFFC`.
-                return BStr::from_wide(&[]);
+            if let Some((child, s, e)) = single_embedded(start, end) {
+                let node = resolve_child(tree, root.id(), child)?;
+                return super::doc_unit::single_embedded_text(&node, root.id(), s < e, max_length);
             }
             if empty_runs {
                 return BStr::from_wide(&[]);

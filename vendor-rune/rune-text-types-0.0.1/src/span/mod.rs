@@ -12,6 +12,7 @@ mod link;
 pub mod map;
 mod proof;
 mod style;
+mod text_box;
 
 #[doc(hidden)]
 pub use boxes::SPAN_BOX;
@@ -28,9 +29,12 @@ pub use proof::{
     is_slice_sorted_disjoint, record_layout_spans_allocated, record_spans_classified,
     record_spans_scanned, resolve_layout_spans,
 };
-pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
+pub use style::{
+    LineHeightMode, SpanFamily, SpanStyle, TextWrap, WordBreak, parse_css_features, push_feature,
+};
+pub use text_box::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder};
 #[doc(hidden)]
-pub use style::{flatten_span_styles, merge_features};
+pub use style::{flatten_span_styles, merge_features, merge_variations, push_variation};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.
@@ -467,11 +471,13 @@ pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
     out
 }
 
-/// A paint-only highlight over `start..end` UTF-8 bytes of a `text` element, or a non-editing
-/// collapsed caret bar at a single UTF-8 byte offset (via [`TextHighlight::caret`]).
+/// A highlight over `start..end` UTF-8 bytes of a `text` element, or a non-editing collapsed
+/// caret bar at a single UTF-8 byte offset (via [`TextHighlight::caret`]).
 ///
-/// Drawn from the shaped layout's glyph or cursor boxes without splitting runs, so adding, moving
-/// or clearing highlights never reshapes text or shifts line breaks.
+/// Drawn from the shaped layout's glyph or cursor boxes without splitting shaped runs, so adding,
+/// moving or clearing highlights never reshapes text or shifts line breaks. Paint-only by default;
+/// call [`TextHighlight::mark`] to also expose the range as highlighted (`mark`) to assistive
+/// technologies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextHighlight {
     #[doc(hidden)]
@@ -502,6 +508,8 @@ pub struct TextHighlight {
     pub caret_inset: f32,
     #[doc(hidden)]
     pub caret_upstream: bool,
+    #[doc(hidden)]
+    pub mark: bool,
 }
 
 impl TextHighlight {
@@ -533,6 +541,7 @@ impl TextHighlight {
             caret_width: 0.0,
             caret_inset: 0.0,
             caret_upstream: false,
+            mark: false,
         }
     }
     /// Collapsed non-editing caret bar at UTF-8 byte offset `at`, painted in `color` above glyphs
@@ -559,6 +568,7 @@ impl TextHighlight {
             caret_width: Self::DEFAULT_CARET_WIDTH,
             caret_inset: 0.0,
             caret_upstream: false,
+            mark: false,
         }
     }
     /// Whether this highlight is a collapsed (`start == end`) caret marker.
@@ -634,6 +644,18 @@ impl TextHighlight {
     pub fn vpad(mut self, vpad: f32) -> Self {
         self.vpad = vpad.max(0.0);
         self
+    }
+    /// Exposes a non-empty highlight range as a semantic highlight (`mark`, like HTML `<mark>`) in
+    /// the accessibility tree and web mirror (`false` by default). Does not affect painting or
+    /// text shaping; collapsed caret markers are never exposed as marked ranges.
+    pub fn mark(mut self, mark: bool) -> Self {
+        self.mark = mark;
+        self
+    }
+    /// Whether this highlight opts into semantic `mark` (highlight) accessibility exposure.
+    #[inline]
+    pub fn is_mark(&self) -> bool {
+        self.mark
     }
     /// Optional key for `Tx::scroll_into_view`, `Tx::read_layout`,
     /// `Tx::read_highlights_after_layout`, `Cx::layout` and `Runtime::find`.

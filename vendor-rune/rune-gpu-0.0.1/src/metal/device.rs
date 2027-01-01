@@ -17,7 +17,7 @@ use super::{Obj, send_sync};
 
 mod create;
 
-pub(super) use create::new;
+pub(super) use create::{new, new_with_queue};
 
 /// One-shot fault-injection flags for unit-testing nullable Metal returns without exhausting memory.
 #[cfg(test)]
@@ -63,10 +63,16 @@ pub(crate) struct Shared {
     pub(super) max_color_attachments: usize,
     /// Active per-device total color attachment bytes-per-sample limit.
     pub(super) max_color_attachment_bytes_per_sample: u32,
+    /// Minimum byte alignment for uniform buffer offsets (at least 256 on Metal).
+    pub(super) min_uniform_buffer_offset_alignment: u32,
+    /// Minimum byte alignment for storage buffer offsets (at least 256 on Metal).
+    pub(super) min_storage_buffer_offset_alignment: u32,
     /// Supported MSAA texture sample counts probed from `device`.
     pub(super) sample_counts: crate::features::SampleCounts,
     /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
     pub(super) supports_indirect: bool,
+    /// Active per-device maximum compute workgroups per dispatch dimension.
+    pub(super) max_compute_workgroups_per_dimension: u32,
     /// Whether `device` and OS support 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB`
     /// drawables and render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
     pub(super) supports_bgr10_xr: bool,
@@ -364,7 +370,7 @@ impl Shared {
                 "Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
                 prev_lang.0, prev_lang.1, lang.0, lang.1,
             );
-            eprintln!("rune-gpu: {msg}");
+            rune_core::eprintln_lossy!("rune-gpu: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Shader,
                 rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -689,6 +695,7 @@ fn capabilities_uncached(raw: &MTLDevice) -> crate::features::MetalCapabilities 
         apple2: raw.supports_family(MTLGPUFamily::Apple2),
         apple3: raw.supports_family(MTLGPUFamily::Apple3),
         apple6: raw.supports_family(MTLGPUFamily::Apple6),
+        apple7: raw.supports_family(MTLGPUFamily::Apple7),
         apple9: raw.supports_family(MTLGPUFamily::Apple9),
         mac2: raw.supports_family(MTLGPUFamily::Mac2),
         metal3: raw.supports_family(MTLGPUFamily::Metal3),

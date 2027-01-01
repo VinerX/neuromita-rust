@@ -81,7 +81,7 @@ pub(crate) struct LayerEffectsHooks {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(crate) clear_all: fn(&mut Layers),
     pub(crate) invalidate_layer_format_layers: fn(&mut Renderer),
-    pub(crate) give_back_layers_pre: fn(&mut Renderer, bool, bool, &mut HashMap<u64, u64>),
+    pub(crate) give_back_layers_pre: fn(&mut Renderer, bool, &mut HashMap<u64, u64>),
     pub(crate) give_back_layers_post: fn(&mut Renderer, bool),
     pub(crate) trim_unused_layers_pre: fn(&mut Renderer, &mut HashMap<u64, u64>),
     pub(crate) trim_unused_layers_post: fn(&mut Renderer, u64, bool),
@@ -628,6 +628,7 @@ pub(crate) fn ensure_shader_layer_pipelines(
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
                         || l.drop_shadow.is_some()
+                        || l.render_effect.is_some()
                         || !l.filter.is_linear()
                         || l.mips)
             }),
@@ -640,6 +641,8 @@ pub(crate) fn ensure_shader_layer_pipelines(
             l.scroll_fade_blur = None;
             l.drop_shadow = None;
             l.drop_shadow_reach = [0.0; 4];
+            l.render_effect = None;
+            l.render_effect_reach = [0.0; 4];
             l.filter = crate::LayerFilter::Linear;
             l.mips = false;
         }

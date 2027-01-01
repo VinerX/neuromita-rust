@@ -1,21 +1,34 @@
 //! Dmabufs from another process, read on Rune's Vulkan device.
 //!
-//! The producer renders frames into dmabufs on the GPU identified by [`device_uuid`] (or
-//! [`import_target`]'s render node) using one of the `(fourcc, modifier)` pairs returned by
+//! The producer renders frames into dmabufs on the GPU identified by [`device_uuid`] (or observes
+//! changes without polling via [`on_device_uuid`]; callbacks run outside `GPU_INIT` and internal
+//! locks, and may execute concurrently or out of order with a late subscriber's initial delivery
+//! — read [`device_uuid`] for the latest value) or [`import_target`]'s render node, using one of
+//! the `(fourcc, modifier)` pairs returned by
 //! [`import_formats`] (always an **explicit** DRM modifier; [`DRM_FORMAT_MOD_INVALID`] is
 //! forbidden under `VK_EXT_image_drm_format_modifier`), and finishes writing a frame before it
 //! pushes it (or attaches a `sync_file` [`acquire_fence`](Dmabuf::acquire_fence)).
 //!
 //! Rune selects the lowest-cost legal Vulkan import path per `(fourcc, modifier)`:
-//! - **Direct-sampled zero-copy:** single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`,
-//!   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) whose
-//!   explicit modifier supports linear-filterable `SAMPLED_IMAGE` are wrapped directly as
-//!   `rune_gpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
-//!   (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` component swizzle) and
-//!   cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity. Every sampling submission is
-//!   bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release barriers.
-//! - **Copy fallback:** biplanar YCbCr (`NV12`, `P010`), `ARGB2101010`/`XRGB2101010` (10-bit R<->B
-//!   swizzle), and `TRANSFER_SRC`-only modifiers copy into a 3-slot pooled texture.
+//! - **Direct-sampled zero-copy (single-plane):** RGB/f16 and packed 4:4:4 YCbCr formats
+//!   (`ARGB8888`, `ABGR8888`, `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`,
+//!   `ABGR16161616F`, `XBGR16161616F`, `XYUV8888`, `XVYU2101010`) whose explicit modifier supports
+//!   linear-filterable `SAMPLED_IMAGE` are wrapped directly in `SHADER_READ_ONLY_OPTIMAL` with
+//!   zero per-frame GPU copy (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView`
+//!   component swizzle) and cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity.
+//! - **Direct-sampled zero-copy (biplanar YCbCr):** `NV12` and `P010` are imported as a single
+//!   `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT` `VkImage` with
+//!   `VkImageFormatListCreateInfo` and sampled directly through per-plane `PLANE_0`/`PLANE_1`
+//!   views (`R8Unorm`/`Rg8Unorm` for `NV12`, `R16Unorm`/`Rg16Unorm` for `P010`) when the device
+//!   enables `samplerYcbcrConversion` and `VkImageFormatListCreateInfo`, both plane view formats
+//!   support linear-filterable sampling, and the explicit modifier is importable with those flags
+//!   (plus `VK_IMAGE_CREATE_DISJOINT_BIT` when planes use distinct backing fds). Every sampling
+//!   submission is bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release
+//!   barriers.
+//! - **Copy fallback:** `ARGB2101010`/`XRGB2101010` (10-bit R<->B swizzle), `TRANSFER_SRC`-only
+//!   modifiers, `NV12`/`P010` modifiers or drivers that do not support `MUTABLE_FORMAT` per-plane
+//!   direct sampling, and frames opting in with [`Dmabuf::prefer_copy`] (when `TRANSFER_SRC` is
+//!   importable) copy into a 3-slot pooled texture.
 //!
 //! When [`on_read`](Dmabuf::on_read) runs depends on the chosen import path:
 //! - **Direct-sampled frames** stay retained so Rune can redraw the latest frame without copying
@@ -38,11 +51,19 @@
 //! or dropped frames.
 
 mod acquire;
+mod device;
 mod importer;
 mod post;
 mod vulkan;
 
 use super::*;
+pub use device::{
+    ImportTarget, device_uuid, import_formats, import_formats_for_device, import_target,
+    on_device_uuid,
+};
+#[doc(hidden)]
+pub use device::{RenderGpuInfo, render_gpu_info};
+pub(crate) use device::{PendingDeviceUuidNotify, note_device};
 use dmabuf_barrier::{ExternalQueueFamily, ReadTarget, TransferPhase};
 use dmabuf_format::{BarrierAspects, DmabufFormatSpec, PlaneMeta};
 pub(crate) use importer::Importer;
@@ -53,7 +74,8 @@ pub use dmabuf_format::{
     DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR8888,
     DRM_FORMAT_ARGB2101010, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
     DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XBGR2101010,
-    DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB2101010, DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB2101010, DRM_FORMAT_XRGB8888, DRM_FORMAT_XVYU2101010,
+    DRM_FORMAT_XYUV8888,
 };
 
 const _: () = {
@@ -250,6 +272,7 @@ pub struct Dmabuf {
     color: ColorInfo,
     full_range: bool,
     hdr_peak_nits: Option<f32>,
+    prefer_copy: bool,
 }
 
 impl Dmabuf {
@@ -266,6 +289,7 @@ impl Dmabuf {
             color,
             full_range: false,
             hdr_peak_nits: None,
+            prefer_copy: false,
         }
     }
 
@@ -312,23 +336,47 @@ impl Dmabuf {
         self.hdr_peak_nits
     }
 
+    /// Hints whether Rune should prefer copying this frame into its 3-slot pooled texture instead
+    /// of direct-sampling it in place (`false` by default).
+    ///
+    /// Single-buffer or tight-pool producers can pass `true` so [`on_read`](Self::on_read) fires
+    /// once the GPU copy finishes rather than waiting for a replacement frame. This is a hint: if
+    /// the frame's explicit modifier is `SAMPLED`-only (no `TRANSFER_SRC` copy is legal for its
+    /// backing layout), Rune falls back to direct sampling instead of failing, so the frame stays
+    /// retained until retired and GPU sampling completes.
+    pub fn prefer_copy(mut self, prefer_copy: bool) -> Self {
+        self.prefer_copy = prefer_copy;
+        self
+    }
+
+    /// Whether [`Self::prefer_copy`] is enabled for this frame.
+    pub fn prefers_copy(&self) -> bool {
+        self.prefer_copy
+    }
+
+    pub(crate) fn is_direct_sampled(&self) -> bool {
+        crate::native_surface::lock::lock(&self.state.direct).is_some()
+    }
+
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`).
     ///
     /// When `Ok(())` runs depends on the Vulkan import path selected for this frame's
-    /// `(fourcc, modifier)` (see the [module documentation](self)):
-    /// - **Direct-sampled zero-copy** (single-plane RGB/f16 formats — `ARGB8888`, `ABGR8888`,
-    ///   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F` —
-    ///   whose explicit modifier supports linear-filterable `SAMPLED_IMAGE`): Rune keeps the
-    ///   dmabuf retained so it can redraw the frame without copying it. `f(Ok(()))` fires only
-    ///   once the frame is retired (replaced by a newer push and released by the renderer or
+    /// `(fourcc, modifier)` and [`Self::prefer_copy`] (see the [module documentation](self)):
+    /// - **Direct-sampled zero-copy** (single-plane RGB/f16 and packed 4:4:4 formats — `ARGB8888`,
+    ///   `ABGR8888`, `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`,
+    ///   `XBGR16161616F`, `XYUV8888`, `XVYU2101010` — plus biplanar `NV12`/`P010` on devices and
+    ///   modifiers supporting `MUTABLE_FORMAT` per-plane linear-filterable `SAMPLED_IMAGE`): Rune
+    ///   keeps the dmabuf retained so it can redraw the frame without copying it. `f(Ok(()))` fires
+    ///   only once the frame is retired (replaced by a newer push and released by the renderer or
     ///   importer, cleared via [`NativeSurface::clear`], or dropped along with any
     ///   [`ImportedSurface`]) and every GPU submission sampling it has completed — **not**
     ///   immediately on the first upload or draw. Rune drops its cached [`DmabufBuffer`] slot
     ///   lease strictly before calling `f`, so immediate reuse hits an idle slot.
-    /// - **Copy fallback** (`NV12`, `P010`, `ARGB2101010`, `XRGB2101010`, and `TRANSFER_SRC`-only
-    ///   modifiers): `f(Ok(()))` fires once the GPU copy into the 3-slot pool completes, without
-    ///   waiting for a later frame.
+    /// - **Copy fallback** (`ARGB2101010`, `XRGB2101010`, `TRANSFER_SRC`-only modifiers,
+    ///   `NV12`/`P010` without `MUTABLE_FORMAT` per-plane direct-sample support, and
+    ///   [`Self::prefer_copy`]`(true)` when `TRANSFER_SRC` is importable): `f(Ok(()))` fires once
+    ///   the GPU copy into the 3-slot pool completes, without waiting for a later frame.
     ///
     /// Because direct-sampled frames hold their buffer until replaced, producers using `on_read`
     /// for buffer recycling must keep at least 2–3 buffers (double- or triple-buffered: one
@@ -382,79 +430,6 @@ impl std::fmt::Debug for Dmabuf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Dmabuf").field(&self.buffer).finish()
     }
-}
-
-/// Where a producer renders frames Rune can import.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ImportTarget {
-    /// The render node of the GPU Rune draws windows on (`/dev/dri/renderD128`), when its driver
-    /// says (`VK_EXT_physical_device_drm`).
-    pub render_node: Option<String>,
-}
-
-/// PCI vendor ID and optional DRM render node of the Vulkan physical device Rune draws windows on.
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderGpuInfo {
-    pub vendor_id: u32,
-    pub render_node: Option<String>,
-}
-
-static RENDER_GPU: Mutex<Option<RenderGpuInfo>> = Mutex::new(None);
-static DEVICE_UUID: Mutex<Option<[u8; 16]>> = Mutex::new(None);
-static TARGET: Mutex<Option<ImportTarget>> = Mutex::new(None);
-static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
-
-/// The Vulkan render GPU recorded by the last window Rune created, when available.
-#[doc(hidden)]
-pub fn render_gpu_info() -> Option<RenderGpuInfo> {
-    crate::native_surface::lock::lock(&RENDER_GPU).clone()
-}
-
-/// The Vulkan `deviceUUID` (`VkPhysicalDeviceIDProperties.deviceUUID`) of the GPU the last window
-/// Rune made draws on, once it has made one with Vulkan 1.1+: a producer of dmabufs creates its
-/// Vulkan device on it so Rune can import frames without a cross-GPU copy. `None` before a window
-/// is made, or off Vulkan 1.1+.
-pub fn device_uuid() -> Option<[u8; 16]> {
-    *crate::native_surface::lock::lock(&DEVICE_UUID)
-}
-
-/// The GPU the last window Rune made draws on, once one has been made with a Vulkan device that
-/// imports dmabufs (`VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`);
-/// `None` before, or when it can't.
-pub fn import_target() -> Option<ImportTarget> {
-    crate::native_surface::lock::lock(&TARGET).clone()
-}
-
-/// Explicit `(fourcc, modifier)` pairs the last window's Vulkan device can import via
-/// `VK_EXT_image_drm_format_modifier`. Empty before a window device is noted or when dmabuf import
-/// is unavailable; never contains [`DRM_FORMAT_MOD_INVALID`].
-pub fn import_formats() -> Vec<(u32, u64)> {
-    crate::native_surface::lock::lock(&FORMATS).clone()
-}
-
-/// Queries explicit `(fourcc, modifier)` pairs `device` can import via
-/// `VK_EXT_image_drm_format_modifier`. Never contains [`DRM_FORMAT_MOD_INVALID`].
-pub fn import_formats_for_device(device: &rune_gpu::Device) -> Vec<(u32, u64)> {
-    vulkan::query_device_modifiers(device).pairs(device.features())
-}
-
-/// Remembers `device`'s GPU, Vulkan UUID, and importable DRM `(fourcc, modifier)` pairs for
-/// [`device_uuid`], [`import_target`], [`import_formats`], and [`render_gpu_info`].
-pub(crate) fn note_device(device: &rune_gpu::Device) {
-    let gpu = vulkan::render_gpu_info(device);
-    let uuid = vulkan::device_uuid(device);
-    let supported = device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-    let target = supported.then(|| ImportTarget {
-        render_node: gpu.as_ref().and_then(|info| info.render_node.clone()),
-    });
-    let formats = if supported { import_formats_for_device(device) } else { Vec::new() };
-    let old_gpu = std::mem::replace(&mut *crate::native_surface::lock::lock(&RENDER_GPU), gpu);
-    *crate::native_surface::lock::lock(&DEVICE_UUID) = uuid;
-    let old_target = std::mem::replace(&mut *crate::native_surface::lock::lock(&TARGET), target);
-    let old_formats = std::mem::replace(&mut *crate::native_surface::lock::lock(&FORMATS), formats);
-    drop((old_gpu, old_target, old_formats));
 }
 
 /// `frame`'s picture on `device`, through the importer in `slot`. Tells the producer about every
@@ -758,5 +733,15 @@ mod tests {
         assert_eq!(released.load(Ordering::SeqCst), 1);
         surface.clear();
         assert_eq!(released.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dmabuf_prefer_copy_defaults_false_and_toggles() {
+        let (_, frame) = make_test_dmabuf(DRM_FORMAT_ARGB8888);
+        assert!(!frame.prefers_copy());
+        let frame = frame.prefer_copy(true);
+        assert!(frame.prefers_copy());
+        let frame = frame.prefer_copy(false);
+        assert!(!frame.prefers_copy());
     }
 }

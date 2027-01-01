@@ -219,6 +219,7 @@ impl TextSystem {
     /// in `end_commit` within `STALE_BYTES`; at rest only what redraws the current screen stays cached.
     #[doc(hidden)]
     pub fn rest(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::IdleRest)
     }
 
@@ -227,6 +228,7 @@ impl TextSystem {
     /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
     #[doc(hidden)]
     pub fn rest_held_only(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::IdleRestHeldOnly)
     }
 
@@ -257,6 +259,7 @@ impl TextSystem {
     /// caches without waiting for `REST_AFTER` or hitting `STALE_BYTES`.
     #[doc(hidden)]
     pub fn trim_after_view_close(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::ColdTrim)
     }
 
@@ -301,6 +304,7 @@ impl TextSystem {
             self.layouts.clear_recycled();
             self.paragraphs.clear_ghost();
             self.incremental_edit.clear();
+            self.stream_append.clear();
         }
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
@@ -546,6 +550,8 @@ impl TextSystem {
         crate::outline::trim_thread_scratch(idle_rest);
         if idle_rest {
             crate::measure::ink::clear_cache();
+            crate::atlas::baseline_cal::clear_cache();
+            crate::layout::decorations::skip_ink::clear_cache();
             crate::icon::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
             crate::raster::synthetic_bold::shrink_idle_scratch();

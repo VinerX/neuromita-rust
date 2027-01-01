@@ -57,6 +57,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
+        if let Some(re) = self.render_effect.as_mut() { re.release(); }
         self.blur_atlas.release_targets();
         self.release_blur_pool();
         self.spare.clear();
@@ -111,12 +112,14 @@ impl LayersRestFxExt for crate::Renderer {
             fx.blend_pipelines.clear();
             fx.affine = None;
             fx.filtered_affine = None;
+            fx.difference = None;
             fx.mipmap_gen = None;
             fx.mask = None;
             fx.cutout = None;
             fx.motion_blur = None;
             fx.scroll_fade_blur.pipelines = None;
             fx.drop_shadow.pipelines = None;
+            fx.render_effect = None;
             fx.blur_atlas.pipelines = None;
             if targets {
                 fx.targets.clear();
@@ -269,6 +272,7 @@ impl LayersRestFxExt for crate::Renderer {
     /// stays while it holds them and isn't four times their area. (A frosted pill in a
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
     fn backdrop_frame(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> ([u32; 2], [u32; 2]) {
+        if super::difference::has_backdrop_blend(self) { return ([0, 0], [vw.max(1), vh.max(1)]); }
         let mut reads: Option<[u32; 4]> = None;
         for (at, i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
@@ -324,13 +328,13 @@ impl LayersRestFxExt for crate::Renderer {
     /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
     /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
     fn prepare_backdrops(&mut self, device: &rune_gpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
-        if self.effects.is_empty() && self.backdrops.is_empty() {
+        let (diff_main, diff_layer) = super::difference::backdrop_usage(self);
+        if self.effects.is_empty() && self.backdrops.is_empty() && !diff_main && !diff_layer {
             self.backdrop_used = false;
             return;
         }
         let bb_hooked = backdrop_blur::hooks::get().is_some();
-        let mut main_used = false;
-        let mut layer_used = false;
+        let (mut main_used, mut layer_used) = (diff_main, diff_layer);
         for &(at, ref i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
             if !is_blur && i.params[0] == 0.0 {
@@ -382,6 +386,7 @@ impl LayersRestFxExt for crate::Renderer {
             }
             keep
         });
+        super::difference::sync_after_prepare(self, device, diff_main || diff_layer);
     }
 
     /// What a window at rest gives back (`window::rest`): every spare target, cache textures no
@@ -389,26 +394,26 @@ impl LayersRestFxExt for crate::Renderer {
     /// `BlurAtlas`, and shared blur-pool textures (keeping active monolithic/tiled `El::cache`
     /// targets resident and skipping targets with unsubmitted command buffers), emptied image atlas
     /// textures, the retained partial-damage frame texture (keeping blit/clear pipelines cached),
-    /// empty layer slabs, and backdrop copies/blur pyramids. With `all`, also drops image-backed
-    /// caches, every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` evicts
-    /// every active `El::cache` target. Evicted cache nodes leave `resident`.
+    /// empty layer slabs, and backdrop copies/blur pyramids. With `all`, also evicts every active
+    /// `El::cache` target (monolithic and tiled), drops every image atlas texture, and clears
+    /// glyph/instance scratch. Evicted cache nodes leave `resident`.
     fn give_back(
         &mut self,
         all: bool,
         resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
-        self.give_back_inner(all, cfg!(target_arch = "wasm32") && all, resident, images)
+        self.give_back_inner(all, resident, images)
     }
 
-    /// Test hook exercising the `wasm32` full-eviction `give_back(true)` path on native targets.
+    /// Test hook exercising the full-eviction `give_back(true)` path.
     #[cfg(any(test, feature = "test-hooks"))]
     fn give_back_evicting_active(
         &mut self,
         resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
-        self.give_back_inner(true, true, resident, images)
+        self.give_back_inner(true, resident, images)
     }
 
     /// Releases `wgpu-hal`'s internal DX12 HLSL/blob `shader_cache` on Windows so compiled
@@ -575,6 +580,7 @@ fn collect_layer_stats(renderer: &crate::Renderer, skip_confirmed: bool) -> Laye
         stats.targets += 1;
         stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
         if let Some(Disposition::Render { rect, cache }) = fx.planner.dispositions.get(index).copied()
+            && !super::encode::shader_in_place::shader_draws_in_place(renderer, index)
             && ((!t.skip_render
                 && !(allow_confirmed && cache.is_none() && super::scan::reuse::render_target_confirmed_unchanged(renderer, fx, t, rect)))
                 || (skip_confirmed && cache.is_none() && super::scan::reuse::target_spatial_stale(renderer, t)))
@@ -682,12 +688,11 @@ impl LayersRestPrivFxExt for crate::Renderer {
     fn give_back_inner(
         &mut self,
         all: bool,
-        evict_active_caches: bool,
         resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
         if let Some(h) = super::hooks::get() {
-            (h.give_back_layers_pre)(self, all, evict_active_caches, resident);
+            (h.give_back_layers_pre)(self, all, resident);
         }
         let released_damage = if all { self.release_damage_retained() } else { self.trim_damage_idle() };
         self.release_gpu_timer();
@@ -787,7 +792,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersRestPrivFxExt {
     fn drop_inactive_backdrops(&mut self);
-    fn give_back_inner(&mut self, p0: bool, p1: bool, p2: &mut rune_core::HashMap<u64, u64>, p3: &ImageAtlas) -> bool;
+    fn give_back_inner(&mut self, p0: bool, p1: &mut rune_core::HashMap<u64, u64>, p2: &ImageAtlas) -> bool;
     fn shader_cache_for_trim(&self) -> Option<crate::pipelines::cache::CacheHandle>;
     fn apply_shader_purge(&mut self, p0: ShaderEffect);
 }

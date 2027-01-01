@@ -179,6 +179,7 @@ impl Measurement<'_> {
             kind: CommitKind::Relayout,
             layout,
             owns_layout: true,
+            rehydrated_layout: false,
             delta: std::mem::take(&mut self.delta),
             undo: std::mem::take(&mut self.undo),
             commit_phase: measurement::LayoutCommitPhase::None,
@@ -196,7 +197,7 @@ impl Measurement<'_> {
             primary_pointer_read: None,
             edr_headroom_read: None,
             shader_status_reads: None, shader_reads_epoch: None,
-            network_status_read: None, shortcuts_inhibit_status_read: None, blur_allowed_read: None, system_screen_reader_read: None,
+            network_status_read: None, input_source_read: None, shortcuts_inhibit_status_read: None, blur_allowed_read: None, system_screen_reader_read: None,
             clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,
             app_drag_read: None,
@@ -343,7 +344,11 @@ impl Measurement<'_> {
                 ),
                 _ => v.at(raw, held),
             };
-            v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
+            let needs = v.needs_window(offset, pinned)
+                && !(self.idle_fill_waiting
+                    && !v.needs_mounted_window(offset, pinned)
+                    && v.idle_overscan_covered(offset, pinned));
+            needs || v.spare(offset, pinned) > v.viewport
         }) || self.virtual_items.iter().any(|(path, c)| {
             !exclude(path)
                 && !node_idx_at(path, Node::virtual_items).is_some_and(|i| tree.node(i).hidden())

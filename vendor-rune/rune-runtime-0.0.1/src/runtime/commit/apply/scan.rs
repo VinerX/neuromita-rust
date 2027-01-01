@@ -149,7 +149,7 @@ fn sparse_list_mask(n: &Node) -> u16 {
             if r.matched.is_some() || r.looping.is_some() { mask |= 1 << 5; }
             if r.mount_whole { mask |= 1 << 11; }
             if r.sticky.is_some() { mask |= 1 << 12; }
-            instant_anim |= r.enter_in_instant;
+            instant_anim |= r.enter_in_instant || r.opacity_in_unprompted;
         }
     }
     if let Some(vr) = n.vis.cold.get().and_then(|vc| vc.rare.get()) {
@@ -547,6 +547,7 @@ fn growth_child_instant(tree: &types::TreeState, growth_indices: &[usize], scrol
             ..ScrollState::default()
         });
         e.x.flow = n.flow();
+        e.defer_upper_clamp = [false; 2];
         if n.hidden() {
             cold::reset_hidden_scroll_cold(e);
             continue;

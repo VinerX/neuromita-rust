@@ -27,7 +27,7 @@ use crate::window::{
 #[doc(hidden)] pub mod ime_hooks;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
-#[doc(hidden)] pub use ime_hooks::{ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands};
+#[doc(hidden)] pub use ime_hooks::{ime_blur_cleanup, ime_take_dead_key_preedit, ime_take_direct_commit, ime_take_key_commands};
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use ime_hooks::{ime_install, ime_take_layout_changed};
@@ -383,6 +383,17 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
             true
         }
     } else {
+        // Unmapped/unidentified key presses (such as Windows' unassigned `0xE8` mask key sent by
+        // hotkey and push-to-talk tools before releasing `Alt`) still break a lone-Alt tap and the
+        // `Ctrl+Shift` direction chord without requesting a redraw.
+        if input.pressed
+            && !matches!(
+                logical_modifier,
+                Some(crate::Modifier::AltLeft | crate::Modifier::AltRight)
+            )
+        {
+            rt.disarm_modifier_chords_in_order();
+        }
         false
     }
 }
@@ -473,6 +484,31 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
     )
 }
 
+/// Queues a macOS Option dead-key press paired with its deferred IME preedit so key handlers get
+/// first refusal before composition begins.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn dead_key_with_preedit(
+    rt: &mut RuntimeCore,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    preedit: crate::edit::Ime,
+) {
+    rt.set_key_modifier_state(map_key_modifier_state(mods));
+    let mapped_mods = map_mods(mods);
+    let logical = map_key_event_with_mods(event, mods, mapped_mods);
+    let physical = match event.physical_key {
+        PhysicalKey::Code(key) => Some(key),
+        PhysicalKey::Unidentified(_) => None,
+    };
+    let base = key_base_from(event, key_without_modifiers_ref(event), mapped_mods);
+    if let Some(ev) = logical {
+        rt.dead_key(ev, physical, base, preedit);
+    } else {
+        rt.ime(preedit);
+    }
+}
+
 /// Releases held keys, cancels active pointer/drag capture, finishes open IME composition,
 /// and clears host modifier/control-click tracking when a host hides without a blur.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -499,6 +535,7 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 #[doc(hidden)] pub fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_natural_scrolling(crate::platform::preferences::natural_scrolling());
     let screen_reader = crate::a11y_host::system_screen_reader_active();
     rt.set_system_screen_reader(screen_reader);
     #[cfg(all(feature = "accessibility", target_os = "windows"))]

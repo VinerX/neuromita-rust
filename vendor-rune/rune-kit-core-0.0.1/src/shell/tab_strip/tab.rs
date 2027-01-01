@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use rune::memo::{PairHasher, cached};
-use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
+use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, TextStyle, Transition, col, el, icon, row, text};
 
 use super::drag::{
     DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane,
@@ -220,7 +220,7 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
     let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
     let auto_label_help = auto_help && !slot_auto_title;
     let title_el = (!icon_only).then(|| {
-        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room }, k)
+        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room, font: st.title_font, italic: item.italic }, k)
     });
     pill = match (item.subtitle, title_el) {
         (Some(sub), Some(t)) if vertical => attach_two_line(pill, lead_el, t, sub, auto_label_help, k),
@@ -360,8 +360,8 @@ pub(super) fn needs_client_messages(slot: &El) -> bool {
 }
 
 /// Forwards non-memo `decorate` overrides attached on `t-{id}` onto its `pill` child so clicks,
-/// OS `drag_out`, touch long-press secondary menus, and ARIA relations stay on the `role="tab"` node.
-/// Skips memoized roots so `same_root_el` stays intact.
+/// OS `drag_out`, touch long-press secondary menus, labels, and ARIA relations stay on the
+/// `role="tab"` node. Skips memoized roots so `same_root_el` stays intact.
 #[inline(never)]
 fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f32>) {
     if slot.cold.memo_ref().is_some() { return; }
@@ -376,14 +376,19 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
         }
         None => (None, None, None, None, None, false),
     };
-    let (controls, desc) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
-        Some(m) if m.controls.is_some() || m.description.is_some() => {
-            let mm = slot.cold.get_mut().a11y.more();
-            (mm.controls.take(), mm.description.take())
-        }
-        _ => (None, None),
+    let label = if slot.cold.get().is_some_and(|c| c.label.is_some()) {
+        slot.cold.get_mut().label.take()
+    } else {
+        None
     };
-    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && controls.is_none() && desc.is_none() { return; }
+    let (controls, desc, labelled_by) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
+        Some(m) if m.controls.is_some() || m.description.is_some() || m.labelled_by.is_some() => {
+            let mm = slot.cold.get_mut().a11y.more();
+            (mm.controls.take(), mm.description.take(), mm.labelled_by.take())
+        }
+        _ => (None, None, None),
+    };
+    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && label.is_none() && controls.is_none() && desc.is_none() && labelled_by.is_none() { return; }
     let pill = &mut slot.children[pi];
     if let Some(f) = sec { pill.handlers.on_secondary_press = Some(f); }
     if let Some(f) = drag_out { pill.handlers.drag_out = Some(f); }
@@ -391,10 +396,12 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
     if let Some(f) = end { pill.handlers.on_drag_end = Some(f); }
     if let Some(t) = thresh { pill.handlers.drag_threshold = Some(t); }
     if down { pill.handlers.press_on_down = true; }
-    if controls.is_some() || desc.is_some() {
+    if let Some(l) = label { pill.cold.get_mut().label = Some(l); } else if labelled_by.is_some() { pill.cold.get_mut().label = None; }
+    if controls.is_some() || desc.is_some() || labelled_by.is_some() {
         let pm = pill.cold.get_mut().a11y.more();
         if let Some(c) = controls { pm.controls = Some(c); }
         if let Some(d) = desc { pm.description = Some(d); }
+        if let Some(lb) = labelled_by { pm.labelled_by = Some(lb); }
     }
 }
 
@@ -595,6 +602,8 @@ struct TitleLook {
     slot_at_rest: bool,
     has_slot: bool,
     room: f32,
+    font: TextStyle,
+    italic: bool,
 }
 
 /// What the status slot needs to know about its tab.
@@ -673,7 +682,7 @@ pub(super) struct StripMemo {
 impl StripMemo {
     pub(super) fn new(st: &Strip, pitches: &[f32], busy_essential: bool, bind: &dyn TabBind, k: &Kit) -> Self {
         let Strip {
-            drag, base, separator, gap, row_height, tab_radius, two_line_height, link_inset, count, spring,
+            drag, base, separator, gap, row_height, tab_radius, title_font, two_line_height, link_inset, count, spring,
             select_on_drag_start, allow_drop_onto, horizontal_lock, shrink_ratio, drag_threshold, matched,
             close_icon, close_tab_stop, hover_none, help_when_truncated, busy, custom_busy, words,
             scroll_key, list_key, layered: _, auto, memo: _,
@@ -685,7 +694,7 @@ impl StripMemo {
         let has_access = bind.has_access();
         let has_handlers = handler_mask != 0 || has_access;
         (reordering, handler_mask, bind.state_type_id(), rune::labels::epoch(), rune::text::font_epoch()).hash(&mut h);
-        (*base, *separator, f32_bits(*gap), f32_bits(*row_height), f32_bits(*tab_radius)).hash(&mut h);
+        (*base, *separator, f32_bits(*gap), f32_bits(*row_height), f32_bits(*tab_radius), *title_font).hash(&mut h);
         (f32_bits(*two_line_height), f32_bits(*link_inset), *count, f32_bits(spring.duration), f32_bits(spring.bounce)).hash(&mut h);
         (*select_on_drag_start, *allow_drop_onto, *horizontal_lock, shrink_ratio.map(f32_bits), drag_threshold.map(f32_bits)).hash(&mut h);
         (matched.as_deref(), close_icon.map(std::ptr::from_ref::<rune::Icon>), *close_tab_stop, *hover_none, *help_when_truncated).hash(&mut h);
@@ -750,11 +759,11 @@ fn tab_memo_digest(id: &str, item: &TabItemCore<'_>, at: &Place, prev: Option<&s
     (st.memo.strip, id).hash(&mut h);
     let TabItemCore {
         id: _, title, subtitle, help, help_detail, avatar, icon, status, pinned, closable, close_label,
-        marked, pulse_seq, editor: _, window_drag, drag_out, press_on_down, on_secondary_press, controls, description,
+        marked, italic, pulse_seq, editor: _, window_drag, drag_out, press_on_down, on_secondary_press, controls, description,
         allow_drop_onto, width: item_width, wrap, memo_version,
     } = item;
     (*memo_version, title, subtitle.as_deref(), help.as_deref(), help_detail.as_deref(), avatar.is_some()).hash(&mut h);
-    (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked).hash(&mut h);
+    (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked, *italic).hash(&mut h);
     (*pulse_seq, *window_drag, *drag_out, *press_on_down, on_secondary_press.is_some(), controls.as_deref(), description.as_deref()).hash(&mut h);
     (*allow_drop_onto, item_width.map(f32_bits), wrap.is_some()).hash(&mut h);
     let Place {
@@ -1144,6 +1153,7 @@ mod memo_tests {
             gap: 6.0,
             row_height: 28.0,
             tab_radius: 4.0,
+            title_font: super::title_font(&k),
             two_line_height: 45.0,
             link_inset: 8.0,
             count: 1,
@@ -1170,5 +1180,147 @@ mod memo_tests {
         let a = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<u8>() };
         let b = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<u16>() };
         assert_ne!(StripMemo::new(&st, &[100.0], false, &a, &k).strip, StripMemo::new(&st, &[100.0], false, &b, &k).strip);
+    }
+
+    #[test]
+    fn memo_invalidates_when_italic_toggles() {
+        struct App {
+            auto_italic: bool,
+            ver_italic: bool,
+            tick: u64,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            let strip = TabStrip::<App>::new("italic-memo", TabOrientation::Horizontal)
+                .tabs([
+                    TabItem::new("auto", "Preview.rs").italic(s.auto_italic),
+                    TabItem::new("ver", "Pinned.rs").italic(s.ver_italic).memo_version(Some(1)),
+                    TabItem::new("stay", "Other.rs"),
+                ])
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false)
+                .build(&k);
+            col().size(600.0, 80.0).child(strip)
+        }
+
+        fn label_italic(rt: &Runtime<App>, tab_key: &str) -> bool {
+            let needle = format!("/{tab_key}/");
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("label") && e.path.contains(&needle))
+                .and_then(|e| e.text_style)
+                .expect("tab title label text_style")
+                .italic
+        }
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(App { auto_italic: false, ver_italic: false, tick: 0 }, view, (600.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 3);
+        assert!(!label_italic(&rt, "t-auto"));
+        assert!(!label_italic(&rt, "t-ver"));
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 0);
+
+        t += DT;
+        rt.update(|s, _| s.auto_italic = true);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+        assert!(label_italic(&rt, "t-auto"));
+        assert!(!label_italic(&rt, "t-ver"));
+
+        t += DT;
+        rt.update(|s, _| s.ver_italic = true);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+        assert!(label_italic(&rt, "t-ver"));
+
+        // Toggling back may hit the previously cached upright digest, so only assert the output.
+        t += DT;
+        rt.update(|s, _| s.auto_italic = false);
+        rt.frame(t);
+        assert!(take_tab_builds() <= 1);
+        assert!(!label_italic(&rt, "t-auto"));
+    }
+
+    #[test]
+    fn memo_invalidates_when_title_font_changes() {
+        struct App {
+            font: Option<rune::TextStyle>,
+            tick: u64,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            let mut strip = TabStrip::<App>::new("font-memo", TabOrientation::Horizontal)
+                .tabs([
+                    TabItem::new("auto", "One.rs"),
+                    TabItem::new("ver", "Two.rs").italic(true).memo_version(Some(1)),
+                ])
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false);
+            if let Some(font) = s.font {
+                strip = strip.title_font(font);
+            }
+            col().size(600.0, 80.0).child(strip.build(&k))
+        }
+
+        fn label_style(rt: &Runtime<App>, tab_key: &str) -> (f32, f32, f32, bool) {
+            let needle = format!("/{tab_key}/");
+            let s = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("label") && e.path.contains(&needle))
+                .and_then(|e| e.text_style)
+                .expect("tab title label text_style");
+            (s.size, s.weight, s.tracking, s.italic)
+        }
+        let key = |s: rune::TextStyle| (s.size, s.weight, s.tracking, s.italic);
+
+        let k = Kit::neutral(true);
+        let default_font = super::title_font(&k);
+        let regular_12 = rune::TextStyle { size: 12.0, weight: 400.0, ..default_font };
+        let bold_12 = rune::TextStyle { weight: 600.0, ..regular_12 };
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(App { font: None, tick: 0 }, view, (600.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 2);
+        assert_eq!(label_style(&rt, "t-auto"), key(default_font));
+        assert_eq!(label_style(&rt, "t-ver"), key(default_font.italic()));
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 0);
+
+        t += DT;
+        rt.update(|s, _| s.font = Some(regular_12));
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 2);
+        assert_eq!(label_style(&rt, "t-auto"), key(regular_12));
+        assert_eq!(label_style(&rt, "t-ver"), key(regular_12.italic()));
+
+        t += DT;
+        rt.update(|s, _| s.font = Some(bold_12));
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 2);
+        assert_eq!(label_style(&rt, "t-auto"), key(bold_12));
+        assert_eq!(label_style(&rt, "t-ver"), key(bold_12.italic()));
+
+        t += DT;
+        rt.update(|s, _| s.font = None);
+        rt.frame(t);
+        assert!(take_tab_builds() <= 2);
+        assert_eq!(label_style(&rt, "t-auto"), key(default_font));
+        assert_eq!(label_style(&rt, "t-ver"), key(default_font.italic()));
     }
 }

@@ -81,6 +81,37 @@ Headless `--snap` runs need no display server. Visible opaque and transparent wi
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
 libraries are linked (clipboard then uses Wayland data-control directly).
 
+### Lean builds (`default-features = false`)
+
+When depending on `rune` with `default-features = false`, enable `full-runtime` (directly or via
+any feature that implies it) plus the subsystems your app uses. Many default features keep their
+public APIs compiling as thin stubs so lean apps can omit code without conditional compilation; see
+[`crates/rune/Cargo.toml`](Cargo.toml) for the full feature list.
+
+| Default feature | When off (`default-features = false`) |
+| --- | --- |
+| `virtual-list` | `El::virtualize` mounts every row without windowing; `El::virtual_rows*`, `El::virtual_cols*`, `El::virtual_grid*`, and `El::virtual_items` build no rows or items, and scroll-only remount plus parked virtual-list retention are compiled out. Debug builds warn once per list (`RUNE_PERF_WARN=0` silences); release builds (and debug builds without registered tooling hooks) warn once on stderr. |
+| `retained-paint` | Cross-frame `PaintKeep` reuse, content-local spatial-node emission (and its draw-chunk / pure-scroll fast paths), and quiet-loop / caret in-place patching are stubbed; every changed frame (including focused text caret blinks) runs a full flat paint build. Debug builds warn once on caret-blink fallback. |
+| `retained-region` | Isolated `RetainedRegion` subtree splicing is skipped; `El::retained` still expands and renders identically via a normal full rebuild when invalidated. Implied by `desktop-shell` and `hot`. |
+| `eager-scroll-cull` | Deferred layout and text shaping for offscreen rows in eager (non-virtual) vertical scroll lists is stubbed; all rows lay out and shape directly. Implied by `desktop-shell`. |
+| `partial-damage` | Cross-frame partial-damage diffing and scroll-blit planning are stubbed; every presented frame redraws the whole swap-chain surface. |
+| `cpu-boot` | Omits the software `CpuPainter` rasterizer; `CpuFirst` stays public but opens windows directly on the GPU (no CPU-first startup frame or GPU-less fallback). |
+| `uber-shaders` | `Renderer` boots in `Uber::FlatCore` (`rect_fast` + `glyph_compact_unfaded`): `Kind::Shadow` lowers to a feathered rect and non-flat primitives (such as filled canvas shapes) are skipped with a one-shot warning. Implied by `desktop-shell`, `web-browser`, `headless`, and `tooling`. |
+| `layer-effects` | Offscreen layer passes compile as no-ops (implies `uber-shaders`): `El::backdrop_blur`, `El::blur`, `El::motion_blur`, scroll-fade blur, `El::drop_shadow`, `El::render_effect`, `El::shader`, masks (`El::mask_linear`, `El::mask_fade_x`, `El::mask_fade_y`), cutouts (`El::cutout_circle`, `El::cutout_circles`), `El::blend_mode`, `El::layer_isolated`, `PresentBridge` retained layers, and offscreen-layer transforms — `El::rotate` (except pure vector-shape and plain solid-box leaves, which rotate directly), non-uniform/negative `El::scale_xy`, `El::skew_xy`, `El::transform_matrix`, `El::rotate_x`, `El::rotate_y`, `El::rotate_3d`, and `El::transform_4x4`. Layer clip, soft fade, and opacity still flatten onto child primitives (without isolated group opacity), while dropped offscreen-layer effects draw flat/untransformed and warn once on stderr (or the browser console on wasm). |
+| `text-edit` | `TextEdit`, `SecretInput`, undo history, IME composition, and HTML import/export compile as a minimal stub (implies `text-selection`). |
+| `text-selection` | Selectable text (`El::selectable`), caret browsing, inline text links, selection/image/link context menus, touch handles, and highlight queries compile as no-ops (implied by `text-edit`). |
+| `css-grid` | Omits the CSS Grid solver while `GridTrack`, `GridPlacement`, and `Display::Grid` still compile (also required by `El::virtual_grid*`); laying out `Display::Grid` trips a `debug_assert!` in debug builds and measures `0×0` in release (implied by `desktop-shell`). |
+| `terminal-grid` | Skips `grid()` cell-grid paint hook registration while `Grid` / `GridRow` still compile (implied by `desktop-shell`). |
+| `app-drag` | Drops in-app drag preview painting while `DragPayload` and `El::drag_preview*` still compile (implied by `desktop-shell`). |
+| `icons` / `animated-icons` | Without `icons`, `icon()` compiles an inert stub and draws nothing (implied by `svg` and `web-browser`); without `animated-icons` (implied by `desktop-shell`), SMIL-animated icons paint statically. |
+| `desktop-shell` | OS peripheral modules (tray, native/popup menus, global shortcuts, system backdrop materials, printing, login items, message dialogs, Spotlight, out-of-window popups) compile as no-op stubs. Also implies `uber-shaders`, `css-grid`, `terminal-grid`, `app-drag`, `animated-icons`, and `memory-inspect`. |
+| `a11y-tree` / `accessibility` | Without `a11y-tree`, the accessibility tree builder and actions compile as no-op stubs; without `accessibility` (which implies `a11y-tree`), OS screen-reader bridges are omitted while `Runtime::accessibility_tree` still reports the tree. |
+| `spellcheck` / `hunspell` | Without `spellcheck`, `El::spellcheck` is a no-op everywhere; without `hunspell` (which implies `spellcheck`), Linux and web spellchecking fall back to a no-op while macOS and Windows keep OS spellcheckers. |
+| `animated` | Animated GIF, WebP, and APNG decode frame 0 only and `AnimationControl` is a stateful stub (not implied by `png`, `gif`, or `webp`). |
+| `headless` / `devtools` / `tooling` | Without `headless`, frame snapshots and static HTML export (`static-html-snapshot`) fall back to stubs / `StaticHtmlError::FeatureDisabled`; without `devtools` / `tooling`, playground, rewind, motion-gate, and release CLI headless flags compile as stubs. |
+| `dx12-backend` | On Windows, native DX12 GPU rendering and precompiled `.dxbc` shader archives are off under `default-features = false`; Windows GPU apps must enable `dx12-backend` (or `direct-dx12`), while strictly CPU-rendered apps can enable `cpu-boot` alone. |
+| `metal-backend` | On macOS and iOS, native Metal GPU rendering is off under `default-features = false`; Apple GPU apps must enable `metal-backend`. |
+
 ## Core model
 
 ### Views, state, and background work
@@ -94,7 +125,7 @@ libraries are linked (clipboard then uses Wayland data-control directly).
   and retarget spring tracks. Pointer hover and press states retarget tracks directly without
   re-running `view`.
 - **High-frequency values (`Live<T>`):** scroll offsets, zoom, audio meters, and canvas pan/scale
-  bind directly through `Live<f32>` (`El::live_opacity`, `El::live_translate`, `El::live_scale`)
+  bind directly through `Live<T>` (`El::live_opacity`, `El::live_offset`, `El::live_scale`)
   and `Tx::live_only()` with zero view commits per frame (see `examples/live-values`). Scaling
   does not clip to the element's box; clip an unscaled parent viewport (`.clip_soft(0.0)` or
   `.clip_rounded(r)`).
@@ -321,7 +352,7 @@ consumes them:
    row, or a link).
 7. **Field `on_input_key` & popovers:** runs on the focused editor; then unmodified `Escape`
    closes the topmost `El::on_escape` surface not behind a modal.
-8. **Unfocused `App::on_key`:** runs when `tx.focused()` is `None`.
+8. **Unfocused `AppSpec.on_key`:** runs when `tx.focused()` is `None`.
 9. **Built-in focus navigation:** before moving focus, an editable multi-line rich field consumes
    unmodified `Tab` in code blocks and list items (and `Shift+Tab` in nested lists above depth `0`)
    unless `.indent_with_tab(false)` is set; otherwise `Escape` dismisses the active modal
@@ -330,11 +361,18 @@ consumes them:
    keys drive sliders and `focus_group`s; `Space` activates controls; `Return` activates
    `press_on_return()` items, rows, and links.
 10. **Focused `TextEdit` editor:** handles typing, caret motion, selection, and clipboard shortcuts.
-11. **Focused `App::on_key`:** fallback with `tx.focused()` set for keys the focused control
+11. **Focused `AppSpec.on_key`:** fallback with `tx.focused()` set for keys the focused control
     passed up.
 12. **Selectable text copy:** `Cmd/Ctrl+A` and `Cmd/Ctrl+C` on active read-only selections.
 13. **Viewport paging:** `PageUp`, `PageDown`, `Home`, and `End` scroll the nearest overflowing
     scroll viewport around focus, the pointer, or the tree.
+
+For a canvas or app-drawn editor (`El::ime_cursor` + `App::on_ime`) that owns typing via unfocused
+`AppSpec.on_key` alongside focusable toolbar controls, call `cx.keyboard_focus_only()` on each
+view run (or `El::keyboard_focus_only()` per control, with `El::focus_on_press()` for controls
+that should still focus on click) so pointer clicks run `on_press` without taking focus while
+`Tab` and assistive technology still reach every control; call `tx.blur()` from `on_press` when a
+keyboard-navigated press should immediately hand typing back to `tx.focused().is_none()`.
 
 ### Windows, trays, overlays, and media
 
@@ -343,11 +381,13 @@ consumes them:
   `Tx::open_shared_window`, and `AppHandle::open_shared_window` (`SharedWindowSpec<S>`) open
   secondary windows over the primary app's shared state `S` with automatic cross-window dirty/wake
   sync; `App::keep_running` / `windowless` keep tray or background apps alive after windows
-  close; `App::single_instance` focuses an existing instance; `App::on_open_url` and
+  close; `rune::single_instance` focuses an existing instance; `App::on_open_url` and
   `App::on_open_files` handle deep links and document opens.
-- **Menus, trays, dialogs, and OS integration:** native menu bars (`App::menu`), pop-up/context
-  menus (`Tx::popup_menu`), system status/tray items (`App::tray`: macOS `NSStatusItem`, Windows
-  notification icons, Linux StatusNotifierItem), global shortcuts (`App::shortcuts`), native file
+- **Menus, trays, dialogs, and OS integration:** native menu bars (`App::menu_item`,
+  `App::standard_menus`), pop-up/context menus (`Tx::popup_menu`), system status/tray items
+  (`rune::Tray::new` / `TraySpec`: macOS `NSStatusItem`, Windows notification icons, Linux
+  StatusNotifierItem), global shortcuts (`App::global_shortcut`, `App::global_shortcut_hold`,
+  `App::global_shortcut_named`, `App::global_double_press`), native file
   dialogs (`native-file-dialog`) and modal alerts (`MessageDialog`), OS file drops (`on_drop_files`, `on_file_drag` across macOS,
   Windows, Wayland, and X11) and outbound drags (`drag_out` across macOS, Windows, Wayland, and
   X11 XDND v5), launch-at-login (`rune::login_item`), Spotlight indexing (`rune::spotlight`),
@@ -414,8 +454,8 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
     `window.create` → `window.native` (`event_loop.create_window`), `window.frame_installed`,
     `window.framed`, `window.a11y`, and `gpu.*` / `renderer.*`.
   - *App-controlled (move slow work to `App::on_ready`):* time in `main` before `App::run`,
-    `loop.resumed` → `text.begin` (`AppSpec::init`), `text.begin` → `text.fonts` (`AppSpec::fonts`),
-    `app.setup` → `app.setup.done` (`AppSpec::setup`), `window.created` (`App::on_window` /
+    `loop.resumed` → `text.begin` (`AppSpec.init`), `text.begin` → `text.fonts` (`AppSpec.fonts`),
+    `app.setup` → `app.setup.done` (`AppSpec.setup`), `window.created` (`App::on_window` /
     `WindowSpec::on_created`), and `frame.first.build` (first `view` build and layout).
   - *First-frame completion:* `frame.first.encoded`, `frame.first.presented` (or
     `frame.first.cpu` on CPU-first), `frame.first.gpu_done`, `frame.first.on_display` (real
@@ -467,6 +507,12 @@ the virtual clock.
   ```
 
   Use `{"t": 0.10, "focus_key": "body-editor"}` to move focus directly without a pointer click.
+
+- **Waiting for elements (`wait_s`):** Add `"wait_s": N` to any keyed step (`"tap"`, `"move"`,
+  `"wheel"`, `"drag"`, `"scroll"`, `"focus_key"`, `"drag_files"`/`"drop_files"`) to wait up to `N`
+  seconds for that element to mount before running the step. Because omitted `"type"` defaults to
+  `"tap"`, `{"t": 0.5, "key": "later", "wait_s": 5.0}` waits and then taps `"later"`. To only wait
+  without sending input, write `{"t": 0.5, "type": "wait", "key": "later", "wait_s": 5.0}`.
 
 - **Modifier flags (`cmd` versus `ctrl`):** `"key"`, `"key-up"`, and `"wheel"` steps accept
   boolean modifier flags mapped through `mods_from_script`:
@@ -547,13 +593,13 @@ scripts/rune-hot --manifest ../my-app/Cargo.toml --patch 'src/ui/**/*.rs'
 
 - **What patches live vs restarts:** function-body edits (free functions excluding `main`, and
   inherent `impl` methods) plus value-only `const` edits (when not used in layout/type/discriminant,
-  `const fn`, `static`, or startup contracts) hot-patch in place while preserving `AppSpec::init`
-  state, scroll positions, and active springs; `AppSpec::setup` and `OverlaySpec::setup` also
+  `const fn`, `static`, or startup contracts) hot-patch in place while preserving `AppSpec.init`
+  state, scroll positions, and active springs; `AppSpec.setup` and `OverlaySpec::setup` also
   re-run through the patch table before the view recommits (guard one-time work on app state), and
   panicking patched `setup`, `poll`, `on_key`, or `view` callbacks fall back to startup.
   Signature, struct/type, `static`, layout-determining `const`, import, trait-impl, or dependency
   edits require a restart (`--local` and `scripts/rune-hot` rebuild and relaunch automatically,
-  starting fresh from `AppSpec::init` unless the app opts into `App::dev_state(save, restore)`).
+  starting fresh from `AppSpec.init` unless the app opts into `App::dev_state(save, restore)`).
 - **Headless live loop:** pass `-- --snap-on-patch out.png --hot-control control.json` to emit a
   fresh PNG + `.json` tree on every patch or atomic JSON control command (`tap`, `scroll`,
   `pause`, `step`).

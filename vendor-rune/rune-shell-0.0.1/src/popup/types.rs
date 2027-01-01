@@ -57,6 +57,10 @@ impl fmt::Display for PopupId {
 
 /// Rectangle in parent-surface logical points used for popup anchors, configured geometry, and
 /// usable work-area bounds.
+///
+/// For a root window, these are window points measured from the top-left of the window surface,
+/// including any Rune-drawn client-side title bar (matching `Tx::read_layout` and
+/// `Tx::read_presented`, not root-view `.absolute(x, y)`). See [`PopupPlacement`] for details.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PopupAnchorRect {
     x: f32,
@@ -546,6 +550,9 @@ impl PopupSpec {
     }
 
     /// Controls whether an outside pointer press dismisses this popup (default `true`).
+    ///
+    /// When a grabbing popup is dismissed by an outside press, the press is passed through to the
+    /// window underneath rather than consumed.
     pub const fn dismiss_on_outside_click(mut self, dismiss: bool) -> Self {
         self.dismiss_on_outside_click = dismiss;
         self

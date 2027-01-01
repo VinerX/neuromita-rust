@@ -105,7 +105,12 @@ pub use device::{
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use gpu_loss::RecoverWake;
 pub use loss_latch::GpuLossPolicy;
-pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, write_png};
+pub use offscreen::{
+    OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, OffscreenFrame, OffscreenFrameReport,
+    write_png,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use offscreen::OffscreenTimer;
 #[doc(hidden)] pub use subtree_readback::SubtreeCapture;
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 #[doc(hidden)] pub use surface_setup::SurfaceSetupError;
@@ -152,6 +157,7 @@ pub use rune_render_core::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render_core::PINNED_KINDS;
 pub use rune_render_core::PrewarmEffects;
+pub use rune_render_core::BackdropBlurBatching;
 pub use rune_render_core::BlurPolicy;
 pub use rune_render_core::RenderTier;
 pub use rune_render_core::RendererKind;
@@ -243,22 +249,23 @@ pub use rune_render_core::uber_shader_identity;
 pub use rune_render_core::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
     COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, ClipCurve, CompactGlyphInstance,
-    CompactGlyphRun, CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    CompactGlyphRun, CompactGlyphStyle, ExternalSubmitGuard, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
     GlyphPackRejectReasons, GlyphPackStats, GpuResourceBytes, GpuResourceClass, GpuResourceKind,
     GpuResourceUsage, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
     KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerFilter, LayerSpec, LedgerSummary, LogicalGlyphStats,
-    MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
-    SharedAllocation, SharedHandleKey, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
+    MAX_SPATIAL_NODES, MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
+    SharedAllocation, SharedHandleKey, SpatialNode, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
     WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, layer_mip_level_count, mip_chain_bytes,
-    pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
+    pack_clip_radii, pack_fade, push_blended_draw, push_blended_draw_in_clip,
+    residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
     window_residency_snapshot,
 };
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_render_core::{
     BACKDROP_FILTER_PARAM, BackdropCompositeUniform, DropShadowEntry, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, MAX_DROP_SHADOWS, MAX_SHADER_TEXTURES,
-    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
+    LAYER_MOTION_BLUR_PARAM, LAYER_RENDER_EFFECT_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw, LayerRenderEffectDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
     DrawChunkRef, ShaderError, UploadPrefixProof, affine_bounds, effect_mark,
@@ -345,11 +352,17 @@ pub mod metal {
 
 /// Instanced `wgpu` UI renderer with lazy bounded group layers, partial-damage tracking, and
 /// optional Rune host attachment.
+///
+/// Both fields live behind `Box` so moving `Renderer` by value through window and surface setup
+/// paths (such as `Host::create_gpu`) stays two pointers wide even in unoptimized builds.
 pub struct Renderer {
-    #[doc(hidden)] pub core: rune_render_core::RendererCore,
+    #[doc(hidden)] pub core: Box<rune_render_core::RendererCore>,
     /// Host GPU instance, adapter, and callback state attached once per renderer setup.
-    #[doc(hidden)] pub gpu_host: Option<gpu_loss::GpuHost>,
+    #[doc(hidden)] pub gpu_host: Option<Box<gpu_loss::GpuHost>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Renderer>() == 2 * std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<Option<Renderer>>() == 2 * std::mem::size_of::<usize>());
 
 impl Renderer {
     #[doc(hidden)]

@@ -17,6 +17,7 @@ use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
 use crate::window::shell_hooks::ShortcutsGuard;
 
+mod peer;
 mod typed;
 
 #[doc(hidden)] pub use typed::TypedWindowApp;
@@ -251,11 +252,19 @@ pub(super) fn memory_warning_app_with_drop(
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
     fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard);
     fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool);
+    /// Runs a [`Tx::in_window`](crate::Tx::in_window) callback against this window's runtime.
+    fn run_window_tx(&mut self, f: Box<dyn FnOnce(&mut crate::Tx)>) -> bool;
     fn has_updates(&self) -> bool;
     /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
     fn sync_shared_state(&mut self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
+    /// Whether this primary host's app still has live keep-alive shared peer windows.
+    fn has_live_shared_peers(&self) -> bool { false }
+    /// Records that this window's native menu bar now takes menu picks.
+    fn set_menu_focus(&self, _focused: bool) {}
+    /// Clears menu focus if this peer still owns the focused menu target.
+    fn clear_menu_focus(&self) {}
     fn close_shared(&mut self);
     fn has_compositor(&self) -> bool;
     fn compositor_supports_cpu(&self) -> bool;
@@ -328,8 +337,23 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.cancel_shares(app));
     }
 
+    #[doc(hidden)] pub fn auth_session_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_auth_sessions(app));
+    }
+
     #[doc(hidden)] pub fn user_presence_cancel(&mut self) {
         self.driver(|rt, app| rt.cancel_user_presence(app));
+    }
+
+    #[doc(hidden)] pub fn payment_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_payments(app));
+    }
+
+    #[doc(hidden)] pub fn cancel_registered_sheets(&mut self) {
+        if crate::runtime::hooks::share_registered() { self.share_cancel(); }
+        if crate::runtime::hooks::auth_session_registered() { self.auth_session_cancel(); }
+        if crate::runtime::hooks::user_presence_registered() { self.user_presence_cancel(); }
+        if crate::runtime::hooks::payment_registered() { self.payment_cancel(); }
     }
 
     #[doc(hidden)] pub fn frame_capture_cancel(&mut self, error: crate::CaptureError) {

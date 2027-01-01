@@ -13,6 +13,7 @@ use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::{Connection, EventQueue, Proxy};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use rune_wayland::xdg::shell::client::xdg_surface::XdgSurface;
 use rune_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
@@ -27,6 +28,7 @@ use super::types::{
 use super::{CONTROLLERS, DisplaySlot, PENDING_WAKERS, RawOpenParams, drain_pending_and_wake};
 use crate::platform::layer_shell_machine::frame_callback;
 use crate::platform::wayland::drop::watch::{destroy_globals, seat_globals};
+use crate::platform::wayland::drop::wire::overlay::OverlayRegistration;
 use crate::platform::wayland::{
     drain_queue, foreign_connection_is_dead, forget_foreign_connection,
 };
@@ -37,6 +39,7 @@ use crate::window::display_queue::{DisplayQueueWatch, watch_display_queue};
     /// Declared FIRST so even if `Drop` panics mid-loop, every popup's `gpu_surface` (the first
     /// field of `PopupProxies`) drops strictly before `state`, `queue`, `globals`, and `conn`.
     #[doc(hidden)] pub popups: FxHashMap<WirePopupKey, PopupProxies>,
+    pub(super) drop_regs: FxHashMap<WirePopupKey, OverlayRegistration>,
     creation_order: Vec<WirePopupKey>,
     watch: Option<DisplayQueueWatch>,
     #[doc(hidden)] pub state: QueueState,
@@ -128,6 +131,7 @@ impl DisplayPopups {
             compositor,
             wm_base,
             popups: FxHashMap::default(),
+            drop_regs: FxHashMap::default(),
             creation_order: Vec::new(),
             watch: None,
             dead: false,
@@ -145,10 +149,12 @@ impl DisplayPopups {
     }
 
     #[doc(hidden)] pub fn has_pending(&self) -> bool {
-        !self.dead && self.queue.prepare_read().is_none()
+        !self.dead
+            && (self.queue.prepare_read().is_none()
+                || self.drop_regs.values().any(OverlayRegistration::has_pending))
     }
 
-    fn notify_display_lost_once(&mut self) {
+    pub(super) fn notify_display_lost_once(&mut self) {
         if !self.display_lost_emitted {
             self.display_lost_emitted = true;
             self.state.broadcast_event(WirePopupEvent::DisplayLost);
@@ -166,7 +172,8 @@ impl DisplayPopups {
             return self.state.take_wakers_to_fire();
         }
         self.state.flush_pending_keyboard_leaves();
-        if self.state.needs_flush {
+        self.pump_drop_regs();
+        if !self.dead && self.state.needs_flush {
             self.state.needs_flush = false;
             if self.queue.flush().is_err() && foreign_connection_is_dead(&self.conn) {
                 self.dead = true;
@@ -210,12 +217,24 @@ impl DisplayPopups {
     }
 
     /// # Safety
-    /// If `req.parent_popup` is `None`, `req.parent_xdg_surface` (when `Some`) must be a valid,
-    /// live `xdg_surface*` belonging to `self.conn`.
+    /// `ptr` must be a live `zwlr_layer_surface_v1*` on `self.conn` owned by the same UI thread.
+    #[allow(unsafe_code)]
+    unsafe fn wrap_parent_layer_surface(&self, ptr: NonNull<c_void>) -> Option<ZwlrLayerSurfaceV1> {
+        // SAFETY: caller guarantees `ptr` is a live `zwlr_layer_surface_v1*` on this display for
+        // the duration of this synchronous call; dropping the Rust proxy does not send `.destroy()`.
+        let id = unsafe { ObjectId::from_ptr(ZwlrLayerSurfaceV1::interface(), ptr.as_ptr().cast()) }.ok()?;
+        ZwlrLayerSurfaceV1::from_id(&self.conn, id).ok()
+    }
+
+    /// # Safety
+    /// If `req.parent_popup` is `None`, `parent_layer_surface` (when `Some`) must be a live
+    /// `zwlr_layer_surface_v1*` and `req.parent_xdg_surface` (when `Some`) must be a live
+    /// `xdg_surface*`, each belonging to `self.conn`.
     #[allow(unsafe_code)]
     #[doc(hidden)] pub unsafe fn open_popup(
         &mut self,
         req: RawOpenParams<'_>,
+        parent_layer_surface: Option<NonNull<c_void>>,
         parent_surface_id: Option<u32>,
         surface_mode: SurfaceMode,
     ) -> (
@@ -225,7 +244,7 @@ impl DisplayPopups {
         // Drain pending seat removals / capability updates before choosing the grab seat.
         let mut wakers = self.drain_pending();
         // SAFETY: caller contract forwarded directly to `open_popup_inner`.
-        let res = unsafe { self.open_popup_inner(req, parent_surface_id, surface_mode) };
+        let res = unsafe { self.open_popup_inner(req, parent_layer_surface, parent_surface_id, surface_mode) };
         wakers.extend(self.state.take_wakers_to_fire());
         (res, wakers)
     }
@@ -236,14 +255,19 @@ impl DisplayPopups {
     unsafe fn open_popup_inner(
         &mut self,
         req: RawOpenParams<'_>,
+        parent_layer_surface: Option<NonNull<c_void>>,
         parent_surface_id: Option<u32>,
         surface_mode: SurfaceMode,
     ) -> Result<OpenWireResult, PopupFallbackReason> {
+        enum ParentRole {
+            Xdg(XdgSurface),
+            Layer(ZwlrLayerSurfaceV1),
+        }
         if self.is_dead() {
             return Err(PopupFallbackReason::BackendError);
         }
 
-        let (parent_xdg, effective_parent_geom, effective_root_surface_id) =
+        let (parent_role, effective_parent_geom, effective_root_surface_id) =
             if let Some(parent_id) = req.parent_popup {
                 let parent_key = WirePopupKey {
                     host_id: req.key.host_id,
@@ -260,10 +284,15 @@ impl DisplayPopups {
                     .get(&parent_key)
                     .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
                 (
-                    proxies.xdg_surface.clone(),
+                    ParentRole::Xdg(proxies.xdg_surface.clone()),
                     Some(ParentGeometry::zero_origin(pw, ph)),
                     inherited_root,
                 )
+            } else if let Some(layer_ptr) = parent_layer_surface {
+                // SAFETY: guaranteed by `open_popup` caller contract.
+                let layer = unsafe { self.wrap_parent_layer_surface(layer_ptr) }
+                    .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+                (ParentRole::Layer(layer), req.parent_geometry, parent_surface_id)
             } else {
                 let ptr = req
                     .parent_xdg_surface
@@ -271,7 +300,7 @@ impl DisplayPopups {
                 // SAFETY: guaranteed by `open_popup` caller contract.
                 let xdg = unsafe { self.wrap_parent_xdg_surface(ptr) }
                     .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-                (xdg, req.parent_geometry, parent_surface_id)
+                (ParentRole::Xdg(xdg), req.parent_geometry, parent_surface_id)
             };
 
         let version = self.wm_base.version();
@@ -355,7 +384,16 @@ impl DisplayPopups {
 
         let xdg_surface = self.wm_base.get_xdg_surface(&wl_surface, &qh, req.key);
         let positioner = build_positioner(&self.wm_base, &self.queue.handle(), &params);
-        let xdg_popup = xdg_surface.get_popup(Some(&parent_xdg), &positioner, &qh, req.key);
+        let xdg_popup = match &parent_role {
+            ParentRole::Xdg(parent_xdg) => {
+                xdg_surface.get_popup(Some(parent_xdg), &positioner, &qh, req.key)
+            }
+            ParentRole::Layer(parent_layer) => {
+                let popup = xdg_surface.get_popup(None, &positioner, &qh, req.key);
+                parent_layer.get_popup(&popup);
+                popup
+            }
+        };
         positioner.destroy();
 
         // Explicit grab MUST precede the initial `wl_surface.commit()` (`invalid_grab`).
@@ -459,6 +497,7 @@ impl DisplayPopups {
     }
 
     fn destroy_single_popup(&mut self, key: WirePopupKey, dead: bool) {
+        self.unregister_drop_reg(key, dead);
         self.creation_order.retain(|k| *k != key);
         let staged_grab_seat = self.state.staged.remove(&key).and_then(|s| s.grab_seat);
         let grab_seat = self.state.remove_grab_entry(key).or(staged_grab_seat);
@@ -519,9 +558,53 @@ impl DisplayPopups {
         (watch, wakers)
     }
 
+    /// Destroys every live popup rooted at `parent_surface_id` (plus any upper `grab_stack` entries
+    /// and transitive descendants) in strict reverse `creation_order`, queuing `PopupDone` for each
+    /// so `PopupHost` observes the dismissal even when the app did not call `handle_parent_closed`.
+    #[doc(hidden)] pub fn destroy_for_parent_surface(
+        &mut self,
+        parent_surface_id: u32,
+    ) -> (Option<DisplayQueueWatch>, Vec<Rc<dyn Fn()>>) {
+        let targets: Vec<WirePopupKey> = self
+            .creation_order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|key| {
+                self.state
+                    .staged
+                    .get(key)
+                    .and_then(|s| s.root_surface_id)
+                    == Some(parent_surface_id)
+            })
+            .collect();
+        if targets.is_empty() {
+            return (None, Vec::new());
+        }
+        let mut dropped_watch = None;
+        let mut wakers = Vec::new();
+        for key in targets {
+            if !self.popups.contains_key(&key) {
+                continue;
+            }
+            let (watch, mut batch) = self.destroy_popup(key);
+            self.state.push_event(
+                key.host_id,
+                WirePopupEvent::PopupDone { id: key.popup_id },
+            );
+            batch.extend(self.state.take_wakers_to_fire());
+            if watch.is_some() {
+                dropped_watch = watch;
+            }
+            wakers.extend(batch);
+        }
+        (dropped_watch, wakers)
+    }
+
     /// Destroys or abandons all live popups in reverse `creation_order` (dropping every
     /// `gpu_surface` strictly before any pending frame callback or Wayland role/surface proxy).
     fn drain_all_popups(&mut self, dead: bool) {
+        self.unregister_all_drop_regs(dead);
         let backend = self.conn.backend();
         self.state.grab_stack.clear();
         for key in self.creation_order.drain(..).rev() {

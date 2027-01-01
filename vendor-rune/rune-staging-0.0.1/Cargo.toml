@@ -36,6 +36,11 @@ default-features = false
 path = '..\rune-gpu'
 default-features = false
 
+[target.'cfg(target_os = "windows")'.dev-dependencies.rune-gpu]
+path = '..\rune-gpu'
+features = ["dx12-backend"]
+default-features = false
+
 [target.'cfg(target_vendor = "apple")'.dev-dependencies.rune-gpu]
 path = '..\rune-gpu'
 features = ["metal-backend"]
@@ -80,4 +85,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

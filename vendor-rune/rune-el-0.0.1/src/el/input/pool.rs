@@ -305,11 +305,13 @@ impl InputSpec {
         self.byte_order_override = None;
         self.viewport_text_fill = None;
         self.decorations = SharedSpans::EMPTY;
+        self.decorations_with_preedit = false;
         self.decoration_strikes = Vec::new();
         self.decoration_double_strikes = Vec::new();
         self.decoration_double_underlines = Vec::new();
         self.decoration_overlines = Vec::new();
         self.decoration_lines = Vec::new();
+        self.decoration_span_boxes = Vec::new();
         self.highlights = Vec::new();
         self.line_fills = Vec::new();
         self.line_widgets = Vec::new();
@@ -318,6 +320,7 @@ impl InputSpec {
         self.span_styles = Vec::new();
         self.rich_style = crate::edit::RichStyle::default();
         self.code_block_style = crate::edit::CodeBlockStyle::DEFAULT;
+        self.inline_code_box = None;
         self.pill_icon = None;
         self.pill_image = None;
         self.pill_inline_image = None;
@@ -355,6 +358,7 @@ impl InputSpec {
         self.autofill = None;
         self.autocapitalize = None;
         self.autocorrect = None;
+        self.private_input = false;
         self.writing_tools = WritingTools::Default;
         self.substitutions_override = None;
         self.text_replacements = None;

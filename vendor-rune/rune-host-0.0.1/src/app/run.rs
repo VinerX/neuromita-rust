@@ -228,8 +228,63 @@ impl<S: 'static> App<S> {
     /// Start without a window; `AppHandle::open` or `activate` shows it. Implies `keep_running`.
     pub fn windowless(mut self) -> Self {
         self.open = false;
+        self.windowless_if = None;
         self.keep_running = true;
         self
+    }
+
+    /// Decide whether to start without a window once the OS [`LaunchReason`](super::LaunchReason)
+    /// is captured, before the first window is created.
+    ///
+    /// On macOS, AppKit only delivers the launch `kAEOpenApplication` Apple Event during
+    /// `applicationDidFinishLaunching:` (after `App` is built), so this predicate runs there and
+    /// skips speculative pre-launch GPU/font warm-up and early pre-`finishLaunching` init. When
+    /// `predicate` returns `true`, the app starts without a window and implies
+    /// [`keep_running`](Self::keep_running), matching [`windowless`](Self::windowless).
+    pub fn windowless_if(
+        mut self,
+        predicate: impl FnOnce(super::LaunchReason) -> bool + 'static,
+    ) -> Self {
+        self.windowless_if = Some(Box::new(predicate));
+        self
+    }
+
+    /// Start without a window when the OS launched this process as a login item
+    /// ([`LaunchReason::LoginItem`](super::LaunchReason::LoginItem)); otherwise open normally.
+    ///
+    /// Equivalent to `self.windowless_if(LaunchReason::is_login_item)`.
+    pub fn windowless_at_login(self) -> Self {
+        self.windowless_if(super::LaunchReason::is_login_item)
+    }
+
+    /// Evaluates any deferred [`windowless_if`](Self::windowless_if) predicate against `reason`.
+    #[doc(hidden)]
+    pub fn apply_launch_reason(&mut self, reason: super::LaunchReason) {
+        if let Some(predicate) = self.windowless_if.take()
+            && predicate(reason)
+        {
+            self.open = false;
+            self.keep_running = true;
+        }
+    }
+
+    /// Whether this app must wait for the OS launch reason before creating its first window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn needs_launch_reason(&self) -> bool {
+        self.windowless_if.is_some()
+    }
+
+    /// Whether this app itself (ignoring attached secondary windows) opens or prewarms a native
+    /// surface at launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn opens_at_launch_self(&self) -> bool {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let has_launch_overlay = false;
+        (self.open && self.windowless_if.is_none()) || has_launch_overlay
     }
 
     /// Whether this app (or any secondary window / overlay registered on it) opens or prewarms a
@@ -237,13 +292,8 @@ impl<S: 'static> App<S> {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     #[doc(hidden)] pub fn opens_at_launch(&self) -> bool {
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let has_launch_overlay = false;
-        self.open
+        self.opens_at_launch_self()
             || self.windows.iter().any(crate::AnyWindowSpec::opens_at_launch)
-            || has_launch_overlay
     }
 
     /// Closing the window, or a failed window creation, keeps the app and event loop running
@@ -280,6 +330,32 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn release_gpu_when_minimized(mut self, after: std::time::Duration) -> Self {
         self.release_gpu_minimized = Some(after);
+        self
+    }
+
+    /// On macOS, detaches and releases only this window's `CAMetalLayer` surface once the window
+    /// stays hidden, minimized, or inside a hidden application (`Tx::hide_app` / Command-H) for
+    /// `after`, while keeping the native window, GPU device, renderer, node tree, focus, scroll
+    /// state, and GPU caches intact. This frees the last presented full-size drawable retained by
+    /// `CAMetalLayer`'s image queue without paying for a window or GPU device rebuild on reopen.
+    ///
+    /// Showing, unminimizing, or uncovering the window recreates the surface on the same GPU
+    /// device automatically without counting as a device loss or software-fallback strike.
+    /// Detaching waits until any pending native full-screen exit or in-flight drawable finishes.
+    ///
+    /// Disabled by default (`None`). Ignored on launchers, non-macOS platforms, mobile, and the
+    /// web.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Tray Tool", (800.0, 600.0), || (), |_, _| el()))
+    ///     .release_surface_when_hidden(Duration::from_secs(5))
+    ///     .run();
+    /// ```
+    pub fn release_surface_when_hidden(mut self, after: std::time::Duration) -> Self {
+        self.release_surface_hidden = Some(after);
         self
     }
 
@@ -388,6 +464,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")))]
             Err(StartError::Window(WITHOUT_TOOLING.into()))
         } else {
+            self.prepare_crash_capture();
             if self.open && let Some(name) = args.scene.as_deref() {
                 resolve_scene(&self.spec, name).map_err(StartError::Headless)?;
             }
@@ -456,6 +533,9 @@ impl<S: 'static> App<S> {
         }
         if let Some(policy) = self.window_options.blur_policy_override() {
             self.runtime.blur_policy = policy;
+        }
+        if let Some(policy) = self.window_options.backdrop_blur_batching_override() {
+            self.runtime.backdrop_blur_batching = policy;
         }
         if let Some(on) = self.window_options.text_drag_and_drop_override() {
             self.runtime.text_drag_and_drop = on;

@@ -49,6 +49,13 @@ pub enum ClipboardReadKind {
         /// Requested MIME type string (for example `"text/plain;charset=utf-8"`).
         mime: String,
     },
+    /// macOS shared Find pasteboard (`NSPasteboardNameFind`) plain-text read queued by
+    /// [`Tx::read_find`](crate::Tx::read_find) or
+    /// [`Tx::read_find_erased`](crate::Tx::read_find_erased).
+    ///
+    /// Settle with [`Runtime::complete_find_read`](crate::Runtime::complete_find_read) (or
+    /// [`Runtime::complete_clipboard_read_empty`](crate::Runtime::complete_clipboard_read_empty)).
+    Find,
 }
 
 /// One outbound clipboard or Linux primary-selection read request queued by a handler on
@@ -66,11 +73,20 @@ pub struct ClipboardReadRequest {
     pub id: u64,
     /// Which clipboard read operation and optional MIME type was requested.
     pub kind: ClipboardReadKind,
+    /// Optional per-read byte limit, idle timeout, and cancellation handle supplied to
+    /// [`Tx::read_clipboard_format_with`](crate::Tx::read_clipboard_format_with) or
+    /// [`Tx::read_primary_selection_format_with`](crate::Tx::read_primary_selection_format_with).
+    pub options: Option<crate::ClipboardReadOptions>,
 }
 
 impl ClipboardReadRequest {
     #[doc(hidden)]
     pub fn from_parts(id: u64, kind: ClipboardReadKind) -> Self {
-        Self { id, kind }
+        Self { id, kind, options: None }
+    }
+
+    #[doc(hidden)]
+    pub fn from_parts_with(id: u64, kind: ClipboardReadKind, options: Option<crate::ClipboardReadOptions>) -> Self {
+        Self { id, kind, options }
     }
 }

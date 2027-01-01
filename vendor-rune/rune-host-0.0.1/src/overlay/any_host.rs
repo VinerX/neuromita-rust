@@ -112,6 +112,8 @@ impl AnyHost for OverlayHost {
     fn finished(&self) -> bool {
         self.core.closed
     }
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> { self.core.work_interval_budget() }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }
@@ -138,18 +140,22 @@ impl AnyHost for OverlayHost {
     }
 
     fn wants_display_watch(&self) -> bool {
-        !self.core.closed && !self.core.shared.is_closed() && self.app.has_on_displays()
+        !self.core.closed && !self.core.shared.is_closed() && (self.app.has_on_displays() || cfg!(target_os = "windows"))
     }
 
     fn displays_changed(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         event: &crate::DisplayEvent,
         displays: &[crate::Display],
     ) {
         if self.core.closed || self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        self.core.sync_windows_display_change(&mut *self.app, event_loop);
+        #[cfg(not(target_os = "windows"))]
+        let _ = event_loop;
         if self.app.notify_displays(event, displays) {
             finish_overlay_notify(&mut self.core, &mut *self.app);
         }
@@ -227,10 +233,12 @@ impl AnyHost for OverlayHost {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.core.after_hidden.sync = None;
+            self.core.clear_raw_handles();
             let _ = self.core.surface.take_live();
             let _ = self.core.surface.take_parked();
             crate::overlay::surface::clear_detached_render_tier(self.app.rt_mut());
             self.core.wayland_globals = None;
+            self.core.owned_display = None;
         }
     }
 
@@ -463,7 +471,9 @@ impl AnyHost for OverlayHost {
             }
             _ => {}
         }
-        if !core.presence.shown() { return; }
+        if !core.presence.shown() {
+            return core.handle_hidden_window_event(app, event_loop, &event);
+        }
         #[cfg(all(
             unix,
             not(target_os = "macos"),
@@ -630,6 +640,8 @@ impl AnyHost for OverlayHost {
             crate::platform::wayland::drop::ensure_clipboard_for_event_loop(_event_loop);
         }
         core.poll_activation_tokens(crate::time::now());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let more = more | core.sync_native_drop_target(app.rt_mut());
         core.apply_cursor(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

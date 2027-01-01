@@ -87,6 +87,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         pinh: &Inh,
         pcold_buf: Option<&InhCold>,
         resolved_fill: Color,
+        fill_replace_w: f32,
         stuck_k: f32,
         focus_flat: bool,
         native_material: Option<f32>,
@@ -109,7 +110,18 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             && blur_hole.is_none()
             && (n.material.is_none() || n.vis.shadow_outside);
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
-        let solid = casts && fill_a >= 1.0;
+        let grad_opaque = casts && fill_a < 1.0 && fill_replace_w <= 0.0 && (
+            n.vis.gradient.as_deref().is_some_and(|g| {
+                self.color(n.id, P_GRADIENT[0], g[0]).a >= 1.0
+                    && self.color(n.id, P_GRADIENT[1], g[1]).a >= 1.0
+            }) || n.vis.radial.as_deref().is_some_and(|rg| {
+                rg.stops.len() >= 2 && rg.stops.iter().enumerate().all(|(k, &(_, c))| {
+                    let c = if k < P_RADIAL.len() { self.color(n.id, P_RADIAL[k], c) } else { c };
+                    c.a >= 1.0
+                })
+            })
+        );
+        let solid = casts && (fill_a >= 1.0 || grad_opaque);
         let (pc_cm, pc_rounded) = {
             let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
             (pc.color_matrix, pc.rounded)
@@ -124,13 +136,11 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         let opaque = solid
             && o >= 1.0
             && slant == 0.0
-            && n.vis.gradient.is_none()
-            && n.vis.radial.is_none()
             && !n.vis.has_surface()
             && fade == [0.0; 4]
             && round_opaque
             && matrix_opaque;
-        let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
+        let see_through = casts && !solid && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| {
             crate::system_material::clamp_radius(radii, w, h)
                 * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 }
@@ -149,6 +159,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
                 .or(windows_blur_hole)
                 .or(blur_hole)
                 .or(dim_hole),
+            frame_hole: rounded.is_none() && fade == [0.0; 4] && !self.paint.spatial.has_open() && !pinh.in_cache(),
             opaque,
         };
         shadow_paint::push_node_outer_shadows(
@@ -404,7 +415,9 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
                     }
                     crate::el::GradientGeometry::Linear { angle } => {
                         let (sin, cos) = angle.sin_cos();
-                        let (dx, dy) = (sin, -cos);
+                        // Drop the ~1e-7 `f32::to_radians()` residual on 0°/90°/180°/270° axes.
+                        let dx = if sin.abs() <= 2.5e-7 { 0.0 } else { sin };
+                        let dy = if cos.abs() <= 2.5e-7 { 0.0 } else { -cos };
                         let span = (dx.abs() * w + dy.abs() * h).max(1e-3);
                         ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, slant])
                     }
@@ -535,7 +548,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             && n.vis.backdrop_blur == 0.0
             && n.material.is_none()
             && n.native_view.is_none()
-            && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none())
+            && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.render_effect.is_none() && c.glyph_run.is_none())
             && !n.vis_flags.cache()
             && n.vis.shadows.is_empty()
             && !self.motion.has_retreating_shadows(n.id)
@@ -602,8 +615,13 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             _ => radii.map(|v| if v != 0.0 { v + g.copysign(v) } else { 0.0 }),
         };
         if c.a > 0.0 && ol.width > 0.0 {
-            let (gx, ol_uv) = if slant != 0.0 && h > 0.0 {
-                let t = slant.clamp(-(w / h), w / h);
+            let max_t = if slant != 0.0 && slant.is_finite() && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+                w / h
+            } else {
+                0.0
+            };
+            let (gx, ol_uv) = if max_t.is_finite() && max_t > 0.0 {
+                let t = slant.clamp(-max_t, max_t);
                 (g * ((1.0 + t * t).sqrt() + t.abs()), [t, 0.0, 0.0, -1.0])
             } else {
                 (g, [0.0; 4])
@@ -758,7 +776,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintBuildPrimitivesColdCoreExt {
-    fn paint_node_outer_shadows_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], o: f32, srgb: bool, k_px: f32, slant: f32, clip: [f32; 4], fade: [f32; 4], rounded: Option<([f32; 4], [f32; 4])>, pinh: &Inh, pcold_buf: Option<&InhCold>, resolved_fill: Color, stuck_k: f32, focus_flat: bool, native_material: Option<f32>, wayland_blur_hole: Option<f32>, windows_blur_hole: Option<f32>, blur_hole: Option<f32>);
+    fn paint_node_outer_shadows_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], o: f32, srgb: bool, k_px: f32, slant: f32, clip: [f32; 4], fade: [f32; 4], rounded: Option<([f32; 4], [f32; 4])>, pinh: &Inh, pcold_buf: Option<&InhCold>, resolved_fill: Color, fill_replace_w: f32, stuck_k: f32, focus_flat: bool, native_material: Option<f32>, wayland_blur_hole: Option<f32>, windows_blur_hole: Option<f32>, blur_hole: Option<f32>);
     fn record_native_view_for_paint_cold(&mut self, i: usize, r: [f32; 4], radii: [f32; 4], effective_opacity: f32, pinh_clip: [f32; 4], content_clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], vp: [f32; 4], turn_index: u32, in_open_layer: bool, isolate: bool, in_cache: bool) -> bool;
     fn build_dashed_border_cold(&self, i: usize, arg0: [f32; 2], r: [f32; 4], w: f32, h: f32, radii: [f32; 4], border: [f32; 4], border_bottom: Option<[f32; 4]>, bw: f32, blur: f32, s: f32, stroke_sc: f32, loop_value: Option<f32>, clip: [f32; 4], fade: [f32; 4]) -> Instance;
     fn paint_border_linear_gradient_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], inner: [f32; 4], inner_radii: [f32; 4], o: f32, srgb: bool, clip: [f32; 4], fade: [f32; 4]);

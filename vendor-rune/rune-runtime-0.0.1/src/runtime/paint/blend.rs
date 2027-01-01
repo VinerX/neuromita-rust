@@ -36,6 +36,20 @@ impl RuntimeCore {
         self.paint.srgb_blend()
     }
 
+    /// Enables or disables element-local TPDF dithering for gradients, soft shadows, and flagged
+    /// isolated-layer composites on 8-bit render targets (`true` by default), matching `App::dither`.
+    pub fn set_dither(&mut self, enabled: bool) {
+        if self.paint.dither != enabled {
+            self.paint.dither = enabled;
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether element-local TPDF dithering is enabled on 8-bit render targets (`true` by default).
+    pub fn dither(&self) -> bool {
+        self.paint.dither
+    }
+
     /// Sets the requested wide-color drawable depth (`App::wide_color_depth` /
     /// `Tx::set_wide_color_depth`).
     pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
@@ -137,6 +151,30 @@ impl RuntimeCore {
 
     pub fn font_smoothing(&self) -> FontSmoothing {
         self.text.font_smoothing()
+    }
+
+    /// Overrides numeric text raster tuning (dilation weight, coverage gamma, and DirectWrite
+    /// contrast) layered on top of [`Self::font_smoothing`] from the next frame.
+    pub fn set_text_tuning(&mut self, tuning: crate::text::TextTuning) {
+        if self.text.set_text_tuning(tuning) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Active numeric text raster tuning overrides.
+    pub fn text_tuning(&self) -> crate::text::TextTuning {
+        self.text.text_tuning()
+    }
+
+    /// Re-resolves [`FontSmoothing::System`] when the host OS font-smoothing generation changed
+    /// (Windows `WM_SETTINGCHANGE`). Returns `true` when the generation advanced so the host can
+    /// also refresh per-monitor subpixel order.
+    #[doc(hidden)] pub fn sync_system_font_smoothing_if_changed(&mut self) -> bool {
+        let (gen_changed, mode_changed) = self.text.sync_system_font_smoothing_if_changed();
+        if mode_changed {
+            self.commit.dirty = true;
+        }
+        gen_changed
     }
 
     /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
@@ -409,7 +447,7 @@ fn icon_inst_mode(
 #[inline]
 fn scale_premul_brightness(c: &mut [f32; 4], brightness: f32, srgb: bool) {
     let a = c[3];
-    if a <= 1e-6 {
+    if !a.is_finite() || a <= 1e-6 || !brightness.is_finite() {
         return;
     }
     if brightness <= 0.0 {
@@ -565,5 +603,29 @@ fn map_instance_colors(instances: &mut [Instance], mut f: impl FnMut(&mut [f32; 
         uv: [0.0; 4],
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),
+    }
+}
+
+#[cfg(test)]
+mod brightness_tests {
+    use super::scale_premul_brightness;
+
+    #[test]
+    fn scale_premul_brightness_ignores_non_finite_alpha_and_brightness() {
+        for srgb in [true, false] {
+            for a in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+                let mut c = [0.5, 0.25, 0.1, a];
+                scale_premul_brightness(&mut c, 1.5, srgb);
+                assert_eq!(c[0..3], [0.5, 0.25, 0.1]);
+            }
+            for b in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut c = [0.5, 0.25, 0.1, 0.8];
+                scale_premul_brightness(&mut c, b, srgb);
+                assert_eq!(c, [0.5, 0.25, 0.1, 0.8]);
+            }
+        }
+        let mut ok = [0.5, 0.2, 0.0, 0.8];
+        scale_premul_brightness(&mut ok, 2.0, true);
+        assert_eq!(ok, [0.8, 0.4, 0.0, 0.8]);
     }
 }

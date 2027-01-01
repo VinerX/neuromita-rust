@@ -351,6 +351,39 @@ fn gather_bounds_inline_matches_gather_bounds_across_small_medium_and_overflow()
         let inline = gather_bounds_inline(|| input.iter().copied(), size).expect("fits MAX_RECTS");
         assert_eq!(inline.as_slice(), expected.as_slice(), "parity mismatch for count={count}");
     }
+
+    // 64 disjoint rects plus one neighbor stays on the exact near-merge path with inline parity.
+    let mut boundary: Vec<[i32; 4]> = (0..64usize)
+        .map(|i| {
+            let x = (i % 8) as i32 * 200 + 10;
+            let y = (i / 8) as i32 * 200 + 10;
+            [x, y, x + 10, y + 10]
+        })
+        .collect();
+    boundary.push([22, 10, 30, 20]);
+    let expected = gather_bounds(boundary.iter().copied(), size);
+    let inline = gather_bounds_inline(|| boundary.iter().copied(), size).expect("fits MAX_RECTS");
+    assert_eq!(inline.as_slice(), expected.as_slice(), "parity mismatch at 64-rect boundary");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gather_bounds_large_disjoint_grid_covers_every_rect_and_matches_inline() {
+    let size = (4096u32, 4096u32);
+    let input: Vec<[i32; 4]> = (0..50i32)
+        .flat_map(|y| (0..50i32).map(move |x| [x * 16, y * 16, x * 16 + 1, y * 16 + 1]))
+        .collect();
+    let out = gather_bounds(input.iter().copied(), size);
+    assert!(!out.is_empty() && out.len() <= 8);
+    for &[x0, y0, x1, y1] in &input {
+        let p = [(x0 - 2).max(0), (y0 - 2).max(0), (x1 + 2).min(4096), (y1 + 2).min(4096)];
+        assert!(
+            out.iter().any(|o| o[0] <= p[0] && o[1] <= p[1] && p[2] <= o[2] && p[3] <= o[3]),
+            "uncovered padded rect {p:?}"
+        );
+    }
+    let inline = gather_bounds_inline(|| input.iter().copied(), size).expect("fits MAX_RECTS");
+    assert_eq!(inline.as_slice(), out.as_slice());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -388,11 +421,7 @@ fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_
         fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&rune_gpu::Device)) { f(&self.0); }
     }
 
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some((device, _queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
-    }) else {
+    let Some((device, _queue)) = crate::test_gpu::real_device_and_queue() else {
         return;
     };
 

@@ -76,6 +76,16 @@ impl AppDragState {
     }
 
     #[inline]
+    pub(crate) fn push_handoff_fallbacks(
+        &mut self,
+        path: &str,
+        on_start: Option<crate::el::PressFn>,
+        on_end: Option<crate::el::DragEndFn>,
+    ) {
+        self.fallbacks.push(path, on_start, on_end);
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn take_handoff_drag_start(&mut self, path: &str) -> Option<crate::el::PressFn> {
         self.fallbacks.take_start(path)
     }
@@ -123,6 +133,92 @@ impl RuntimeCore {
             grab_offset,
             outside_attempted: false,
         }
+    }
+
+    /// Evaluates the active in-app drag's dual `drag_out` closure without ending the in-app drag
+    /// or queuing an OS `drag_out` request.
+    ///
+    /// Used on Wayland so the `wl_data_source` started at drag threshold can advertise external
+    /// MIME offers alongside the private in-process token (keeping `PromisedFile`, portal, and
+    /// streaming payloads lazy until an external client requests `wl_data_source.send`).
+    #[doc(hidden)] pub fn peek_app_drag_out_item(
+        &self,
+        app: &dyn ViewDriver,
+    ) -> Option<crate::DragItem> {
+        if !self.pointer.os_drag || !self.owns_active_app_drag() {
+            return None;
+        }
+        let AppDragPhase::Dragging { source_path, .. } = &self.pointer.app_drag.phase else {
+            return None;
+        };
+        let dual = self.pointer.app_drag.handoff.as_ref()?;
+        let drag_out_fn = match self.live_index(source_path) {
+            Some(i) => self.tree.node(i).handlers.drag_out.clone(),
+            None => dual.drag_out.clone(),
+        }?;
+        drag_out_fn(app.states_ref()).filter(|item| !item.is_empty())
+    }
+
+    /// Concludes an active in-app drag owned by this window after an external Wayland client
+    /// finished accepting its dual `drag_out` MIME offer on the shared `wl_data_source`.
+    ///
+    /// Reports [`crate::PayloadDragOutcome::HandedOff`] to `on_payload_drag_end` and delivers
+    /// `outcome` to `on_drag_end` (using the captured fallback if the source unmounted mid-drag).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub fn finish_app_drag_external_drop(
+        &mut self,
+        outcome: crate::DragOutcome,
+    ) -> bool {
+        if !self.owns_active_app_drag() {
+            return false;
+        }
+        let (id, source_path) = match &self.pointer.app_drag.phase {
+            AppDragPhase::Dragging { id, source_path, .. } => (*id, source_path.clone()),
+            _ => return false,
+        };
+        if super::global::take_global_if_id(id).is_none() {
+            return false;
+        }
+        if !self.pointer.is_touch_input() {
+            self.sync_primary_pointer(cx::PrimaryPointer::Hover);
+        }
+        let dual = self.pointer.app_drag.handoff.take();
+        self.stop_drag_edge_scroll();
+        let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Handoff);
+        self.app_drag_pointer_leave();
+        self.pointer.app_drag.preview.clear_session();
+        self.pointer.note_button_up(crate::PointerButton::Primary);
+        #[cfg(target_os = "linux")]
+        self.primary_released();
+        self.host.titlebar.release_primary();
+        self.drop_press();
+        for effect in effects {
+            if let AppDragEffect::Finish { source_path: end_path, outcome: payload_outcome, .. } = effect {
+                self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
+                    path: end_path,
+                    outcome: payload_outcome,
+                })));
+            }
+        }
+        let live = self.live_index(&source_path);
+        let on_end = match live {
+            Some(i) => self
+                .tree
+                .node(i)
+                .handlers
+                .on_drag_end
+                .clone()
+                .or_else(|| dual.as_ref().and_then(|d| d.on_end.clone())),
+            None => dual.and_then(|d| d.on_end),
+        };
+        self.pointer.app_drag.fallbacks.push(&source_path, None, on_end);
+        let node_path = live.map_or_else(
+            || source_path.clone(),
+            |i| self.tree.node(i).path.clone(),
+        );
+        self.frame.queue.push(Action::DragEnd(node_path, outcome));
+        self.leave_after_release(true);
+        true
     }
 
     /// Attempts automatic handoff of the active in-app drag owned by this window to an OS
@@ -296,5 +392,53 @@ impl RuntimeCore {
             }
             self.run_pick_reads(app, tx);
         }
+    }
+
+    /// Executes a pending [`crate::Tx::start_drag_out`] request immediately after the calling
+    /// handler finishes: delivers the cancelled `Phase::Up` to the owning `on_drag` handler in
+    /// this frame while leaving `Action::DragStart` queued for the next frame (after the host
+    /// takes `drag_out_request`). Returns `true` when a held `on_drag` was handed off so any
+    /// remaining queued moves for that press are skipped.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn flush_start_drag_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) -> bool {
+        let Some(item) = tx.take_cold(|cold| &mut cold.start_drag_out) else { return false };
+        let start = self.frame.queue.len();
+        if !self.start_drag_out_from_held_drag(item) {
+            return false;
+        }
+        let queued = self.frame.queue.split_off(start);
+        for q in queued {
+            if !matches!(q.action, Action::Drag(..)) {
+                self.frame.queue.push_queued(q);
+                continue;
+            }
+            let _input = crate::input::time::scope(q.at);
+            #[cfg(debug_assertions)]
+            let checks = self.frame.live_checks();
+            let res = self.run_action(app, q.action, q.press_activation, q.mods_snapshot, tx);
+            #[cfg(debug_assertions)]
+            let non_live = res.ran && checks == self.frame.live_checks();
+            #[cfg(not(debug_assertions))]
+            let non_live = res.ran;
+            #[cfg(debug_assertions)]
+            { *ran_other |= non_live; }
+            *handler_ran |= non_live;
+            *ran_shared |= res.shared;
+            if res.ran {
+                *ran = true;
+                *why |= if q.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
+            }
+            self.run_pick_reads(app, tx);
+        }
+        true
     }
 }

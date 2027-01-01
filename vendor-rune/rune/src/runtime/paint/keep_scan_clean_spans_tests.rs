@@ -898,7 +898,9 @@ fn rest_and_trim_after_parking_memo_then_same_topo_commits_stay_in_sync() {
                     .child(text("e").key("m-5"))
             }));
         }
-        root
+        // Keep a live trailing slot so the parked memo sits in the interior and `rest()`'s
+        // trailing-tombstone trim does not shrink `slot_cap` before the no-compaction check.
+        root.child(text("tail").key("tail"))
     }
 
     for use_rest in [true, false] {
@@ -932,4 +934,66 @@ fn rest_and_trim_after_parking_memo_then_same_topo_commits_stay_in_sync() {
             assert_eq!(rt.paint_keep_mismatches(), 0, "use_rest={use_rest} step={step}");
         }
     }
+}
+
+/// Regression for #11867: prepending a virtual list before an existing one gives the earlier
+/// preorder list a higher slot index. `fill_fits` must still keep `virtual_list_nodes` sorted in
+/// ascending slot order so `fast_clean_own` does not sweep across the lower-slot virtual list.
+#[test]
+fn fast_clean_own_stops_at_virtual_lists_with_non_monotonic_slots() {
+    use crate::{GrowthSpec, ScrollSpec, row};
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+
+    struct State {
+        show_first: bool,
+        tick: u32,
+    }
+    fn vlist(key: &'static str, rows_key: &'static str) -> El {
+        let rows = col().key(rows_key).w_full().growth(GrowthSpec::default()).virtual_rows(
+            40,
+            20.0,
+            move |_: &State, at| format!("{key}-{at}").into(),
+            move |_: &State, at| el().w_full().h(20.0).child(text(format!("{key} {at}"))),
+        );
+        col().key(key).w(180.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(rows)
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = row().w_full().h_full().child(text(format!("t{}", s.tick)).key("tick"));
+        if s.show_first {
+            root = root.child(vlist("first", "first-rows"));
+        }
+        root.child(vlist("second", "second-rows"))
+    }
+
+    let mut rt = Runtime::new(State { show_first: false, tick: 0 }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|s, tx| { tx.instant(); s.show_first = true; });
+    for _ in 0..4 { rt.frame(DT); }
+
+    let first_slot = node_idx(&rt, "first-rows");
+    let second_slot = node_idx(&rt, "second-rows");
+    assert!(first_slot > second_slot, "expected non-monotonic slots: first={first_slot}, second={second_slot}");
+    assert!(rt.core().tree.node(first_slot).virtual_list());
+    assert!(rt.core().tree.node(second_slot).virtual_list());
+
+    let wait_fast = |rt: &mut Runtime<State>| {
+        (0..8).any(|_| {
+            rt.clock += DT;
+            rt.paint.keep.or_insert().frame += 1;
+            let _ = rt.build();
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            let k = rt.core().paint.keep.or_init();
+            k.on && k.last_same_topo_fast && k.last_clean_span_fast
+        })
+    };
+    // Non-commit repaints exercise `fast_clean_own` with `stop_vlists = true`.
+    assert!(wait_fast(&mut rt), "expected non-commit repaint to take fast_clean_own");
+    // Same-topology commits gate `dirty_epochs_clean` on `summary.virtual_list.is_empty()`
+    // (`finalize.rs`); verify zero mismatches and that `fast_clean_own` resumes afterward.
+    rt.update(|s, tx| { tx.instant(); s.tick = 1; });
+    rt.frame(DT);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(!rt.core().paint.keep.or_init().last_clean_span_fast);
+    assert!(wait_fast(&mut rt), "expected post-commit repaint to resume fast_clean_own");
 }

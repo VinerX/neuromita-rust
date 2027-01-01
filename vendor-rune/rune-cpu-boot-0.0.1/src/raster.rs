@@ -9,6 +9,7 @@ mod cutout;
 mod exec;
 mod fp16;
 mod glyph;
+mod gradient;
 mod image;
 mod layers;
 mod scratch;
@@ -35,11 +36,13 @@ pub(super) use glyph::lcd_mean_exact;
 pub(super) use scratch::ScratchPool;
 #[cfg(test)]
 pub(super) use scratch::ScratchPoolStats;
+#[cfg(test)]
+pub(crate) use segments::{segment_count_for_test, single_segment_summary_for_test};
 pub(super) use shadow_spans::{safe_solid_radii, ulp_pad};
 
 use super::backdrop;
 use super::bin::{Barrier, Bins, Show, Solid, TILE_H, TILE_W, interior};
-use super::blend::q;
+use super::blend::{self, q};
 use super::cache::LayerCache;
 use super::effect::{self, CpuEffectHook, CpuEffectLayer, CpuEffectScratch};
 use super::shade::{self, Clip};
@@ -85,8 +88,12 @@ pub(super) fn run_with_cache(
     ctx: RunScratch<'_, '_>,
 ) -> Report {
     let RunScratch { cached, blur, effect_scratch, mut effect_hook } = ctx;
-    let clear = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
-    let clear = [q(clear[2]), q(clear[1]), q(clear[0]), q(clear[3])];
+    let clear = if scene.linear_target() {
+        crate::software_fx::blend::encode_bgra_linear(scene.clear)
+    } else {
+        let c = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
+        [q(c[2]), q(c[1]), q(c[0]), q(c[3])]
+    };
     let mut report = Report { threads: exec.threads(), ..Report::default() };
     if tiles.is_empty() { return report; }
     let mut local_effect = CpuEffectScratch::default();
@@ -231,7 +238,18 @@ pub(super) fn run_with_cache(
                     let b = bins.bounds[*at as usize];
                     let shown = effect::tiles_overlap_bounds(&barrier_tiles, bins.cols, b);
                     let began = rune_core::time::now();
-                    if shown {
+                    if shown && scene.linear_target() {
+                        let dec = crate::software_fx::blend::srgb_decode_table();
+                        blur.compute(*at, rec, scene.size, wide, |x, y| {
+                            let off = y as usize * stride + x as usize * 4;
+                            [
+                                dec[px[off + 2] as usize],
+                                dec[px[off + 1] as usize],
+                                dec[px[off] as usize],
+                                backdrop::BYTE_TO_UNORM[px[off + 3] as usize],
+                            ]
+                        });
+                    } else if shown {
                         blur.compute(*at, rec, scene.size, wide, |x, y| {
                             let off = y as usize * stride + x as usize * 4;
                             [
@@ -362,6 +380,9 @@ impl Painter<'_, '_> {
     #[inline]
     fn put(&mut self, x: u32, y: u32, c: [f32; 4]) {
         if self.depth == 0 {
+            if self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive) {
+                return self.put_sw_root(x, y, c);
+            }
             // Under half a step in every channel it rounds to nothing and leaves the pixel as is:
             // a shadow's tail, a glyph's faintest edge.
             if c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 { return; }
@@ -379,6 +400,9 @@ impl Painter<'_, '_> {
     #[inline]
     pub(super) fn put_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: rune_core::BlendMode) {
         if self.depth == 0 {
+            if self.scene.sw_fx.enabled {
+                return self.put_mode_sw_root(x, y, c, mode);
+            }
             if mode.preserves_transparent_source() && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 {
                 return;
             }
@@ -388,13 +412,46 @@ impl Painter<'_, '_> {
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
         let c = f16x4(sanitize_layer_rgba(c));
-        *d = f16x4(sanitize_layer_rgba(mode.blend_premul_f32(c, *d)));
+        let out = if self.scene.sw_fx.enabled {
+            crate::software_fx::skia_blend_premul_f32(mode, c, *d)
+        } else {
+            mode.blend_premul_f32(c, *d)
+        };
+        *d = f16x4(sanitize_layer_rgba(out));
+    }
+
+    /// Blends a contiguous row of premultiplied RGBA pixels scaled by `opacity` (`0.0..=1.0`)
+    /// starting at `(x0, y)`, dispatching to the SIMD row compositor on the normal 8-bit root.
+    #[inline]
+    pub(super) fn put_row(&mut self, x0: u32, y: u32, src: &[[f32; 4]], opacity: f32) {
+        if src.is_empty() { return; }
+        if self.depth == 0
+            && !(self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive))
+        {
+            let dst = self.surface.row(x0, y, src.len() as u32);
+            if opacity == 1.0 {
+                blend::composite_row(dst, src);
+            } else {
+                blend::composite_row_by(dst, src, opacity);
+            }
+            return;
+        }
+        for (k, &c) in src.iter().enumerate() {
+            if c != [0.0; 4] {
+                self.put(x0 + k as u32, y, if opacity == 1.0 { c } else { c.map(|v| v * opacity) });
+            }
+        }
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
-        if self.depth == 0 { return self.surface.span(x0, x1, y, c); }
+        if self.depth == 0 {
+            if self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive) {
+                return self.put_span_sw_root(x0, x1, y, c);
+            }
+            return self.surface.span(x0, x1, y, c);
+        }
         let c16 = f16x4(sanitize_layer_rgba(c));
         let top = &mut self.layers[self.depth - 1];
         let (row, x0t) = (((y - self.tile[1]) * TILE_W) as usize, self.tile[0]);
@@ -428,6 +485,10 @@ impl Painter<'_, '_> {
                 return;
             }
             _ => {}
+        }
+        if let Some(mode) = self.scene.instance_blend_at(n) {
+            self.draw_with_blend(raw, kind, r, mode);
+            return;
         }
         let sid = raw.spatial_id();
         if sid != 0 {
@@ -484,10 +545,16 @@ impl Painter<'_, '_> {
                     let (sa, sb) = (ia.max(va), ib.min(vb));
                     if sb > sa {
                         self.stats.span_px += u64::from(sb - sa);
-                        let local_y = py - i.rect[1];
-                        for x in sa..sb {
-                            let d = rune_paint::dither::dither_gradient(c, i.fill, i.uv, [x as f32 + 0.5 - i.rect[0], local_y], srgb_blend);
-                            if d != [0.0; 4] { self.put(x, y, if row_alpha == 1.0 { d } else { d.map(|v| v * row_alpha) }); }
+                        if c != [0.0; 4] {
+                            let local_y = py - i.rect[1];
+                            let mut buf = [[0.0f32; 4]; TILE_W as usize];
+                            let mut x = sa;
+                            while x < sb {
+                                let n = (sb - x).min(TILE_W) as usize;
+                                gradient::dither_const_row(&mut buf[..n], c, i.fill, i.uv, x, i.rect[0], local_y, srgb_blend);
+                                self.put_row(x, y, &buf[..n], row_alpha);
+                                x += n as u32;
+                            }
                         }
                     }
                 } else {

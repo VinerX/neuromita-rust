@@ -10,7 +10,8 @@ pub use rune_text_types::case::{Source, TextCase};
 pub use rune_text_types::hash::{
     byte_ordered, directed, elide_key, mix_element_features, mix_family_features,
     mix_inline_boxes, mix_language, mix_line_height_mode, mix_line_layouts, mix_line_widgets,
-    mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, text_hash,
+    mix_font_extras, mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, mix_text_box_trim,
+    mix_word_break, mix_wrap_trailing_spaces, text_hash,
     text_hash_certified,
 };
 pub use rune_text_types::spec::{
@@ -71,6 +72,18 @@ pub fn spec_height_with_mode(
 ) -> f32 {
     let h = layout_height_with_mode(l, style, scale, mode);
     if exact { h } else { h.ceil() }
+}
+
+#[doc(hidden)]
+pub fn trimmed_height_to_line(
+    _l: &BrokenParagraph,
+    _last: usize,
+    _trim: crate::TextBoxTrim,
+    _edge: crate::TextBoxEdge,
+    _font_size_px: f32,
+    _exact: bool,
+) -> Option<f32> {
+    None
 }
 
 pub fn last_line_fill(l: &BrokenParagraph, width: f32) -> f32 {

@@ -34,8 +34,8 @@ pub fn prewarm_gpu() {
 /// Chooses `backend` (as `App::gpu_backend` does), then starts `prewarm_gpu`'s thread on it, so an
 /// app that picks a backend other than the default never prewarms on the default and restarts.
 /// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses
-/// (`Metal` is the default when `metal-backend` is on without the deprecated
-/// `wgpu-metal-fallback` alias): call before `embed::LayerHost`. Elsewhere, it is `prewarm_gpu`.
+/// (`Metal` is the default when `metal-backend` is on): call before `embed::LayerHost`.
+/// Elsewhere, it is `prewarm_gpu`.
 pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
 }
@@ -79,19 +79,19 @@ pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     let _ = changed;
 }
 
-/// Sets the startup GPU suballocation policy for wgpu devices created from now on, process-wide.
+/// Sets the startup GPU memory suballocation policy for devices created from now on, process-wide.
 ///
 /// Call this before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
 /// [`crate::App::run`] (or use [`crate::App::gpu_memory_policy`]). When the effective policy
 /// changes while a prewarmed or parked GPU is already in flight or waiting, that cached device
 /// is restarted (macOS) or discarded (Windows/Linux) so the next window or overlay creates its
-/// device under the new policy.
+/// device under the new policy. Does not affect devices that are already live.
 ///
-/// Honored by wgpu's D3D12 (Windows) and Vulkan (Linux) suballocators; ignored by Rune's native
-/// Metal backend, wgpu's Metal backend, and browser backends (WebGPU and WebGL2). Does not
-/// affect devices that are already live. In [`crate::GpuMemoryPolicy::Manual`], `block_size`
-/// bounds suballocator block sizes rather than resource sizes: larger textures and buffers
-/// still succeed via dedicated allocations.
+/// None of Rune's current GPU backends read `DeviceDescriptor::memory_hints`, so this currently
+/// has no effect on allocator block sizes: DX12 (Windows) uses fixed `4 MiB` placed `DEFAULT`
+/// heaps, Vulkan (Linux/Android) uses fixed `4 MiB` TLSF slabs under `256 KiB` with dedicated
+/// allocations at or above `256 KiB`, and Metal, WebGPU, WebGL2, and Noop ignore it. See
+/// [`crate::GpuMemoryPolicy`] for full per-backend details.
 ///
 /// # Example
 ///
@@ -194,10 +194,10 @@ pub fn set_gpu_power_preference(preference: rune_gpu::PowerPreference) {
 /// indices passed to [`set_gpu_adapter_selector`] and [`crate::App::gpu_adapter`].
 ///
 /// On macOS/iOS when Rune's native Metal backend (`GpuBackend::Metal`) is active, this enumerates
-/// Metal devices directly via `MTLCopyAllDevices()`; on other native targets (and macOS under
-/// `GpuBackend::Wgpu`), it enumerates adapters from Rune's `wgpu::Instance` (loading all installed
-/// Vulkan ICDs on Linux so discrete GPUs remain visible). Returns an empty `Vec` on `wasm32`,
-/// where the browser owns adapter discovery.
+/// Metal devices directly via `MTLCopyAllDevices()`, returning an empty `Vec` when Metal is
+/// disabled or unavailable; on other native targets, it enumerates adapters from Rune's
+/// `wgpu::Instance` (loading all installed Vulkan ICDs on Linux so discrete GPUs remain visible).
+/// Returns an empty `Vec` on `wasm32`, where the browser owns adapter discovery.
 ///
 /// # Example
 ///
@@ -217,11 +217,11 @@ pub fn gpu_adapters() -> Vec<rune_gpu::AdapterInfo> {
         if crate::gpu::metal::enabled() {
             return crate::gpu::metal::adapter_infos();
         }
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(target_vendor = "apple")]
         {
             Vec::new()
         }
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             let instance = super::Gpu::wgpu_instance_unlimited();
             let infos = {
@@ -246,8 +246,10 @@ pub fn gpu_adapters() -> Vec<rune_gpu::AdapterInfo> {
 /// automatic selection. Evaluated right after `WGPU_ADAPTER_NAME` (so user environment overrides
 /// always win) and ahead of `WGPU_POWER_PREF` and [`set_gpu_power_preference`]. If the returned
 /// index is `None`, out of bounds (for example an unplugged eGPU), or incompatible with the target
-/// surface or Wayland compositor, Rune falls back cleanly to normal automatic selection without
-/// failing.
+/// surface or Wayland compositor (`zwp_linux_dmabuf_v1` v6+ accepts any advertised `sampling`
+/// tranche device; v5 and older require the compositor's main device), Rune falls back to
+/// automatic selection without failing, logging and emitting `DiagnosticCode::GpuAdapterFallback`
+/// with the rejection reason and effective adapter for any rejected non-`None` index.
 ///
 /// Call before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
 /// [`crate::App::run`] (or use [`crate::App::gpu_adapter`]); any prewarmed or parked GPU is
@@ -403,6 +405,15 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// built under the previous setting; live devices keep their current cache state. Ignored on
 /// backends without `wgpu::Features::PIPELINE_CACHE` (such as WARP) and the web.
 ///
+/// On desktop targets (Linux, macOS, Windows), set `RUNE_PIPELINE_CACHE_DIR` to an absolute path
+/// to override the cache directory (for example, to ship a prebuilt cache in an appliance image),
+/// and set `RUNE_PIPELINE_CACHE_APP_ID` to a stable non-empty identifier to decouple the cache key
+/// from the canonicalized executable path. Cache files remain keyed on adapter/driver IDs,
+/// `pipeline_cache_uuid`, pointer width, crate version, and shader fingerprints. On Raspberry Pi 4
+/// / CM4 (`V3D 4.x`), Rune starts on the `Classic` shader and skips eager background pinned
+/// Vulkan pipeline builds; set `V3D_DEBUG=opt_compile_time` when generating a cold Mesa V3DV cache
+/// and ship `MESA_SHADER_CACHE_DIR` alongside `RUNE_PIPELINE_CACHE_DIR`.
+///
 /// # Example
 ///
 /// ```no_run
@@ -439,7 +450,7 @@ pub fn set_pipeline_cache(enabled: bool) {
 /// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
 /// this mutex.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+#[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
 static MADE_INSTANCES: std::sync::Mutex<Vec<((rune_gpu::Backends, u64), bool, rune_gpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -549,7 +560,7 @@ fn linux_display_state() -> (u64, u64) {
 
 /// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
 /// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
-#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+#[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
 #[doc(hidden)] pub fn base_instance_descriptor(backends: rune_gpu::Backends) -> rune_gpu::InstanceDescriptor {
     #[cfg(target_os = "linux")]
     if backends.contains(rune_gpu::Backends::GL)
@@ -565,7 +576,7 @@ fn linux_display_state() -> (u64, u64) {
 /// Whether Android explicitly opted into `wgpu::InstanceFlags::DEBUG` via `WGPU_DEBUG` (truthy /
 /// `"1"` / `"true"`, matching pinned `wgpu-types` where `"0"` disables and non-empty non-falsy
 /// values enable) or `WGPU_INSTANCE_FLAGS` (case-insensitive token match for `"DEBUG"`).
-#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+#[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
 fn android_debug_opt_in(
     wgpu_debug: Option<&str>,
     wgpu_instance_flags: Option<&str>,
@@ -598,7 +609,7 @@ fn android_debug_opt_in(
 /// object-name table (#6788). `VALIDATION` is kept untouched, and Android developers can still
 /// opt back into `DEBUG` by setting `WGPU_DEBUG` (e.g. `1` / `true`) or naming `DEBUG` in
 /// `WGPU_INSTANCE_FLAGS`.
-#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+#[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
 #[doc(hidden)] pub fn resolve_instance_flags(
     mut flags: rune_gpu::InstanceFlags,
     is_android: bool,
@@ -628,7 +639,7 @@ fn android_debug_opt_in(
 /// so `wgpu-hal` `log::*` hooks triggered during `wgpu::Instance::new` never run under the cache
 /// lock.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+#[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
 #[doc(hidden)] pub fn cached_wgpu_instance(
     backends: rune_gpu::Backends,
     unlimited_vulkan: bool,

@@ -382,6 +382,11 @@ impl<T: LiveValue> Binding<T> {
         }
         self
     }
+    #[doc(hidden)]
+    #[inline]
+    pub fn into_parts(self) -> (Live<T>, Option<Anim>, Option<Anim>) {
+        (self.live, self.enter, self.leave)
+    }
 }
 impl<T: LiveValue> From<&Live<T>> for Binding<T> {
     fn from(live: &Live<T>) -> Self {
@@ -433,14 +438,30 @@ pub enum Property {
     GradientBottom,
     ConicAngle,
     DashPhase,
+    EffectData(u8),
     RangeValue,
     IconProgress,
     WidthFrac,
     HeightFrac,
     Width,
     Height,
+    ShaderF32(u8),
+    ShaderVec2(u8),
+    ShaderVec4(u8),
+    ShaderColor(u8),
 }
 impl Property {
+    /// A smoothed `ElementShader` live uniform slot (`El::shader`): moves paint only, never geometry.
+    #[inline]
+    pub const fn is_shader_uniform(self) -> bool {
+        matches!(
+            self,
+            Property::ShaderF32(_)
+                | Property::ShaderVec2(_)
+                | Property::ShaderVec4(_)
+                | Property::ShaderColor(_)
+        )
+    }
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
         matches!(
@@ -595,10 +616,21 @@ impl Bound {
         let snap = self.source.snapshot();
         self.seen = Some((snap.value, snap.op_seq));
     }
+    /// Whether `self.seen` already matches this binding's current source snapshot.
+    #[inline]
+    pub fn is_seen_current(&self) -> bool {
+        let snap = self.source.snapshot();
+        self.seen == Some((snap.value, snap.op_seq))
+    }
     /// Arms `Bound::read` to emit `LatchOp::Set` instead of `LatchOp::Snap` on the next latch.
     #[inline]
     pub fn mark_pending_set(&mut self) {
         self.seen = Some((0, u64::MAX));
+    }
+    /// Whether [`Self::mark_pending_set`] armed a `LatchOp::Set` that has not been latched yet.
+    #[inline]
+    pub fn is_pending_set(&self) -> bool {
+        self.seen == Some((0, u64::MAX))
     }
     /// Replaces a freshly built declarative binding's target with a freshly measured intrinsic size
     /// without mutating any cached `Source`, preserving the binding mode.

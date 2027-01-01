@@ -40,7 +40,7 @@ impl DocumentTarget for NSWindow {
     }
     let raw = path.to_string_lossy();
     let ns_path = NSString::from_str(&raw);
-    Some(NSURL::file_url_with_path_is_directory(&ns_path, represented_path_is_dir(path)))
+    NSURL::file_url_with_path_is_directory(&ns_path, represented_path_is_dir(path))
 }
 
 #[doc(hidden)] pub fn apply_represented_file_to(
@@ -97,5 +97,30 @@ impl DocumentTarget for NSWindow {
 #[doc(hidden)] pub fn set_document_edited(window: &winit::window::Window, edited: bool) {
     if let Some(window) = super::geometry::rune_ns_window(window) {
         apply_document_edited_to(&*window, edited);
+    }
+}
+
+/// Syncs the focused editable text field's `(can_undo, can_redo)` state and the window's
+/// `Tx::set_standard_undo_state` override for `RuneView::validateMenuItem:`.
+#[doc(hidden)] pub fn sync_standard_undo_state(
+    window: &winit::window::Window,
+    text_history: Option<(bool, bool)>,
+    window_override: Option<&rune_el::StandardUndoState>,
+) {
+    if let Some(view) = super::geometry::rune_content_view(window) {
+        let addr = std::ptr::from_ref::<rune_objc::app_kit::NSView>(&*view).addr();
+        crate::app::menu::undo::set_view_standard_undo_state(addr, text_history, window_override);
+    }
+}
+
+/// Updates only the window's `Tx::set_standard_undo_state` override while preserving the last
+/// synced focused-field undo history until a stale view finishes rebuilding.
+#[doc(hidden)] pub fn sync_standard_undo_window_override(
+    window: &winit::window::Window,
+    window_override: Option<&rune_el::StandardUndoState>,
+) {
+    if let Some(view) = super::geometry::rune_content_view(window) {
+        let addr = std::ptr::from_ref::<rune_objc::app_kit::NSView>(&*view).addr();
+        crate::app::menu::undo::set_view_standard_undo_window_override(addr, window_override);
     }
 }

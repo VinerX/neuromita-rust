@@ -17,7 +17,8 @@ use super::command::VulkanCommandPool;
 use super::device::VulkanDeviceShared;
 use super::swapchain::SwapchainRetired;
 
-mod fixup;
+pub(crate) mod fixup;
+mod handles;
 pub(crate) mod pending_init;
 #[cfg(test)]
 mod pending_init_tests;
@@ -37,11 +38,11 @@ pub(crate) use pending_writes::{
     flush_pending_writes_shared, lock_submit_after_pending_flush, resolve_wait_target,
 };
 pub(crate) use submit::submit_empty_drain;
-pub use submit::{VulkanQueue, VulkanQueueWait};
+pub use submit::{VkExternalSignal, VkExternalWait, VkSubmitError, VulkanQueue, VulkanQueueWait};
 
 /// Cycle-free raw GPU handle kept alive until its submission serial finishes on the GPU (P1-4).
 ///
-/// None of these variants hold `Arc<VulkanDeviceShared>`, eliminating reference cycles on drop.
+/// Raw-handle variants never hold `Arc<VulkanDeviceShared>`; `Callback` is drained on handle drop.
 pub enum RetainedObject {
     CommandPool(VulkanCommandPool),
     UploadSlabPin(Arc<UploadSlab>),
@@ -49,6 +50,7 @@ pub enum RetainedObject {
     Image { raw: vk::Image, allocation: Option<VulkanAllocation> },
     ImageView(vk::ImageView),
     Sampler(vk::Sampler),
+    SamplerYcbcrConversion(vk::SamplerYcbcrConversion),
     DescriptorSet { pool_id: u64, set: vk::DescriptorSet },
     Pipeline(vk::Pipeline),
     Semaphore(vk::Semaphore),
@@ -204,6 +206,7 @@ pub struct VulkanSync {
     fb_destroy_lock: Mutex<()>,
     state: Mutex<SyncState>,
     callback_retires: CallbackRetireTracker,
+    handles: handles::HandleCounts,
     trim: trim::TrimState,
 }
 
@@ -212,7 +215,7 @@ impl VulkanSync {
     #[must_use]
     pub fn new_fence_ring() -> Self {
         let backend = SyncBackend::FenceRing { free_fences: Vec::new(), in_flight: VecDeque::new() };
-        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), trim: trim::TrimState::new() }
+        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), handles: handles::HandleCounts::new(), trim: trim::TrimState::new() }
     }
 
     /// # Safety
@@ -225,7 +228,7 @@ impl VulkanSync {
         // SAFETY: both structs have Vulkan headers; timeline semaphores are verified enabled on `raw`.
         let semaphore = unsafe { vk::push_next(&mut info, &mut type_info); raw.create_semaphore(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(timeline)", e))?;
-        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), trim: trim::TrimState::new() })
+        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), handles: handles::HandleCounts::new(), trim: trim::TrimState::new() })
     }
 
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool {
@@ -264,20 +267,20 @@ impl VulkanSync {
         }
     }
 
-    /// Publishes `last_submitted` ONLY after `vkQueueSubmit` succeeds (P1-5).
-    pub(crate) fn commit_submit(&self, signal: SubmitSignal, retained: Vec<RetainedObject>) {
+    /// Publishes `last_submitted` after `vkQueueSubmit` succeeds (P1-5); returns if prior callback-free work existed.
+    pub(crate) fn commit_submit(&self, signal: SubmitSignal, retained: Vec<RetainedObject>) -> bool {
         let mut state = lock_unpoison(&self.state);
+        let had_prior = state.has_callback_free_work();
         let serial = match signal {
             SubmitSignal::Timeline { value, .. } => value,
             SubmitSignal::Fence { slot, serial } => {
-                if let SyncBackend::FenceRing { in_flight, .. } = &mut state.backend {
-                    in_flight.push_back((serial, slot));
-                }
+                if let SyncBackend::FenceRing { in_flight, .. } = &mut state.backend { in_flight.push_back((serial, slot)); }
                 serial
             }
         };
         state.retained.push(serial, retained);
         self.last_submitted.store(serial, Ordering::Release); self.trim.cancel(serial);
+        had_prior
     }
 
     pub(crate) fn rollback_submit(&self, signal: SubmitSignal) {
@@ -775,6 +778,10 @@ pub(crate) fn release_retained_one(shared: &VulkanDeviceShared, item: RetainedOb
             // SAFETY: submission using `sampler` has completed.
             unsafe { shared.raw.destroy_sampler(sampler) };
         }
+        RetainedObject::SamplerYcbcrConversion(conv) => {
+            // SAFETY: submission using `conv` and dependent samplers/views has completed.
+            unsafe { shared.raw.destroy_sampler_ycbcr_conversion(conv) };
+        }
         RetainedObject::DescriptorSet { pool_id, set } => {
             shared.descriptor_arena.free(&shared.raw, pool_id, set);
         }
@@ -835,7 +842,5 @@ pub(crate) fn has_stale_swapchain_ref(cb: &super::command::VulkanCommandBuffer) 
 
 /// Drops or recycles cycle-free `RetainedObject`s strictly outside any sync or pool mutex.
 pub(crate) fn release_retained(shared: &VulkanDeviceShared, resources: Vec<RetainedObject>) {
-    for item in resources {
-        release_retained_one(shared, item);
-    }
+    for item in resources { release_retained_one(shared, item); }
 }

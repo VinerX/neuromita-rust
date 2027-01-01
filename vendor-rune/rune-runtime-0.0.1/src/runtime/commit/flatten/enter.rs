@@ -47,8 +47,10 @@ pub(super) struct NodeHeader {
     pub(super) pin: crate::el::Pin,
     pub(super) frozen_before: usize,
     pub(super) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) text_wrap: Option<crate::text::TextWrap>,
     pub(super) memo: Option<(Rc<str>, u64)>,
     pub(super) lang_overflow: Option<crate::text::Language>,
+    pub(super) font_synthesis: crate::text::FontSynthesis, pub(super) calibrate_baseline: bool,
     pub(super) mirror: bool,
     pub(super) mirror_shadows: bool,
     pub(super) role: crate::el::RoleTag,
@@ -57,7 +59,7 @@ pub(super) struct NodeHeader {
     pub(super) static_scale: f32,
     pub(super) time_scale: f32,
     pub(super) option_as_alt: crate::el::OptionAsAlt,
-    pub(super) ime_purpose: crate::ImePurpose,
+    pub(super) ime_purpose: crate::ImePurpose, pub(super) private_input: bool,
     pub(super) window_drag: crate::el::WindowDrag,
     pub(super) virtual_list: bool,
     pub(super) virtual_items: bool,
@@ -177,7 +179,7 @@ pub(super) fn enter_node_prefix(
             let reused = !dirty
                 && (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len())
                     == delta_before;
-            return Err(DoneNode { slot, dirty, count, reused });
+            return Err(DoneNode { slot, dirty, count, reused, contents: false });
         }
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
@@ -211,7 +213,7 @@ pub(super) fn enter_node_prefix(
                 let reused = !dirty
                     && (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len())
                         == delta_before;
-                return Err(DoneNode { slot, dirty, count, reused });
+                return Err(DoneNode { slot, dirty, count, reused, contents: false });
             }
         }
         t.memo_ctx.missed_virtual_memo = true;
@@ -289,6 +291,10 @@ pub(super) fn enter_node_prefix(
     let slot = t.taffy.alloc_slot_for_key(id.0);
     let me = slot.0 as usize;
     t.tree.ensure_slot_len(t.taffy.slot_len());
+    #[cfg(debug_assertions)]
+    if t.memo_ctx.committing {
+        t.tree.key_index.record_source(id.0, el_ref.key.source());
+    }
     debug_assert!(old_slot.is_none_or(|os| os == me));
     let had_old = old_slot.is_some();
     let motion = el_ref
@@ -334,6 +340,7 @@ pub(super) fn enter_node_prefix(
         .trace_namespace
         .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
         .or_else(|| parent.and_then(|p| t.tree.node(p).trace_namespace));
+    let text_wrap = el_ref.cold.rare_get().and_then(|r| r.text_wrap).or_else(|| parent.and_then(|p| t.tree.node(p).text_wrap));
     let memo = el_ref
         .cold
         .memo_ref()
@@ -382,6 +389,13 @@ pub(super) fn enter_node_prefix(
     } else {
         inherit_lang(el_ref, portal_meta, parent, t.tree)
     };
+    let el_rare = el_ref.cold.rare_get();
+    let font_synthesis = el_rare.and_then(|r| r.font_synthesis)
+        .or_else(|| portal_meta.and_then(crate::el::PortalMeta::owner_font_synthesis))
+        .unwrap_or_else(|| parent.map_or(crate::text::FontSynthesis::ALL, |p| t.tree.node(p).font_synthesis()));
+    let calibrate_baseline = el_rare.and_then(|r| r.calibrate_baseline)
+        .or_else(|| portal_meta.and_then(crate::el::PortalMeta::owner_calibrate_baseline))
+        .unwrap_or_else(|| parent.is_some_and(|p| t.tree.node(p).calibrate_baseline()));
     let freeze_while_selected = !in_secure
         && crate::el::freeze_selected(
             el_ref.cold.freeze_while_selected,
@@ -403,10 +417,14 @@ pub(super) fn enter_node_prefix(
     let static_scale = el_ref.scale;
     let time_scale = el_ref.cold.time_scale;
     let option_as_alt = el_ref.cold.option_as_alt;
-    let ime_purpose = el_ref.cold.ime_purpose;
+    let (ime_purpose, private_input) = (el_ref.cold.ime_purpose, el_ref.cold.private_input);
     let window_drag = el_ref.window_drag_mode();
     let virtual_list = el_ref.cold.virtual_estimate.is_some();
     let virtual_items = el_ref.cold.virtual_items.is_some();
+    #[cfg(not(any(feature = "virtual-list", test, feature = "test-helpers")))]
+    if virtual_list || virtual_items {
+        crate::runtime::virtual_list::warn_feature_disabled(path.as_str(), el_ref, virtual_items);
+    }
     let mut focus = el_ref.cold.focus.clone();
     if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
         let f = &mut *focus;
@@ -456,9 +474,9 @@ pub(super) fn enter_node_prefix(
             inherited_whole_rows,
             pin,
             frozen_before,
-            trace_namespace,
+            trace_namespace, text_wrap,
             memo,
-            lang_overflow,
+            lang_overflow, font_synthesis, calibrate_baseline,
             mirror,
             mirror_shadows,
             role,
@@ -467,7 +485,7 @@ pub(super) fn enter_node_prefix(
             static_scale,
             time_scale,
             option_as_alt,
-            ime_purpose,
+            ime_purpose, private_input,
             window_drag,
             virtual_list,
             virtual_items,
@@ -537,18 +555,17 @@ pub(super) fn push_flattened_node(
         inherited_whole_rows,
         pin,
         frozen_before,
-        trace_namespace,
+        trace_namespace, text_wrap,
         memo,
-        lang_overflow,
-        mirror,
-        mirror_shadows,
+        lang_overflow, font_synthesis, calibrate_baseline,
+        mirror, mirror_shadows,
         role,
         custom_role,
         vis_flags,
         static_scale,
         time_scale,
         option_as_alt,
-        ime_purpose,
+        ime_purpose, private_input,
         window_drag,
         virtual_list,
         virtual_items,
@@ -574,13 +591,13 @@ pub(super) fn push_flattened_node(
     let (motion_idx, motion_overflow) = t.tree.tables.intern_motion(motion);
     let mut cold = if cold_is_empty
         && custom_role.is_none()
-        && trace_namespace.is_none()
+        && trace_namespace.is_none() && text_wrap.is_none()
         && memo.is_none()
         && window_drag == crate::el::WindowDrag::None
-        && ime_purpose == crate::ImePurpose::Normal
+        && ime_purpose == crate::ImePurpose::Normal && !private_input
         && motion_overflow.is_none()
         && hover_within_overflow.is_none()
-        && lang_overflow.is_none()
+        && lang_overflow.is_none() && font_synthesis.is_all() && !calibrate_baseline
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
@@ -601,13 +618,13 @@ pub(super) fn push_flattened_node(
         pack_cold(
             ColdMeta {
                 custom_role,
-                trace_namespace,
+                trace_namespace, text_wrap,
                 memo,
                 window_drag,
-                ime_purpose,
+                ime_purpose, private_input,
                 motion_overflow,
                 hover_within_overflow,
-                lang_overflow,
+                lang_overflow, font_synthesis, calibrate_baseline,
                 mirror,
                 mirror_shadows,
                 pixel_aspect,
@@ -718,9 +735,10 @@ pub(super) fn push_flattened_node(
     {
         node.cold_mut().focus.enabled = true;
     }
-    let attach_taffy = node.text().is_none_or(|t| {
+    let attach_taffy = !node.is_contents_active() && node.text().is_none_or(|t| {
         t.cold.inline_boxes.is_empty()
             && t.cold.trailing_last_line.is_none()
+            && t.cold.ellipsis_el.is_none()
             && t.cold.line_widgets.is_empty()
     });
     if t.tree.is_exiting(me) {

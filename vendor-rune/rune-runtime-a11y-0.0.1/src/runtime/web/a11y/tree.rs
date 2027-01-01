@@ -20,6 +20,8 @@ use crate::runtime::{RuntimeCore, text_height, text_y};
 #[doc(hidden)] pub mod cache;
 #[doc(hidden)] pub mod mirror;
 #[doc(hidden)] pub mod pose;
+mod tablist;
+use tablist::{dir_lang_for, lift_out_of_tablist, mark_lifted};
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use cache::MirrorTreeCache;
@@ -38,6 +40,8 @@ trait MirrorSink {
     fn last_flow(&self) -> Option<Flow>;
     fn lang_at(&self, idx: usize) -> Option<Language>;
     fn last_lang(&self) -> Option<Option<Language>>;
+    fn role_at(&self, idx: usize) -> Option<&str>;
+    fn parent_at(&self, idx: usize) -> Option<usize>;
     fn last_item(&self) -> Option<&A11yItem>;
     fn last_item_mut(&mut self) -> Option<&mut A11yItem>;
     fn push(&mut self, item: A11yItem, flow: Flow, lang: Option<Language>);
@@ -56,6 +60,7 @@ trait MirrorSink {
         self.push(item, flow, eff_lang);
     }
     fn note_container(&mut self, _kind: u8) {}
+    fn note_lifted(&mut self, _idx: usize) {}
     fn note_merged(&mut self) {}
     fn note_inline_candidate(&mut self) {}
     fn note_flow_write(&mut self) {}
@@ -79,6 +84,10 @@ impl MirrorSink for VecSink {
     fn lang_at(&self, idx: usize) -> Option<Language> { self.langs[idx] }
     #[inline]
     fn last_lang(&self) -> Option<Option<Language>> { self.langs.last().copied() }
+    #[inline]
+    fn role_at(&self, idx: usize) -> Option<&str> { self.out.get(idx).and_then(|i| i.role) }
+    #[inline]
+    fn parent_at(&self, idx: usize) -> Option<usize> { self.out.get(idx).and_then(|i| i.parent) }
     #[inline]
     fn last_item(&self) -> Option<&A11yItem> { self.out.last() }
     #[inline]
@@ -121,6 +130,17 @@ fn test_id_div(path: &str, rect: [f32; 4], busy: bool, test_id: String) -> A11yI
     item.busy = busy;
     item.test_id = Some(test_id);
     item
+}
+
+fn heading_tag(level: Option<u32>) -> &'static str {
+    match level.unwrap_or(2).clamp(1, 6) {
+        1 => "h1",
+        2 => "h2",
+        3 => "h3",
+        4 => "h4",
+        5 => "h5",
+        _ => "h6",
+    }
 }
 
 fn is_mergeable_text(it: &A11yItem) -> bool {
@@ -214,11 +234,61 @@ impl WebA11yTreeCoreExt for RuntimeCore {
 
 trait WebA11yTreeHelpers {
     fn fill_dfs_ends(&self, dfs_to_slot: &[u32], ends: &mut Vec<usize>, open: &mut Vec<usize>);
+    fn has_descendant_control(&self, i: usize, dfs: usize, end: usize, map: crate::dirty::DfsMap<'_>, include_links_and_inputs: bool) -> bool;
     fn stamp_mirror_state(&self, i: usize, item: &mut A11yItem, default_pressed: bool);
     fn emit_web_a11y_node(&self, i: usize, dfs: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize;
 }
 
 impl WebA11yTreeHelpers for RuntimeCore {
+    fn has_descendant_control(
+        &self,
+        i: usize,
+        dfs: usize,
+        end: usize,
+        map: crate::dirty::DfsMap<'_>,
+        include_links_and_inputs: bool,
+    ) -> bool {
+        if end <= dfs.saturating_add(1) {
+            return false;
+        }
+        let is_hidden = |nj: &crate::runtime::Node| {
+            nj.inert() || nj.hidden() || nj.a11y.hidden || nj.vis.opacity <= 0.01
+        };
+        let is_ctrl = |j: usize| {
+            let nj = self.tree.node(j);
+            !matches!(nj.role(), "none" | "presentation")
+                && !(include_links_and_inputs && is_hidden(nj))
+                && (nj.handlers.on_press.is_some()
+                    || nj.role() == "button"
+                    || roles::web_control_role(nj.role()).is_some()
+                    || (include_links_and_inputs
+                        && (nj.input.is_some()
+                            || nj.a11y.more.as_ref().is_some_and(|m| m.href.is_some()))))
+        };
+        if self.tree.topo_is_synced() {
+            let rp = self.tree.is_present(i);
+            let mut cur = self.tree.walk_preorder_skip(i);
+            cur.next();
+            while let Some(j) = cur.next() {
+                if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
+                if map.dfs_of(j).is_none_or(|jd| jd >= end) { break; }
+                let nj = self.tree.node(j);
+                if self.is_exiting(nj.id) || !self.scene_contains_at(j, nj.id) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                if include_links_and_inputs && is_hidden(nj) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                if is_ctrl(j) { return true; }
+            }
+            false
+        } else {
+            (dfs + 1..end).any(|jd| is_ctrl(map.slot(jd)))
+        }
+    }
+
     /// Every live node's contiguous exclusive DFS end, in one pass over `dfs_to_slot`. Exiting
     /// nodes sit after the present tree with `parent` pointing back into it, so they must not
     /// stretch a live ancestor's span past its later live siblings.
@@ -281,8 +351,11 @@ impl WebA11yTreeHelpers for RuntimeCore {
     #[inline(never)]
     fn emit_web_a11y_node(&self, i: usize, dfs: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize {
         let zoom = state.zoom;
-        let parent = state.open.last().map(|&(_, item)| item);
         let n = self.tree.node(i);
+        let raw_parent = state.open.last().map(|&(_, item)| item);
+        // A tablist owns only tabs: keep tabs (and role-less pass-through wrapper divs below)
+        // inside it, and lift any other child out as a sibling of the tablist.
+        let parent = if n.role() == "tab" { raw_parent } else { lift_out_of_tablist(sink, raw_parent) };
         let end = state.ends[dfs];
         if let Some(mask) = state.modal_mask
             && !mask.included[i]
@@ -323,7 +396,8 @@ impl WebA11yTreeHelpers for RuntimeCore {
             item.tag = Some("div");
             item.busy = busy;
             item.test_id = test_id;
-            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
+            let (wd, wl) = dir_lang_for(sink, state, raw_parent, node_flow, eff_lang);
+            sink.emit(item, raw_parent, wd, node_flow, wl, eff_lang);
             sink.note_container(OWN_SCROLL_X);
             state.open.push((end, sink.len() - 1));
             state.scrollers.push((end, shift));
@@ -364,6 +438,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                         populate_textbox_text(self, i, inp, &mut item, self.mirror_value(i).is_none(), zoom);
                     }
                     self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria), state.id_counts);
+                    if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
                     sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 }
             }
@@ -410,7 +485,8 @@ impl WebA11yTreeHelpers for RuntimeCore {
             && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
         {
             if !in_control && let Some(ti) = test_id {
-                sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
+                let (wd, wl) = dir_lang_for(sink, state, raw_parent, node_flow, eff_lang);
+                sink.emit(test_id_div(&n.path, rect, busy, ti), raw_parent, wd, node_flow, wl, eff_lang);
                 sink.note_container(OWN_PRES_TEST_ID);
                 state.open.push((end, sink.len() - 1));
                 state.inline = None;
@@ -426,9 +502,16 @@ impl WebA11yTreeHelpers for RuntimeCore {
             && raw_href.is_none() && live.is_some())
             || keep_pres_live_box;
         let ordered_list = n.role() == "list" && n.a11y.more.as_deref().is_some_and(|m| m.list_start.is_some());
+        let heading_container = !in_control
+            && n.role() == "heading"
+            && n.text_spec().is_none()
+            && raw_href.is_none()
+            && n.handlers.on_press.is_none()
+            && self.has_descendant_control(i, dfs, end, state.dfs, true);
         let container_tag = (n.text().is_none() || (live_role.is_none() && text_aria.is_none()))
             .then(|| if ordered_list { Some("ol") } else { roles::container_tag(n.role()) })
             .flatten()
+            .or_else(|| heading_container.then(|| heading_tag(n.a11y.level)))
             .or((labelled_group || live_group).then_some("div"));
         let app_scroll = self.is_mirrored_scroller(i, self.host.page.is_some(), in_control, state.modal_mask);
         if !in_control && (container_tag.is_some() || app_scroll) {
@@ -436,7 +519,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
             item.tag = Some(container_tag.unwrap_or("div"));
             item.role = roles::container_aria(n.role()).or(labelled_group.then_some("group"));
             item.live = live;
-            item.level = n.a11y.level;
+            item.level = if heading_container { None } else { n.a11y.level };
             item.expanded = n.a11y.expanded;
             item.id = self.mirror_node_id_with(i, state.id_counts);
             item.set = self.mirror_set_pos(i);
@@ -452,11 +535,24 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.scroll = Some(app_scroll_value(s_shift, zoom));
                 state.scrollers.push((end, s_shift));
             }
-            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
+            let transparent = item.role.is_none() && item.tag == Some("div") && item.live.is_none();
+            let (cp, cd, cl) = if transparent && raw_parent != parent {
+                let (wd, wl) = dir_lang_for(sink, state, raw_parent, node_flow, eff_lang);
+                (raw_parent, wd, wl)
+            } else {
+                if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
+                (parent, item_dir, item_lang)
+            };
+            sink.emit(item, cp, cd, node_flow, cl, eff_lang);
             sink.note_container(if app_scroll { OWN_APP_SCROLL } else { OWN_CONTAINER });
             let host = sink.len() - 1;
             state.open.push((end, host));
-            self.push_web_custom_actions(i, rect, Some(host), None, None, |act| sink.push(act, node_flow, eff_lang));
+            let act_parent = lift_out_of_tablist(sink, Some(host));
+            let (act_dir, act_lang) = if act_parent == Some(host) { (None, None) } else { dir_lang_for(sink, state, act_parent, node_flow, eff_lang) };
+            self.push_web_custom_actions(i, rect, act_parent, act_dir, act_lang, |act| {
+                if act_parent != Some(host) { mark_lifted(sink, Some(host), act_parent); }
+                sink.push(act, node_flow, eff_lang);
+            });
             state.last_flow_parent = None;
             sink.note_flow_write();
             return dfs + 1;
@@ -470,6 +566,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.id = self.mirror_node_id_with(i, state.id_counts);
                 self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
                 populate_control_text(self, i, dfs, end, state.dfs, state.modal_mask, false, &mut item, zoom);
+                if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             }
             state.last_flow_parent = None;
@@ -479,6 +576,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
         if !in_control && matches!(n.role(), "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
             let mut item = A11yItem::new("image", &n.path, rect);
             self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None, state.id_counts);
+            if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
             sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -493,6 +591,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.range = finite_range(n);
                 item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
                 self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
+                if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = None;
                 sink.note_flow_write();
@@ -500,48 +599,25 @@ impl WebA11yTreeHelpers for RuntimeCore {
             }
         }
         let control_role = roles::web_control_role(n.role());
+        let proxy_actions = n.a11y.more.as_deref().and_then(|m| m.proxy.actions);
         let delegated_control = control_role.is_some()
             && !n.a11y.disabled
-            && self.a11y_role(i).is_some_and(roles::composite_item)
+            && proxy_actions.map_or_else(|| self.a11y_role(i).is_some_and(roles::composite_item), |b| b[0])
             && self.a11y_action_ancestor(i).is_some();
         let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton" | "scrollbar"));
         let stateful_control = control_role.is_some()
             && (n.a11y.disabled || self.takes_focus(n) || n.a11y.checked.is_some() || n.focus.selected || n.a11y.expanded.is_some());
         let button_like = raw_href.is_none()
             && n.handlers.on_a11y_action.is_none()
-            && (n.role() == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
+            && (matches!(n.role(), "button" | "link") || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
             && !n.window_drag().is_drag() && !matches!(n.window_drag(), crate::el::WindowDrag::Resize(_));
         // Only collapse a pressable container into one button when it doesn't wrap an entire
         // multi-block section with independent buttons inside, unless it has an explicit
         // control role (such as a closable tab or treeitem with row actions, whose child
         // controls mirror as siblings).
-        let nested_press = !presentational && button_like && {
-            let is_ctrl = |j: usize| {
-                let nj = self.tree.node(j);
-                !matches!(nj.role(), "none" | "presentation")
-                    && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())
-            };
-            if self.tree.topo_is_synced() {
-                if end <= dfs.saturating_add(1) {
-                    false
-                } else {
-                    let rp = self.tree.is_present(i);
-                    let mut cur = self.tree.walk_preorder_skip(i);
-                    cur.next();
-                    let mut found = false;
-                    while let Some(j) = cur.next() {
-                        if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
-                        if state.dfs.dfs_of(j).is_none_or(|jd| jd >= end) { break; }
-                        let jid = self.tree.node(j).id;
-                        if self.is_exiting(jid) || !self.scene_contains_at(j, jid) { cur.skip_subtree(j); continue; }
-                        if is_ctrl(j) { found = true; break; }
-                    }
-                    found
-                }
-            } else {
-                (dfs + 1..end).any(|jd| is_ctrl(state.dfs.slot(jd)))
-            }
-        };
+        let nested_press = !presentational
+            && button_like
+            && self.has_descendant_control(i, dfs, end, state.dfs, false);
         if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let desc = super::helpers::descendant_label_dfs(self, i, end, state.dfs, state.modal_mask);
             let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
@@ -555,15 +631,21 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.expanded = n.a11y.expanded;
                 if is_range { item.range = range; item.value_text = value; } else { item.value = value; }
                 self.stamp_mirror_item(&mut item, i, label, help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
-                item.disabled_pressable = item.disabled && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
+                item.disabled_pressable = item.disabled && proxy_actions.is_none() && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
                 if let Some(role) = control_role {
                     item.role = Some(role);
                     item.set = self.mirror_set_pos(i);
                 }
                 if !is_range { populate_control_text(self, i, dfs, end, state.dfs, state.modal_mask, control_role == Some("combobox"), &mut item, zoom); }
                 self.stamp_mirror_state(i, &mut item, true);
+                if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
-                self.push_web_custom_actions(i, rect, parent, item_dir, item_lang, |act| sink.push(act, node_flow, eff_lang));
+                let act_parent = lift_out_of_tablist(sink, parent);
+                let (act_dir, act_lang) = if act_parent == parent { (item_dir, item_lang) } else { dir_lang_for(sink, state, act_parent, node_flow, eff_lang) };
+                self.push_web_custom_actions(i, rect, act_parent, act_dir, act_lang, |act| {
+                    if act_parent != parent { mark_lifted(sink, parent, act_parent); }
+                    sink.push(act, node_flow, eff_lang);
+                });
                 state.last_flow_parent = None;
                 sink.note_flow_write();
                 return if nested_press { state.control_end = state.control_end.max(end); dfs + 1 } else { end };
@@ -662,6 +744,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 // page, its selection) lands on the glyphs.
                 item.font = Some(a11y_font_for(self, spec, zoom));
                 if self.host.page.is_some() { item.selectable = selectable; }
+                if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = if plain_text { flow_group } else { None };
                 sink.note_flow_write();
@@ -676,16 +759,18 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 if inline_candidate { sink.note_inline_candidate(); }
                 return dfs + 1;
             }
-        } else if !in_control && n.role() == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
-            let mut item = A11yItem::new("heading", &n.path, rect);
-            item.font_size = round1(16.0 * zoom);
-            item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
+        } else if !in_control
+            && (n.role() == "heading" || (n.role() == "paragraph" && n.text_spec().is_none() && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))))
+            && let (Some(lbl), help_as_name) = self.mirror_name_with_help(i, None)
+        {
+            let is_heading = n.role() == "heading";
+            let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, rect);
+            item.font_size = round1(if is_heading { 16.0 } else { 14.0 } * zoom);
+            item.level = is_heading.then(|| n.a11y.level.unwrap_or(2).clamp(1, 6));
             item.live = live;
-            item.busy = busy;
-            item.aria = self.mirror_aria_with(i, state.id_counts);
-            item.test_id = test_id;
-            item.text = lbl;
+            self.stamp_mirror_item(&mut item, i, lbl, help_as_name, !is_heading && self.node_disabled(i), busy, test_id, None, state.id_counts);
             item.id = self.mirror_node_id_with(i, state.id_counts);
+            if parent != raw_parent { mark_lifted(sink, raw_parent, parent); }
             sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -697,7 +782,8 @@ impl WebA11yTreeHelpers for RuntimeCore {
         // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
         // without altering the accessibility tree.
         if !in_control && let Some(ti) = test_id {
-            sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
+            let (wd, wl) = dir_lang_for(sink, state, raw_parent, node_flow, eff_lang);
+            sink.emit(test_id_div(&n.path, rect, busy, ti), raw_parent, wd, node_flow, wl, eff_lang);
             sink.note_container(OWN_PRES_TEST_ID);
             state.open.push((end, sink.len() - 1));
             state.last_flow_parent = None;

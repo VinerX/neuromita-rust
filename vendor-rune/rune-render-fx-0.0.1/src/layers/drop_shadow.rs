@@ -239,7 +239,7 @@ pub(super) fn should_retain_work_r8(bytes: u64, last_used: u64, stamp: u64, in_f
 /// `layer_blur::reduced_extent`).
 #[inline]
 pub fn blur_dimensions(content_size: [u32; 2], sigma: f32) -> (f32, [f32; 2], [f32; 2]) {
-    let sigma = sigma.clamp(0.001, MAX_DROP_SHADOW_SIGMA);
+    let sigma = if sigma.is_nan() { 0.001 } else { sigma.clamp(0.001, MAX_DROP_SHADOW_SIGMA) };
     let pad = (3.0 * sigma).ceil();
     let padded = [
         (content_size[0].max(1) as f32) + 2.0 * pad,
@@ -253,7 +253,7 @@ pub fn blur_dimensions(content_size: [u32; 2], sigma: f32) -> (f32, [f32; 2], [f
 /// Builds the linear-tap Gaussian kernel weights for `DropShadowBlurUniforms` (matching
 /// `layer_blur::kernel`).
 pub fn build_gaussian_uniforms(sigma: f32) -> DropShadowBlurUniforms {
-    let sigma = sigma.max(1e-3);
+    let sigma = if sigma.is_nan() { 0.001 } else { sigma.clamp(0.001, MAX_DROP_SHADOW_SIGMA) };
     let radius = (3.0 * sigma).ceil() as usize;
     let weight = |x: usize| {
         let d = x as f32 / sigma;
@@ -502,13 +502,15 @@ pub(super) fn push_blur_pass_uniforms(
     scale: [f32; 2],
     src_info: [f32; 4],
     additive: bool,
+    dither: bool,
 ) -> (bool, [usize; 3]) {
     let direct = reduced == padded;
     let add_f = if additive { 1.0 } else { 0.0 };
     let push_gauss = |dst: &mut Vec<DropShadowBlurUniforms>, sig: f32, extent: [f32; 2], mode: f32| {
         let mut u = build_gaussian_uniforms(sig);
         u.config = [extent[0], extent[1], mode, u.config[3]];
-        u.mapping = [1.0, 1.0, pad, add_f];
+        let dither_flag = if mode == 1.0 && dither { 2.0 } else { 1.0 };
+        u.mapping = [dither_flag, 1.0, pad, add_f];
         u.src_info = src_info;
         let idx = dst.len();
         dst.push(u);

@@ -198,12 +198,14 @@ fn watch_escape() {
             // SAFETY: AppKit passes a live key `NSEvent` on the main thread for this callback.
             let ev = unsafe { event.as_ref() };
             let kind = ev.event_type();
-            let code = ev.key_code();
+            let Some(code) = ev.key_code() else {
+                return event.as_ptr();
+            };
             let is_down = kind == NSEventType::KeyDown;
             if code != ESCAPE || !(is_down || kind == NSEventType::KeyUp) {
                 return event.as_ptr();
             }
-            let repeat = is_down && ev.is_a_repeat();
+            let repeat = is_down && ev.is_a_repeat().unwrap_or(false);
             if !NSThread::is_main_thread() {
                 return event.as_ptr();
             }
@@ -339,7 +341,7 @@ fn escape(window: Retained<NSWindow>, pressed: bool, repeat: bool) -> bool {
             .files
             .iter()
             .filter_map(|f| f.to_str())
-            .map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
+            .filter_map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
             .collect();
         let cap = usize::from(ns_text.is_some()) + usize::from(ns_url.is_some()) + ns_files.len();
         let items = NSMutableArray::with_capacity(cap);

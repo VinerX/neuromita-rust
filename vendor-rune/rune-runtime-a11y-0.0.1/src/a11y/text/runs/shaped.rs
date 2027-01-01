@@ -201,7 +201,7 @@ fn push_chunked_line_with(
             word_starts,
             rtl: line.rtl,
             continues_line: c_start > 0 || line.continues_line,
-            spelling_error: line.spelling_error, lang: line.lang,
+            spelling_error: line.spelling_error, highlighted: line.highlighted, lang: line.lang,
         });
         (c_start, t_start) = (c_end, t_end);
     }
@@ -241,7 +241,7 @@ fn push_chunked_line_with(
             word_starts: Vec::new(),
             rtl: p.flow == crate::el::Flow::Rtl,
             continues_line: false,
-            spelling_error: false, lang: None,
+            spelling_error: false, highlighted: false, lang: None,
         });
     }
     finish_piece_newline(&p, content, first, true, true, out);
@@ -363,7 +363,7 @@ fn push_bidi_line_runs(
         raw_clusters.push((r, vis_left, vis_w, true, line_rtl, label));
     }
     rune_core::sort::sort_by_u64_key_stable(raw_clusters, |(r, _, _, _, _, _)| r.start as u64);
-    clear_whitespace_word_starts(
+    clear_non_word_starts(
         raw_clusters,
         range.end,
         |c| &c.0,
@@ -388,7 +388,7 @@ fn push_bidi_line_runs(
             word_starts: Vec::new(),
             rtl: line_rtl,
             continues_line: false,
-            spelling_error: false, lang: None,
+            spelling_error: false, highlighted: false, lang: None,
         });
         return true;
     }
@@ -515,7 +515,7 @@ fn push_bidi_line_runs(
                 word_starts,
                 rtl: run_rtl,
                 continues_line: si > 0,
-                spelling_error: false, lang: None,
+                spelling_error: false, highlighted: false, lang: None,
             });
         } else {
             for (r, vis_left, vis_w, wb, _, _) in slice {
@@ -564,7 +564,7 @@ fn push_bidi_line_runs(
                 word_starts,
                 rtl: run_rtl,
                 continues_line: si > 0,
-                spelling_error: false, lang: None,
+                spelling_error: false, highlighted: false, lang: None,
             });
         }
         si += 1;
@@ -573,19 +573,7 @@ fn push_bidi_line_runs(
     true
 }
 
-/// Whether `s`'s first UAX #29 word-bound segment satisfies `is_word_segment` (with an `O(1)`
-/// visible-ASCII fast path).
-pub(crate) fn first_segment_is_word(s: &str) -> bool {
-    if let Some(&b) = s.as_bytes().first()
-        && b < 0x80
-        && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-    {
-        return true;
-    }
-    rune_text::segmenter::split_word_bound_indices(s)
-        .next()
-        .is_some_and(|(_, seg)| rune_text::segmenter::is_word_segment(seg))
-}
+pub(crate) use rune_text::segmenter::first_segment_is_word;
 
 /// Start character indices (`1..vis_lens.len()`) of labelled replaced inline images inside a
 /// `Line` whose spoken `vis` text is aligned with `raw_offsets`.
@@ -618,8 +606,9 @@ pub(crate) fn labelled_image_word_starts(
 }
 
 /// Clears `is_word_boundary` flags whose logical segment (including any skipped ignorable gap
-/// before the next boundary or `line_end`) contains only whitespace or `Format` characters.
-pub(super) fn clear_whitespace_word_starts<T>(
+/// before the next boundary or `line_end`) does not satisfy `is_word` (such as whitespace,
+/// `Format`, or punctuation/symbol-only segments).
+pub(super) fn clear_non_word_starts<T>(
     clusters: &mut [T],
     line_end: usize,
     range_of: impl Fn(&T) -> &std::ops::Range<usize>,

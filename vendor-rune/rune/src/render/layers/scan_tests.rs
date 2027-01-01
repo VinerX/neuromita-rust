@@ -718,11 +718,9 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
     let mut enc_a = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_a, &target.view, [0.0; 4]);
 
-    // 2. Invalidate A's image page so slot S loses its cache tag and is reused for uncached B.
-    px.set(4, 4, [20, 240, 40, 255].repeat(16));
-    let placed2 = images.place(&px, [4.0, 4.0]).expect("replace on page 0");
-    assert_eq!(placed2.page, 0);
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    // 2. Clear cached images so slot S loses its cache tag in place and is reused for uncached B
+    //    (per-rect `upload_images` invalidation drops unsubmitted targets instead, #11636).
+    assert!(renderer.clear_images());
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached_b(0.5), (w, h));
     assert!(matches!(
@@ -772,10 +770,10 @@ fn draw_layer_range_binary_search_matches_linear_scan_across_nested_and_culled_r
         begin, end, parent,
         edges: [0.0, 0.0, 10.0, 10.0], vis: [0.0, 0.0, 10.0, 10.0], clip: NO_CLIP, limit: NO_CLIP,
         fade: [0; 4], opacity: 1.0, blend: Blend::SourceOver, blend_mode: BlendMode::Normal, isolated: false, filter: crate::render::LayerFilter::Linear, mips: false,
-        blur: 0.0, blur_atlas: false, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        blur: 0.0, blur_atlas: false, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         scroll_fade_blur: None, fade_stops: None, support: 0.0, cache: None, cached_hit: false,
         planned: Planned::Inline, turn: None, free: false, hw_bilinear: false,
-        frame: [0.0; 4], hole: [0.0; 4], inline_cutout: cutout::InlineCutout::None,
+        frame: [0.0; 4], hole: [0.0; 4], inline_cutout: cutout::InlineCutout::None, dither: Default::default(),
     };
     let plan = vec![
         mk_layer(5, 40, None), mk_layer(8, 18, Some(0)), mk_layer(10, 14, Some(1)),

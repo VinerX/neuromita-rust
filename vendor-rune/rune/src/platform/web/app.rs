@@ -70,6 +70,7 @@ pub(super) struct PendingApp {
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
     pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
+    pub(super) css_font_urls: Vec<(String, String, String, String)>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded`, told about each frame the page draws.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -123,6 +124,7 @@ impl PendingApp {
             font_urls,
             late_font_urls,
             on_demand_fonts,
+            css_font_urls,
             on_ready,
             on_frame_encoded,
             same_tab_router,
@@ -217,6 +219,7 @@ impl PendingApp {
             font_urls,
             late_font_urls,
             on_demand_fonts,
+            css_font_urls,
             on_ready,
             on_frame_encoded,
             same_tab_router,
@@ -325,6 +328,7 @@ pub(super) trait WebAppExt {
     fn apply_init(
         &mut self,
         shared: &SharedCore,
+        own_visible: Option<&mut bool>,
         event: &rune_json::Value,
         viewport_changed: bool,
         pointer_changed: bool,
@@ -346,6 +350,7 @@ pub(super) trait WebAppExt {
     fn apply_visibility(
         &mut self,
         shared: &SharedCore,
+        own_visible: Option<&mut bool>,
         event: &rune_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction;
     fn apply_url_change(&mut self, url: &str) -> bool;
@@ -449,12 +454,13 @@ impl WebAppExt for dyn WebApp + '_ {
     fn apply_init(
         &mut self,
         shared: &SharedCore,
+        mut own_visible: Option<&mut bool>,
         event: &rune_json::Value,
         viewport_changed: bool,
         pointer_changed: bool,
     ) -> super::web_math::platform_events::InitOutcome {
         driver(self, |rt, app| {
-            super::web_math::platform_events::apply_init(rt, app, shared, event, viewport_changed, pointer_changed)
+            super::web_math::platform_events::apply_init_scoped(rt, app, shared, own_visible.as_deref_mut(), event, viewport_changed, pointer_changed)
         })
     }
 
@@ -490,9 +496,10 @@ impl WebAppExt for dyn WebApp + '_ {
     fn apply_visibility(
         &mut self,
         shared: &SharedCore,
+        mut own_visible: Option<&mut bool>,
         event: &rune_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction {
-        driver(self, |rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
+        driver(self, |rt, app| super::web_math::platform_events::apply_visibility_scoped(rt, app, shared, own_visible.as_deref_mut(), event))
     }
 
     fn apply_url_change(&mut self, url: &str) -> bool {

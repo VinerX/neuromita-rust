@@ -7,7 +7,8 @@ use crate::msg_send;
 use crate::runtime::{NSInteger, NSUInteger, objc_bool};
 
 use super::enums::{
-    MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLPrimitiveType, MTLTriangleFillMode,
+    MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLPrimitiveType, MTLRenderStages,
+    MTLResourceUsage, MTLTriangleFillMode,
     MTLVisibilityResultMode, MTLWinding,
 };
 use super::objects::{
@@ -170,6 +171,30 @@ impl MTLRenderCommandEncoder {
         }
     }
 
+    /// Declares that `texture` is accessed through an argument buffer during `stages`.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must belong to the same `MTLDevice` and remain alive until the command buffer
+    /// completes.
+    #[inline]
+    pub unsafe fn use_texture_resource(
+        &self,
+        texture: &MTLTexture,
+        usage: MTLResourceUsage,
+        stages: MTLRenderStages,
+    ) {
+        // SAFETY: `self` and `texture` are valid; caller keeps `texture` alive through completion.
+        unsafe {
+            let (): () = msg_send![
+                self.as_objc_ptr(),
+                useResource: texture.as_objc_ptr(),
+                usage: usage,
+                stages: stages,
+            ];
+        }
+    }
+
     /// Binds a fragment sampler state at `index`.
     ///
     /// # Safety
@@ -192,18 +217,29 @@ impl MTLRenderCommandEncoder {
     }
 
     /// Sets the render viewport.
+    ///
+    /// # Safety
+    ///
+    /// `viewport` must have finite coordinates with non-negative `width` and `height`
+    /// and `znear`/`zfar` within `0.0..=1.0`, and encoding must still be active.
     #[inline]
-    pub fn set_viewport(&self, viewport: MTLViewport) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_viewport(&self, viewport: MTLViewport) {
+        // SAFETY: `self` is valid; caller guarantees valid `viewport` bounds and active encoding.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setViewport: viewport];
         }
     }
 
     /// Sets the scissor rectangle.
+    ///
+    /// # Safety
+    ///
+    /// `rect.x + rect.width` and `rect.y + rect.height` must not overflow and
+    /// must be within the render pass target dimensions, and encoding must still
+    /// be active.
     #[inline]
-    pub fn set_scissor_rect(&self, rect: MTLScissorRect) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_scissor_rect(&self, rect: MTLScissorRect) {
+        // SAFETY: `self` is valid; caller guarantees `rect` fits within the render pass target and active encoding.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setScissorRect: rect];
         }
@@ -293,9 +329,22 @@ impl MTLRenderCommandEncoder {
     }
 
     /// Configures occlusion visibility query recording at byte `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `mode` must be a valid [`MTLVisibilityResultMode`] (`Disabled`, `Boolean`, or `Counting`),
+    /// and `offset` must be a multiple of 8 bytes. When `mode != MTLVisibilityResultMode::Disabled`,
+    /// the [`MTLRenderPassDescriptor`](super::MTLRenderPassDescriptor) used to create this encoder
+    /// must have a valid `visibilityResultBuffer` attached and `offset + 8` must not exceed that
+    /// buffer's length.
     #[inline]
-    pub fn set_visibility_result_mode(&self, mode: MTLVisibilityResultMode, offset: NSUInteger) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_visibility_result_mode(
+        &self,
+        mode: MTLVisibilityResultMode,
+        offset: NSUInteger,
+    ) {
+        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`; caller guarantees `mode`, an
+        // 8-byte-aligned `offset`, and an attached `visibilityResultBuffer` in bounds when enabled.
         unsafe {
             let (): () =
                 msg_send![self.as_objc_ptr(), setVisibilityResultMode: mode, offset: offset];

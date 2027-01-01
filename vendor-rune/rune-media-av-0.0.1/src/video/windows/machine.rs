@@ -5,6 +5,8 @@
 //! Times are unwrapped seconds: a loop keeps counting past the duration, so a clip's pictures
 //! always move forward and the clock never jumps back at the loop point.
 
+use crate::video::Kind;
+use crate::video::phases::sanitize_non_neg;
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
 
@@ -63,6 +65,72 @@ impl Phase {
                 | Phase::Opening { seeking: true, .. }
                 | Phase::Buffering { seeking: true, .. }
         )
+    }
+
+    /// Whether active playback is waiting for the source to open or for buffered media to arrive.
+    pub(super) const fn is_buffering(self) -> bool {
+        matches!(
+            self,
+            Phase::Opening { play: true, .. } | Phase::Buffering { play: true, .. }
+        )
+    }
+
+    /// The phase's stored unwrapped time, for video before any picture showed or non-playing audio.
+    pub(super) fn at(self) -> f64 {
+        match self {
+            Phase::Idle { at, .. }
+            | Phase::Opening { at, .. }
+            | Phase::Buffering { at, .. }
+            | Phase::Paused { at }
+            | Phase::Ended { at } => at,
+            Phase::Playing { clock } => clock.pos,
+            Phase::Failed => 0.0,
+        }
+    }
+
+    /// Unwrapped media time where a pause (or decoder release) holds at `now`.
+    ///
+    /// Video holds at the picture on screen (`shown`, falling back to `at()` before any picture
+    /// lands). Audio has no pictures, so while playing it evaluates the live playback clock
+    /// (preferring `synced_clock` when WASAPI nudged it at the same rate) and otherwise holds at
+    /// `at()`.
+    pub(super) fn held_at(
+        self,
+        kind: Kind,
+        shown: Option<f64>,
+        synced_clock: Option<Anchor>,
+        now: Instant,
+    ) -> f64 {
+        if kind == Kind::Audio {
+            return match self {
+                Phase::Playing { clock } => {
+                    let live = synced_clock
+                        .filter(|heard| heard.rate == clock.rate)
+                        .unwrap_or(clock);
+                    sanitize_non_neg(live.position(now))
+                }
+                _ => self.at(),
+            };
+        }
+        shown.unwrap_or_else(|| self.at())
+    }
+}
+
+/// Lead added to the playback clock when resuming from pause: half a display refresh for video
+/// picture boundaries, `0.0` for audio (matching `Event::Shown` in `drive`).
+pub(super) fn play_lead(kind: Kind, vsync_lead: f64) -> f64 {
+    if kind == Kind::Audio { 0.0 } else { vsync_lead }
+}
+
+/// Maps an audio clip's unwrapped paused time `at` to its clip-relative handle time
+/// (`Control::time`). Clamps to `duration` when not looping, and wraps across loops with
+/// `rem_euclid` (matching `live_time`).
+pub(super) fn audio_paused_clip_time(at: f64, duration: Option<f64>, looping: bool) -> f64 {
+    let at = sanitize_non_neg(at);
+    match duration.filter(|d| d.is_finite() && *d > 0.0) {
+        Some(duration) if !looping => at.min(duration),
+        Some(duration) => at.rem_euclid(duration).min(duration),
+        None => at,
     }
 }
 
@@ -217,18 +285,23 @@ pub(crate) fn clamp_aperture(
     (x, y, w, h)
 }
 
-/// Validates NV12 plane pitch and byte length against `crop` (`(x, y, w, h)`), returning the
-/// luma plane row count (`uv` starts at `rows * pitch`) when every luma and chroma row slice
-/// lies within `avail` bytes from scanline 0.
-pub(crate) fn nv12_luma_rows(
+/// Validates 4:2:0 biplanar (`bpc = 1` for NV12, `bpc = 2` for P010) plane pitch and byte length
+/// against `crop` (`(x, y, w, h)`), returning the luma plane row count (`uv` starts at
+/// `rows * pitch`) when every luma and chroma row slice lies within `avail` bytes from scanline 0.
+pub(crate) fn biplanar_luma_rows(
     pitch: i32,
     avail: usize,
     coded_h: u32,
     crop: (u32, u32, u32, u32),
+    bpc: usize,
 ) -> Option<usize> {
+    if !matches!(bpc, 1 | 2) {
+        return None;
+    }
     let pitch = usize::try_from(pitch).ok().filter(|&p| p > 0)?;
     let (x, y, w, h) = (crop.0 as usize, crop.1 as usize, crop.2 as usize, crop.3 as usize);
-    if w < 2 || h < 2 || (x | y | w | h) & 1 != 0 || x.checked_add(w)? > pitch {
+    let row_end = x.checked_add(w)?.checked_mul(bpc)?;
+    if w < 2 || h < 2 || (x | y | w | h) & 1 != 0 || row_end > pitch {
         return None;
     }
     let y_end = y.checked_add(h)?;
@@ -239,6 +312,31 @@ pub(crate) fn nv12_luma_rows(
     };
     let total_rows = rows.checked_add(y_end / 2)?;
     (total_rows.checked_mul(pitch)? <= avail).then_some(rows)
+}
+
+/// Validates NV12 plane pitch and byte length against `crop` (`(x, y, w, h)`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn nv12_luma_rows(
+    pitch: i32,
+    avail: usize,
+    coded_h: u32,
+    crop: (u32, u32, u32, u32),
+) -> Option<usize> {
+    biplanar_luma_rows(pitch, avail, coded_h, crop, 1)
+}
+
+/// Whether Windows' SDR NV12 DirectComposition video layer (`layer.rs`) can present a picture
+/// without losing 10-bit precision, HDR transfer/tone mapping, or wide-gamut primaries.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) const fn layer_supports_picture(
+    format: crate::native_surface::Format,
+    color: crate::native_surface::ColorInfo,
+) -> bool {
+    use crate::native_surface::{Format, Matrix, Transfer};
+    matches!(format, Format::Nv12Video | Format::Nv12Full)
+        && matches!(color.transfer, Transfer::Srgb)
+        && matches!(color.gamut, rune_image::ColorGamut::Srgb)
+        && !matches!(color.matrix, Matrix::Bt2020)
 }
 
 /// Platform-independent representation of the display-referred SDR `DXGI_COLOR_SPACE_TYPE`
@@ -259,9 +357,9 @@ pub(crate) const fn layer_input_space(
 ) -> LayerColorSpace {
     use crate::native_surface::{Format, Matrix};
     match (matrix, format) {
-        (Matrix::Bt709 | Matrix::Bt2020, Format::Nv12Full | Format::P010Full) => LayerColorSpace::FullG22Bt709,
+        (Matrix::Bt709 | Matrix::Bt2020, Format::Nv12Full | Format::P010Full | Format::AyuvFull | Format::Y410Full) => LayerColorSpace::FullG22Bt709,
         (Matrix::Bt709 | Matrix::Bt2020, _) => LayerColorSpace::StudioG22Bt709,
-        (Matrix::Bt601, Format::Nv12Full | Format::P010Full) => LayerColorSpace::FullG22Bt601,
+        (Matrix::Bt601, Format::Nv12Full | Format::P010Full | Format::AyuvFull | Format::Y410Full) => LayerColorSpace::FullG22Bt601,
         (Matrix::Bt601, _) => LayerColorSpace::StudioG22Bt601,
     }
 }
@@ -276,30 +374,104 @@ pub(crate) const fn layer_input_space(
 /// with `Transfer::Srgb` keeps the DirectComposition layer, `video.wgsl` (both `srgb_blend`
 /// and linear targets), and CPU `nv12` thumbnails at identical brightness while leaving explicit
 /// `Transfer::Bt709` `NativeSurface` callers untouched.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mf_picture_color(
     nominal_range: Option<u32>,
     yuv_matrix: Option<i32>,
     crop_height: u32,
 ) -> (crate::native_surface::Format, crate::native_surface::ColorInfo) {
-    use crate::native_surface::{ColorInfo, Format, Matrix, Transfer};
-    // Checked against Windows SDK constants in `mf.rs`.
-    const MF_NOMINAL_RANGE_FULL: u32 = 1; // MFNominalRange_0_255
-    const MF_MATRIX_BT709: i32 = 1; // MFVideoTransferMatrix_BT709
-    const MF_MATRIX_BT601: i32 = 2; // MFVideoTransferMatrix_BT601
+    let attrs = MfColorAttrs { nominal_range, yuv_matrix, ..MfColorAttrs::default() };
+    let (format, color, _) = mf_picture_color_attrs(attrs, false, crop_height);
+    (format, color)
+}
 
-    let format = if nominal_range == Some(MF_NOMINAL_RANGE_FULL) {
-        Format::Nv12Full
-    } else {
-        Format::Nv12Video
+/// Raw Media Foundation color and HDR10 luminance attributes read from an `IMFMediaType`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MfColorAttrs {
+    pub nominal_range: Option<u32>,
+    pub yuv_matrix: Option<i32>,
+    pub transfer: Option<u32>,
+    pub primaries: Option<u32>,
+    /// `MF_MT_MAX_LUMINANCE_LEVEL` (CEA-861.3 `MaxCLL`, in `cd/m²`).
+    pub max_cll_nits: Option<u32>,
+    /// `MF_MT_MAX_MASTERING_LUMINANCE` (SMPTE ST 2086 mastering peak, in `cd/m²`).
+    pub max_mastering_nits: Option<u32>,
+}
+
+// Checked against Windows SDK constants in `mf/format.rs`.
+const MF_NOMINAL_RANGE_FULL: u32 = 1; // MFNominalRange_0_255
+const MF_MATRIX_BT709: i32 = 1; // MFVideoTransferMatrix_BT709
+const MF_MATRIX_BT601: i32 = 2; // MFVideoTransferMatrix_BT601
+const MF_MATRIX_BT2020_10: i32 = 4; // MFVideoTransferMatrix_BT2020_10
+const MF_MATRIX_BT2020_12: i32 = 5; // MFVideoTransferMatrix_BT2020_12
+const MF_TRANS_FUNC_2084: u32 = 15; // MFVideoTransFunc_2084 (PQ)
+const MF_TRANS_FUNC_HLG: u32 = 16; // MFVideoTransFunc_HLG
+const MF_PRIMARIES_BT709: u32 = 2; // MFVideoPrimaries_BT709
+const MF_PRIMARIES_BT2020: u32 = 9; // MFVideoPrimaries_BT2020
+const MF_PRIMARIES_DCI_P3: u32 = 11; // MFVideoPrimaries_DCI_P3
+const MF_PRIMARIES_DISPLAY_P3: u32 = 13; // MFVideoPrimaries_Display_P3
+
+/// Whether a video stream's native metadata asks for 10-bit `MFVideoFormat_P010` output.
+///
+/// SDR 8-bit streams stay on `MFVideoFormat_NV12`.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+pub(crate) const fn mf_wants_p010(attrs: MfColorAttrs, ten_bit_profile: bool) -> bool {
+    ten_bit_profile
+        || matches!(attrs.transfer, Some(MF_TRANS_FUNC_2084 | MF_TRANS_FUNC_HLG))
+        || matches!(attrs.primaries, Some(MF_PRIMARIES_BT2020))
+        || matches!(attrs.yuv_matrix, Some(MF_MATRIX_BT2020_10 | MF_MATRIX_BT2020_12))
+}
+
+/// Maps Media Foundation color and HDR10 luminance attributes to Rune's NV12/P010 `Format`,
+/// `ColorInfo`, and optional HDR content peak luminance in `cd/m²` (`MaxCLL` preferred over
+/// mastering display max luminance, matching `native_surface::hdr`).
+pub(crate) fn mf_picture_color_attrs(
+    attrs: MfColorAttrs,
+    p010: bool,
+    crop_height: u32,
+) -> (crate::native_surface::Format, crate::native_surface::ColorInfo, Option<f32>) {
+    use crate::native_surface::{ColorInfo, Format, Matrix, Transfer};
+    use rune_image::ColorGamut;
+
+    let full = attrs.nominal_range == Some(MF_NOMINAL_RANGE_FULL);
+    let format = match (p010, full) {
+        (true, true) => Format::P010Full,
+        (true, false) => Format::P010Video,
+        (false, true) => Format::Nv12Full,
+        (false, false) => Format::Nv12Video,
     };
-    // Unknown matrices follow the picture's size, as browsers do: SD is BT.601.
-    let matrix = match yuv_matrix {
+    let transfer = match attrs.transfer {
+        Some(MF_TRANS_FUNC_2084) => Transfer::Pq,
+        Some(MF_TRANS_FUNC_HLG) => Transfer::Hlg,
+        _ => Transfer::Srgb,
+    };
+    let hdr = matches!(transfer, Transfer::Pq | Transfer::Hlg);
+    let gamut = match attrs.primaries {
+        Some(MF_PRIMARIES_BT2020) => ColorGamut::Bt2020,
+        Some(MF_PRIMARIES_DCI_P3 | MF_PRIMARIES_DISPLAY_P3) => ColorGamut::DisplayP3,
+        Some(MF_PRIMARIES_BT709) => ColorGamut::Srgb,
+        _ if hdr => ColorGamut::Bt2020,
+        _ => ColorGamut::Srgb,
+    };
+    // Unknown matrices follow HDR/BT.2020 first, then the picture's size (SD is BT.601).
+    let matrix = match attrs.yuv_matrix {
         Some(MF_MATRIX_BT601) => Matrix::Bt601,
         Some(MF_MATRIX_BT709) => Matrix::Bt709,
+        Some(MF_MATRIX_BT2020_10 | MF_MATRIX_BT2020_12) => Matrix::Bt2020,
+        _ if hdr || gamut == ColorGamut::Bt2020 => Matrix::Bt2020,
         _ if crop_height < 720 => Matrix::Bt601,
         _ => Matrix::Bt709,
     };
-    (format, ColorInfo { matrix, transfer: Transfer::Srgb, gamut: rune_image::ColorGamut::Srgb })
+    let hdr_peak_nits = hdr
+        .then(|| {
+            attrs
+                .max_cll_nits
+                .filter(|&n| n > 0)
+                .or_else(|| attrs.max_mastering_nits.filter(|&n| n > 0))
+                .map(|n| (n as f32).clamp(1.0, rune_image::PQ_PEAK_NITS))
+        })
+        .flatten();
+    (format, ColorInfo { matrix, transfer, gamut }, hdr_peak_nits)
 }
 
 pub(super) enum Event {

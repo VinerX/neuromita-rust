@@ -375,17 +375,18 @@ fn flatten_spans_into(
     rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
     if fill_csi { scratch.char_style_indices.reserve(char_count); }
     scratch.active.clear();
+    let mut active = std::collections::BinaryHeap::from(std::mem::take(&mut scratch.active));
     let (mut ev_cursor, mut char_cursor, bytes) = (0_usize, 0_usize, text.as_bytes());
     for win in scratch.boundaries.windows(2) {
         let (seg_s, seg_e) = (win[0], win[1]);
         if seg_s >= seg_e { continue; }
-        scratch.active.retain(|&(_, e)| e > seg_s);
         while ev_cursor < scratch.events.len() && scratch.events[ev_cursor].0 <= seg_s {
             let (_, e, id) = scratch.events[ev_cursor];
             ev_cursor += 1;
-            if e > seg_s { scratch.active.push((id, e)); }
+            if e > seg_s { active.push((id, e)); }
         }
-        let chosen = scratch.active.iter().map(|&(id, _)| id).max().unwrap_or(0);
+        while active.peek().is_some_and(|&(_, e)| e <= seg_s) { active.pop(); }
+        let chosen = active.peek().map_or(0, |&(id, _)| id);
         let next_char = char_cursor + if is_ascii { seg_e - seg_s } else { count_utf8_chars(&bytes[seg_s..seg_e]) };
         if fill_csi { scratch.char_style_indices.resize(next_char, chosen); }
         let span_id = if chosen == 0 { default_span.span_id } else { override_spans[chosen as usize - 1].span_id };
@@ -395,6 +396,8 @@ fn flatten_spans_into(
         }
         char_cursor = next_char;
     }
+    scratch.active = active.into_vec();
+    scratch.active.clear();
     true
 }
 
@@ -741,19 +744,42 @@ fn first_available_font_metrics(
             return Some(builder.font_metrics[run.metrics_index as usize]);
         }
     }
+    matched_face_metrics(&matched, style.variations, style.font_size)
+}
+
+/// Resolves unrounded scaled [`FontMetrics`] for the first matching face in `families`.
+pub(crate) fn resolve_face_metrics(
+    collection: &FontCollection,
+    families: &FamilyStack,
+    attrs: Attributes,
+    variations: &[Variation],
+    font_size: f32,
+) -> Option<FontMetrics> {
+    let matched = collection.first_matching_face(families, attrs)?;
+    matched_face_metrics(&matched, variations, font_size)
+}
+
+fn matched_face_metrics(
+    matched: &crate::fonts::collection::MatchedFace,
+    variations: &[Variation],
+    font_size: f32,
+) -> Option<FontMetrics> {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return Some(super::platform_font_metrics(font_size));
+    }
     let font_ref = FontRef::from_index(matched.face.blob().data(), matched.face.index()).ok()?;
     let synth_vars = matched.synthesis.variation_settings();
     let mut coords = Vec::new();
-    if !synth_vars.is_empty() || !style.variations.is_empty() {
-        let mut settings = Vec::with_capacity(synth_vars.len() + style.variations.len());
+    if !synth_vars.is_empty() || !variations.is_empty() {
+        let mut settings = Vec::with_capacity(synth_vars.len() + variations.len());
         settings.extend(synth_vars.iter().map(|&(tag, val)| (Tag::new(tag), val)));
-        settings.extend(style.variations.iter().map(|v| (Tag::new(v.tag), v.value)));
+        settings.extend(variations.iter().map(|v| (Tag::new(v.tag), v.value)));
         if font_ref.normalize_coords(&settings, &mut coords).is_err() {
             coords.clear();
         }
     }
-    let m = font_ref.scaled_metrics(Some(style.font_size), &coords);
-    Some(crate::engine::font_metrics_from_scaled(&m, style.font_size))
+    let m = font_ref.scaled_metrics(Some(font_size), &coords);
+    Some(crate::engine::font_metrics_from_scaled(&m, font_size))
 }
 
 #[cfg(test)]

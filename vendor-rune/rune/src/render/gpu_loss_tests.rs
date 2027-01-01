@@ -277,12 +277,9 @@ mod macos {
     fn macos_prewarmed_wgpu_surface_device_child() {
         let _prewarm = crate::render::lock_prewarm_for_test();
         super::super::enable_uncaptured_logging_for_test();
-        // Production rejects `GpuBackend::Wgpu` on Apple without `wgpu-metal-fallback`;
-        // prewarm the default backend when that feature is off so this test still exercises
-        // prewarm adoption, fresh setup, promotion, and headless validation-error policy.
-        #[cfg(feature = "wgpu-metal-fallback")]
-        crate::prewarm_gpu_on(crate::GpuBackend::Wgpu);
-        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        // Production rejects `GpuBackend::Wgpu` on Apple (Rune no longer ships the wgpu backend);
+        // prewarm the default backend so this test still exercises prewarm adoption, fresh setup,
+        // promotion, and headless validation-error policy.
         crate::prewarm_gpu();
         let layer = layer();
 
@@ -786,8 +783,7 @@ fn install_headless_error_policy_child() {
         restored_panics, headless_panics,
         "restored headless device must match a fresh headless device's uncaptured-error behavior",
     );
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
-    assert!(restored_panics, "restored native Metal headless device must panic on uncaptured validation errors");
+    assert!(restored_panics, "restored headless device must panic on uncaptured validation errors");
 
     // `restore_device_callbacks` must not reinstall the surface logger once cleared.
     let mut renderer = Renderer::new(&display.device, OFFSCREEN_FORMAT);

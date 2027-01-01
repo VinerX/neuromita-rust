@@ -185,6 +185,10 @@ impl Gpu {
                 return Err(Self::classify_pick_error(err, cfg!(target_os = "windows")));
             }
         };
+        if let Some(msg) = pick.selector_rejection_message() {
+            rune_core::eprintln_lossy!("rune: {msg}");
+            pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
+        }
         let policy = pick.policy();
         let effective_hardware_only = hardware_only && policy == Policy::Automatic;
         let compositor = pick.compositor().map(str::to_owned);
@@ -208,7 +212,8 @@ impl Gpu {
         let draws_surfaces = surface.is_some() || presented;
         let mut tried = vec![Self::candidate_info(0, &adapter, surface)];
         let mut state = State::first(policy);
-        let mut event = match Self::device_on(&adapter, wanted) {
+        let (mut saw_wayland_dmabuf_rejection, mut saw_other_failure) = (false, false);
+        let mut event = match Self::device_for_display(&adapter, wanted, draws_surfaces, compositor.as_deref()) {
             Ok((device, queue)) => {
                 crate::marks::mark("gpu.device");
                 #[cfg(feature = "native-surface")]
@@ -217,7 +222,14 @@ impl Gpu {
                 }
                 return Ok(Gpu::made(instance, adapter, device, queue, draws_surfaces));
             }
-            Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
+            Err((kind, error)) => {
+                if kind == Failure::SurfaceUnsupported {
+                    saw_wayland_dmabuf_rejection = true;
+                } else {
+                    saw_other_failure = true;
+                }
+                Event::Failed { kind, error }
+            }
         };
         let mut adapters: Vec<rune_gpu::Adapter> = Vec::new();
         let mut candidates: Vec<Candidate> = Vec::new();
@@ -240,7 +252,7 @@ impl Gpu {
                         (adapters, candidates, ordered) = enumerate(&instance, &tried, &mut saw_software_fallback);
                         next_event = Some(Event::Candidates(ordered));
                     }
-                    Effect::TryCandidate(index) => match Self::device_on(&adapters[index], wanted) {
+                    Effect::TryCandidate(index) => match Self::device_for_display(&adapters[index], wanted, draws_surfaces, compositor.as_deref()) {
                         Ok((device, queue)) => {
                             let info = adapters[index].get_info();
                             let first_error = state.first_error().unwrap_or("");
@@ -256,9 +268,14 @@ impl Gpu {
                             }
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
-                        Err(error) => {
+                        Err((kind, error)) => {
+                            if kind == Failure::SurfaceUnsupported {
+                                saw_wayland_dmabuf_rejection = true;
+                            } else {
+                                saw_other_failure = true;
+                            }
                             tried.push(candidates[index].clone());
-                            next_event = Some(Event::Failed { kind: Failure::DeviceCreate, error });
+                            next_event = Some(Event::Failed { kind, error });
                         }
                     },
                     Effect::FinishOk { .. } => unreachable!("unexpected fallback effect in try_picked"),
@@ -283,9 +300,20 @@ impl Gpu {
                             continue;
                         }
                         if effective_hardware_only && saw_software_fallback {
+                            if saw_wayland_dmabuf_rejection {
+                                let msg = format!("{error}; staying on the CPU renderer");
+                                rune_core::eprintln_lossy!("rune: {msg}");
+                                pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
+                            }
                             return Err(DisplayDeviceError::NoHardwareAdapter(format!(
                                 "all hardware GPU adapters failed ({error}); software fallback deferred"
                             )));
+                        }
+                        if saw_wayland_dmabuf_rejection && !saw_other_failure {
+                            let msg = format!("{error}; no compatible GPU adapter remains");
+                            rune_core::eprintln_lossy!("rune: {msg}");
+                            pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
+                            return Err(DisplayDeviceError::NoAdapter(error));
                         }
                         return Err(DisplayDeviceError::Failed(error));
                     }
@@ -482,10 +510,9 @@ impl Gpu {
             required_features,
             required_limits,
             experimental_features,
-            // Defaults to `MemoryUsage` (4..8 MiB device, 4..4 MiB host blocks via `Manual`,
-            // tighter than wgpu's 8..64 MiB / 4..32 MiB preset and `Performance`'s 128..256 MiB /
-            // 64..128 MiB blocks). Callers can override at startup via `App::gpu_memory_policy`
-            // or `set_gpu_memory_policy`.
+            // Forwarded from `App::gpu_memory_policy` / `set_gpu_memory_policy` for descriptor
+            // compatibility; Rune's first-party DX12 and Vulkan backends currently ignore
+            // `memory_hints` and use fixed 4 MiB heaps/slabs (see `GpuMemoryPolicy`).
             memory_hints: crate::gpu::memory::wgpu_hints(),
             trace: Default::default(),
         }))
@@ -507,34 +534,41 @@ impl Gpu {
         use crate::gpu::pick::PickError;
         use crate::render::surface_setup::SurfaceSetupFailure;
         let app_choice = Self::evaluate_app_selector_unlocked(instance);
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
-        let effective_hardware_only = hardware_only && policy_override != Some(Policy::Pinned);
-        let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
-            instance, surface, false, effective_hardware_only, app_choice,
-        )
-        .map_err(|err| match err {
-            PickError::NoHardwareAdapter(msg) => SurfaceSetupFailure::NoHardwareAdapter(msg),
-            PickError::Unavailable(message) | PickError::ProbeFailed(message) => {
-                SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into()
+        let (adapter, policy, compositor, rejection) = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
+            let effective_hardware_only = hardware_only && policy_override != Some(Policy::Pinned);
+            let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
+                instance, surface, false, effective_hardware_only, app_choice,
+            )
+            .map_err(|err| match err {
+                PickError::NoHardwareAdapter(msg) => SurfaceSetupFailure::NoHardwareAdapter(msg),
+                PickError::Unavailable(message) | PickError::ProbeFailed(message) => {
+                    SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into()
+                }
+            })?;
+            let rejection = pick.selector_rejection_message();
+            let policy = policy_override.unwrap_or_else(|| pick.policy());
+            let compositor = pick.compositor().map(str::to_owned);
+            let adapter = match surface {
+                Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(instance, s, &pick),
+                _ => pick.adapter,
+            };
+            if effective_hardware_only && policy == Policy::Automatic {
+                let info = adapter.get_info();
+                if crate::gpu::pick::is_auto_deferred_info(&info) {
+                    let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
+                    return Err(SurfaceSetupFailure::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
+                }
             }
-        })?;
-        let policy = policy_override.unwrap_or_else(|| pick.policy());
-        let compositor = pick.compositor().map(str::to_owned);
-        let adapter = match surface {
-            Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(instance, s, &pick),
-            _ => pick.adapter,
+            crate::marks::mark("gpu.adapter");
+            if !crate::marks::noted("adapter") {
+                crate::marks::note("adapter", Box::leak(adapter.get_info().name.into_boxed_str()));
+            }
+            (adapter, policy, compositor, rejection)
         };
-        if effective_hardware_only && policy == Policy::Automatic {
-            let info = adapter.get_info();
-            if crate::gpu::pick::is_auto_deferred_info(&info) {
-                let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
-                return Err(SurfaceSetupFailure::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
-            }
-        }
-        crate::marks::mark("gpu.adapter");
-        if !crate::marks::noted("adapter") {
-            crate::marks::note("adapter", Box::leak(adapter.get_info().name.into_boxed_str()));
+        if let Some(msg) = rejection {
+            crate::gpu::pick::report_selector_rejection(&msg);
         }
         Ok((adapter, policy, compositor))
     }
@@ -583,6 +617,31 @@ impl Gpu {
             .inspect_err(|error| crate::gpu::pick::report_failure(error))
             .map_err(SurfaceSetupError::unsupported)?;
         Ok(pick.adapter)
+    }
+
+    /// Opens a device on `adapter` and, on Linux Wayland when `draws_surfaces` is true, verifies
+    /// cross-GPU swapchain dmabuf import on a disposable connection before returning it so a
+    /// rejected adapter cannot poison the window's main `wl_display` or retire `CpuPainter`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn device_for_display(
+        adapter: &rune_gpu::Adapter,
+        wanted: rune_gpu::Features,
+        draws_surfaces: bool,
+        compositor_pci: Option<&str>,
+    ) -> Result<(rune_gpu::Device, rune_gpu::Queue), (crate::gpu::fallback::Failure, String)> {
+        let (device, queue) = Self::device_on(adapter, wanted)
+            .map_err(|error| (crate::gpu::fallback::Failure::DeviceCreate, error))?;
+        #[cfg(target_os = "linux")]
+        if draws_surfaces {
+            let info = adapter.get_info();
+            if let Err(error) = crate::gpu::pick::probe_wayland_cross_gpu_present(&info, &device, compositor_pci) {
+                drop((queue, device));
+                return Err((crate::gpu::fallback::Failure::SurfaceUnsupported, error));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (draws_surfaces, compositor_pci);
+        Ok((device, queue))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

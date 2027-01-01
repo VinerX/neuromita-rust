@@ -144,6 +144,46 @@ impl<'a> NodeRef<'a> {
         path
     }
 
+    /// Compares `self` and `other` in document order relative to `ancestor_id`, matching
+    /// `self.relative_index_path(ancestor_id).cmp(&other.relative_index_path(ancestor_id))`
+    /// without allocating.
+    pub fn cmp_relative_order(&self, other: &NodeRef<'_>, ancestor_id: NodeId) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
+        fn depth_to(mut cur: NodeRef<'_>, ancestor_id: NodeId) -> usize {
+            let mut d = 0usize;
+            while cur.id != ancestor_id {
+                let Some((p, _)) = cur.parent_and_index() else { break };
+                d += 1;
+                cur = p;
+            }
+            d
+        }
+        if self.id == other.id { return Ordering::Equal; }
+        if self.id == ancestor_id {
+            return if other.parent_and_index().is_some() { Ordering::Less } else { Ordering::Equal };
+        }
+        if other.id == ancestor_id {
+            return if self.parent_and_index().is_some() { Ordering::Greater } else { Ordering::Equal };
+        }
+        if let (Some((pa, ia)), Some((pb, ib))) = (self.parent, other.parent) && pa == pb {
+            return ia.cmp(&ib);
+        }
+        let (da, db) = (depth_to(*self, ancestor_id), depth_to(*other, ancestor_id));
+        let (mut a, mut b) = (*self, *other);
+        for _ in db..da { let Some((p, _)) = a.parent_and_index() else { break }; a = p; }
+        for _ in da..db { let Some((p, _)) = b.parent_and_index() else { break }; b = p; }
+        if a.id == b.id { return da.cmp(&db); }
+        let mut top_diff = Ordering::Equal;
+        for _ in 0..da.min(db) {
+            let (Some((pa, ia)), Some((pb, ib))) = (a.parent_and_index(), b.parent_and_index()) else { break };
+            if pa.id == pb.id { return ia.cmp(&ib); }
+            let ord = ia.cmp(&ib);
+            if ord != Ordering::Equal { top_diff = ord; }
+            (a, b) = (pa, pb);
+        }
+        if top_diff != Ordering::Equal { top_diff } else { da.cmp(&db) }
+    }
+
     #[inline] pub fn direct_transform(&self) -> Affine { self.node.transform().copied().unwrap_or(Affine::IDENTITY) }
 
     pub fn transform(&self) -> Affine {
@@ -368,6 +408,7 @@ impl<'a> NodeRef<'a> {
                 | Role::Definition
                 | Role::DescriptionList
                 | Role::Document
+                | Role::Feed
                 | Role::Image
                 | Role::List
                 | Role::ListItem
@@ -722,15 +763,17 @@ fn append_label_part(node: &NodeRef<'_>, out: &mut String, need_space: bool) -> 
     if need_space {
         out.push(' ');
     }
+    let content_start = out.len();
     let wrote = if node.label_comes_from_value() {
         node.write_value(&mut *out)?
     } else {
         node.write_label_direct(out)
     };
-    if !wrote {
+    if !wrote || out.len() == content_start {
         out.truncate(start_len);
+        return Ok(false);
     }
-    Ok(wrote)
+    Ok(true)
 }
 
 fn descendant_label_filter(node: &NodeRef<'_>) -> FilterResult {
@@ -748,35 +791,5 @@ pub(crate) fn has_distinct_items<T: PartialEq>(mut items: impl Iterator<Item = T
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
-    use crate::roles::Role;
-    use crate::tree::A11yTree;
-
-    #[test]
-    fn children_skips_missing_duplicate_and_non_canonical_edges() {
-        let mut root = Node::new(Role::Window);
-        root.set_children([NodeId(1), NodeId(99), NodeId(1), NodeId(2), NodeId(0)]);
-        let mut first = Node::new(Role::GenericContainer);
-        first.set_children([NodeId(2)]);
-        let tree = A11yTree::new(
-            TreeUpdate {
-                nodes: vec![
-                    (NodeId(0), root),
-                    (NodeId(1), first),
-                    (NodeId(2), Node::new(Role::Button)),
-                ],
-                tree: Some(TreeInfo::new(NodeId(0))),
-                tree_id: TreeId::ROOT,
-                focus: NodeId(0),
-                kind: UpdateKind::Full,
-            },
-            true,
-        );
-        let fwd: Vec<NodeId> = tree.root().children().map(|n| n.id()).collect();
-        let rev: Vec<NodeId> = tree.root().children().rev().map(|n| n.id()).collect();
-        assert_eq!(fwd, vec![NodeId(1), NodeId(2)]);
-        assert_eq!(rev, vec![NodeId(2), NodeId(1)]);
-        assert_eq!(tree.node_by_id(NodeId(1)).unwrap().children().count(), 0);
-    }
-}
+#[path = "node_ref_tests.rs"]
+mod tests;

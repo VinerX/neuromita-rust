@@ -27,6 +27,9 @@ use presentation::FitHold;
     /// Bitmask of non-`None` `WindowBackdrop` variants currently supported by the active host
     /// surface and OS/compositor, reported by [`Cx::window_backdrop_supported`].
     #[doc(hidden)] pub window_backdrop_supported: u8,
+    /// Whether the active host surface and display backend currently support
+    /// `El::native_view_under`, reported by [`Cx::native_view_under_supported`].
+    #[doc(hidden)] pub native_view_under_supported: bool,
     /// Active renderer backing this window or overlay, reported by [`Cx::renderer_kind`].
     #[doc(hidden)] pub renderer_kind: crate::RendererKind,
     /// Settled rendering tier backing this window, or `None` while probing / pending CPU-first
@@ -39,6 +42,7 @@ use presentation::FitHold;
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     #[doc(hidden)] pub backdrop_opaque_fallback: bool,
     #[doc(hidden)] pub system_reduced_motion: bool,
+    #[doc(hidden)] pub natural_scrolling: Option<bool>,
     /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
     #[doc(hidden)] pub system_caret_blink: Option<crate::platform::caret_blink::CaretBlinkTiming>,
     #[doc(hidden)] pub system_accent: crate::SystemAccent,
@@ -159,7 +163,7 @@ use presentation::FitHold;
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     #[doc(hidden)] pub represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
-    #[doc(hidden)] pub document_edited: Latched<bool>,
+    #[doc(hidden)] pub document_edited: Latched<bool>, #[doc(hidden)] pub standard_undo_state: Latched<Option<rune_el::StandardUndoState>>,
     /// Web `beforeunload` dirty-state guard (`App::confirm_leave`, `Tx::set_confirm_leave`).
     #[doc(hidden)] pub confirm_leave: Latched<bool>,
     /// Per-screen mobile system chrome (`App::system_chrome`, `Tx::set_system_chrome`, `WindowHandle::set_system_chrome`).
@@ -219,6 +223,12 @@ use presentation::FitHold;
     #[doc(hidden)] pub defer_open_urls: bool,
     /// External links queued for the Wayland window host to launch once `defer_open_urls` is set.
     pending_open_urls: Vec<crate::open_url::Link>,
+    /// Local path requests queued for the Wayland window host to launch once `defer_open_urls` is set.
+    #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+    pub(crate) pending_open_paths: Vec<crate::open_path::PathRequest>,
+    /// In-flight off-thread `Tx::open_url_then` callbacks awaiting their launcher outcome.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) open_url_pending: rune_el::open_url::OpenUrlPending,
     /// True when at least one external link was refused during an offscreen turn.
     offscreen_urls_refused: bool,
     /// `Tx::open_url_then` callbacks refused during an offscreen turn, drained inside the same turn.
@@ -253,13 +263,13 @@ use presentation::FitHold;
     /// per-turn delivery when `NetworkWatch::latest_snapshot` is polled.
     #[doc(hidden)] pub last_network_watch_gen: u64,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
-    #[doc(hidden)] pub network_status_read: bool,
+    #[doc(hidden)] pub network_status_read: bool, #[doc(hidden)] pub input_source: Rc<crate::InputSource>, #[doc(hidden)] pub input_source_gen: Rc<std::cell::Cell<u64>>, #[doc(hidden)] pub last_input_source_watch_gen: u64, #[doc(hidden)] pub input_source_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
-    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub blur_policy: crate::BlurPolicy, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: bool,
+    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub blur_policy: crate::BlurPolicy, #[doc(hidden)] pub backdrop_blur_batching: crate::BackdropBlurBatching, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: bool,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
-    #[doc(hidden)] pub has_on_network_change: bool,
+    #[doc(hidden)] pub has_on_network_change: bool, #[doc(hidden)] pub has_on_input_source_change: bool,
     /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
     #[doc(hidden)] pub clock_generation: Rc<std::cell::Cell<u64>>,
     /// Whether the non-retained base view (or its reused `memo` / `region`) read `Cx::clock_generation`.
@@ -306,6 +316,11 @@ use presentation::FitHold;
     #[doc(hidden)] pub share_sheets: bool,
     /// The system share sheet asked for (`Tx::share`) and not yet answered.
     #[doc(hidden)] pub sharing: rune_el::runtime_pods::share::Sharing,
+    /// True when the embedding host presents in-app auth sessions itself rather than refusing them.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", target_os = "android")), allow(dead_code))]
+    #[doc(hidden)] pub auth_session_host: bool,
+    /// The in-app authentication session asked for (`Tx::open_auth`) and not yet answered.
+    #[doc(hidden)] pub auth_sessions: rune_el::runtime_pods::auth_session::AuthSessions,
     /// True when the embedding host presents user-presence prompts itself rather than refusing them.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "android")), allow(dead_code))]
     #[doc(hidden)] pub user_presence_host: bool,
@@ -314,6 +329,10 @@ use presentation::FitHold;
     #[doc(hidden)] pub window_motion_moving: bool,
     /// The user-presence request (`Tx::request_user_presence`) and id-fenced callbacks.
     #[doc(hidden)] pub user_presence: crate::user_presence::Presence,
+    /// True when the embedding host presents payment sheets (`Tx::pay`) itself.
+    #[doc(hidden)] pub payment_host: bool,
+    /// The payment sheet request (`Tx::pay`) and id-fenced callbacks.
+    #[doc(hidden)] pub payments: crate::pay::Payments,
     /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
     #[doc(hidden)] pub frame_captures: crate::frame::capture::CaptureQueue,
     #[doc(hidden)] pub after_presented: crate::frame::after_presented::AfterPresentedQueue,
@@ -373,6 +392,7 @@ use presentation::FitHold;
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     #[doc(hidden)] pub pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
+    #[doc(hidden)] pub pending_window_txs: Vec<crate::el::WindowTxRequest>,
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     #[doc(hidden)] pub pending_focus_window: Option<(std::num::NonZeroU64, String)>,
@@ -399,11 +419,13 @@ impl HostState {
             app_menu_title: None,
             window_backdrop: crate::WindowBackdrop::None,
             window_backdrop_supported: 0,
+            native_view_under_supported: false,
             renderer_kind: crate::RendererKind::Gpu,
             render_tier: None,
             gpu_adapter_info: None,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
+            natural_scrolling: None,
             system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
             system_accent: crate::SystemAccent::DEFAULT,
             system_contrast: None,
@@ -463,7 +485,7 @@ impl HostState {
             has_on_frame_landed: false,
 
             represented_file: Default::default(),
-            document_edited: Default::default(),
+            document_edited: Default::default(), standard_undo_state: Default::default(),
             confirm_leave: Default::default(),
             system_chrome: Default::default(),
             system_chrome_cell: Rc::new(std::cell::Cell::new(crate::SystemChrome::default())),
@@ -490,6 +512,10 @@ impl HostState {
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
+            #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+            pending_open_paths: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            open_url_pending: Default::default(),
             offscreen_urls_refused: false,
             offscreen_url_refusals: Vec::new(),
             offscreen_file_dialog_refusals: Vec::new(),
@@ -505,10 +531,10 @@ impl HostState {
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
             network_path_generation: 0,
             last_network_watch_gen: 0,
-            network_status_read: false,
-            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)), blur_policy: crate::BlurPolicy::default(), blur_allowed: Rc::new(std::cell::Cell::new(true)), blur_allowed_read: false,
+            network_status_read: false, input_source: Rc::new(crate::InputSource::UNKNOWN), input_source_gen: Rc::new(std::cell::Cell::new(0)), last_input_source_watch_gen: 0, input_source_read: false,
+            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)), blur_policy: crate::BlurPolicy::default(), backdrop_blur_batching: crate::BackdropBlurBatching::default(), blur_allowed: Rc::new(std::cell::Cell::new(true)), blur_allowed_read: false,
             shortcuts_inhibit_status_read: false,
-            has_on_network_change: false,
+            has_on_network_change: false, has_on_input_source_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
             clock_generation_read: false,
             clock_generation_cached: false,
@@ -530,9 +556,13 @@ impl HostState {
             next_file_dialog: 0,
             share_sheets: false,
             sharing: Default::default(),
+            auth_session_host: false,
+            auth_sessions: Default::default(),
             user_presence_host: false,
             window_motion_moving: false,
             user_presence: Default::default(),
+            payment_host: false,
+            payments: Default::default(),
             frame_captures: Default::default(),
             after_presented: Default::default(),
             subtree_captures: Default::default(),
@@ -559,6 +589,7 @@ impl HostState {
             visual_viewport_y: None,
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
+            pending_window_txs: Vec::new(),
             pending_focus_window: None,
             app_hide: Default::default(),
             foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),

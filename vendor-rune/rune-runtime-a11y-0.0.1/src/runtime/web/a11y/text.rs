@@ -49,6 +49,33 @@ fn for_each_lang_subrange(
     }
 }
 
+fn for_each_styled_subrange(
+    a: usize,
+    b: usize,
+    lang_ranges: &[(usize, usize, Language)],
+    mark_ranges: &[(usize, usize)],
+    base_lang: Option<Language>,
+    mut f: impl FnMut(usize, usize, Option<Language>, bool),
+) {
+    for_each_lang_subrange(a, b, lang_ranges, base_lang, |la, lb, lang| {
+        if mark_ranges.is_empty() {
+            f(la, lb, lang, false);
+            return;
+        }
+        let mut cur = la;
+        let mut idx = mark_ranges.partition_point(|&(_, re)| re <= la);
+        while idx < mark_ranges.len() && cur < lb {
+            let (ma, mb) = mark_ranges[idx];
+            if ma >= lb { break; }
+            if ma > cur { f(cur, ma, lang, false); cur = ma; }
+            let end = mb.min(lb);
+            if end > cur { f(cur, end, lang, true); cur = end; }
+            idx += 1;
+        }
+        if cur < lb { f(cur, lb, lang, false); }
+    });
+}
+
 #[doc(hidden)] pub use super::helpers::clean_slice;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use super::helpers::clean_slice_for;
@@ -67,6 +94,8 @@ fn is_inline_url(url: &str) -> bool {
     url.starts_with("http://")
         || url.starts_with("https://")
         || url.starts_with("mailto:")
+        || url.starts_with("tel:")
+        || url.starts_with("sms:")
         || url.starts_with('/')
         || url.starts_with("./")
         || url.starts_with("../")
@@ -127,6 +156,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         return text_runs(path, spec, base_lang);
     }
     let lang_ranges = crate::el::flatten_lang_ranges(&spec.cold.span_styles);
+    let mark_ranges = if spec.redacted { Vec::new() } else { crate::el::flatten_mark_ranges(&spec.cold.highlights) };
     let mut lines: Vec<(std::ops::Range<usize>, [f32; 4])> = Vec::with_capacity(pt.line_count());
     let mut last_line_idx: Option<usize> = None;
     for chunk in pt.a11y_lines() {
@@ -143,13 +173,13 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let total_len = pt.len();
     let mut out = Vec::with_capacity(lines.len());
     let push_pos_plain = |out: &mut Vec<A11yRun>, a: usize, b: usize, line_rect: [f32; 4], whole_line: bool| {
-        for_each_lang_subrange(a, b, &lang_ranges, base_lang, |sa, sb, lang| {
+        for_each_styled_subrange(a, b, &lang_ranges, &mark_ranges, base_lang, |sa, sb, lang, mark| {
             let text = clean_slice(spec, sa, sb);
             if !text.is_empty() {
                 let r = if whole_line && sa == a && sb == b { line_rect } else { positioned_range_rect(pt, sa, sb, line_rect) };
                 out.push(A11yRun {
                     text, href: None, path: None, link: None, description: None,
-                    rect: Some(scale_positioned_rect(r, scale)), lang,
+                    rect: Some(scale_positioned_rect(r, scale)), lang, mark,
                     shaped_width: None, soft_wrap_slack: None, sep_before: false,
                 });
             }
@@ -174,7 +204,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
             if lb > la {
                 let checked = crate::open_url::check_href(link.href.as_deref().unwrap_or(&link.id)).ok();
                 let full_label = checked.as_ref().map(|_| clean_slice(spec, la, lb));
-                for_each_lang_subrange(la, lb, &lang_ranges, base_lang, |sa, sb, lang| {
+                for_each_styled_subrange(la, lb, &lang_ranges, &mark_ranges, base_lang, |sa, sb, lang, mark| {
                     let label = clean_slice(spec, sa, sb);
                     if !label.is_empty() {
                         let r = positioned_range_rect(pt, sa, sb, line_rect);
@@ -184,12 +214,12 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                             let real_href = (link.href.is_some() || is_inline_url(href)).then(|| href.clone());
                             out.push(A11yRun {
                                 text: label, href: real_href, path: Some(path.to_owned()),
-                                link: Some(idx), description, rect: scaled, lang,
+                                link: Some(idx), description, rect: scaled, lang, mark,
                                 shaped_width: None, soft_wrap_slack: None, sep_before: false,
                             });
                         } else {
                             out.push(A11yRun {
-                                text: label, href: None, path: None, link: None, description: None, rect: scaled, lang,
+                                text: label, href: None, path: None, link: None, description: None, rect: scaled, lang, mark,
                                 shaped_width: None, soft_wrap_slack: None, sep_before: false,
                             });
                         }
@@ -215,24 +245,25 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };
     }
     let lang_ranges = crate::el::flatten_lang_ranges(&spec.cold.span_styles);
-    if spec.cold.links.is_empty() && lang_ranges.is_empty() {
+    let mark_ranges = if spec.redacted { Vec::new() } else { crate::el::flatten_mark_ranges(&spec.cold.highlights) };
+    if spec.cold.links.is_empty() && lang_ranges.is_empty() && mark_ranges.is_empty() {
         let t = clean_slice(spec, 0, content_len);
         return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };
     }
     let mut out: Vec<A11yRun> = Vec::with_capacity(
-        (spec.cold.links.len() + lang_ranges.len()).saturating_mul(2).saturating_add(1),
+        (spec.cold.links.len() + lang_ranges.len() + mark_ranges.len()).saturating_mul(2).saturating_add(1),
     );
-    let push_plain = |out: &mut Vec<A11yRun>, text: String, lang: Option<Language>| {
+    let push_plain = |out: &mut Vec<A11yRun>, text: String, lang: Option<Language>, mark: bool| {
         if text.is_empty() { return; }
-        if lang.is_none() && let Some(last) = out.last_mut().filter(|r| r.is_plain()) {
+        if lang.is_none() && !mark && let Some(last) = out.last_mut().filter(|r| r.is_plain()) {
             last.text.push_str(&text);
         } else {
-            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang, shaped_width: None, soft_wrap_slack: None, sep_before: false });
+            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang, mark, shaped_width: None, soft_wrap_slack: None, sep_before: false });
         }
     };
     let push_plain_range = |out: &mut Vec<A11yRun>, a: usize, b: usize| {
-        for_each_lang_subrange(a, b, &lang_ranges, base_lang, |sa, sb, lang| {
-            push_plain(out, clean_slice(spec, sa, sb), lang);
+        for_each_styled_subrange(a, b, &lang_ranges, &mark_ranges, base_lang, |sa, sb, lang, mark| {
+            push_plain(out, clean_slice(spec, sa, sb), lang, mark);
         });
     };
     let mut at = 0usize;
@@ -244,7 +275,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         if lb > la {
             let checked = crate::open_url::check_href(link.href.as_deref().unwrap_or(&link.id)).ok();
             let full_label = checked.as_ref().map(|_| clean_slice(spec, la, lb));
-            for_each_lang_subrange(la, lb, &lang_ranges, base_lang, |sa, sb, lang| {
+            for_each_styled_subrange(la, lb, &lang_ranges, &mark_ranges, base_lang, |sa, sb, lang, mark| {
                 let label = clean_slice(spec, sa, sb);
                 if !label.is_empty() {
                     if let Some(href) = checked.as_ref() {
@@ -252,11 +283,11 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                         let real_href = (link.href.is_some() || is_inline_url(href)).then(|| href.clone());
                         out.push(A11yRun {
                             text: label, href: real_href, path: Some(path.to_owned()),
-                            link: Some(idx), description, rect: None, lang,
+                            link: Some(idx), description, rect: None, lang, mark,
                             shaped_width: None, soft_wrap_slack: None, sep_before: false,
                         });
                     } else {
-                        push_plain(&mut out, label, lang);
+                        push_plain(&mut out, label, lang, mark);
                     }
                 }
             });
@@ -499,6 +530,18 @@ fn push_leaf_control_runs(
     Some(trimmed.to_owned())
 }
 
+fn a11y_hidden_under(core: &RuntimeCore, root_idx: usize, mut j: usize) -> bool {
+    while j != root_idx {
+        let n = core.tree.node(j);
+        if n.a11y.hidden {
+            return true;
+        }
+        let Some(p) = n.parent() else { break };
+        j = p;
+    }
+    false
+}
+
 /// Populates a `button` or `link` item's primary font, positioned visible text runs, and
 /// `label_only` flag. Allows `.a11y_hidden()` visual label leaves (such as a combobox trigger's
 /// displayed value) while skipping nested interactive controls and secure/redacted nodes.
@@ -509,6 +552,12 @@ fn push_leaf_control_runs(
 ) {
     let root_scale = zoom * core.paint.drawn_scale.get(root_idx).copied().unwrap_or(1.0).max(1e-4);
     let (mut runs, mut visible, mut primary) = (Vec::new(), String::new(), None::<(f32, A11yFont)>);
+    let keep_extra = core.commit.defaults.labelled_buttons_keep_text
+        && item.kind == "button"
+        && item.role.is_none()
+        && core.mirror_name(root_idx).is_some();
+    let (label_name, existing_desc) = (item.text.as_str(), item.description.as_str());
+    let mut extra = String::new();
     let mut visit = |j: usize| -> bool {
         let nj = core.tree.node(j);
         if nj.is_secure() || nj.in_secure() { return false; }
@@ -535,6 +584,14 @@ fn push_leaf_control_runs(
                 }
                 if !visible.is_empty() { visible.push(' '); }
                 visible.push_str(&leaf);
+                if keep_extra
+                    && !label_name.contains(leaf.as_str())
+                    && !existing_desc.contains(leaf.as_str())
+                    && !a11y_hidden_under(core, root_idx, j)
+                {
+                    if !extra.is_empty() { extra.push(' '); }
+                    extra.push_str(&leaf);
+                }
                 primary.get_or_insert_with(|| (clean_zero(round1(spec.style.size * root_scale)), a11y_font_for(core, spec, root_scale)));
             }
         }
@@ -562,6 +619,10 @@ fn push_leaf_control_runs(
                 while jd < end_dfs && core.tree.contains_descendant(j, map.slot(jd)) { jd += 1; }
             }
         }
+    }
+    if !extra.is_empty() {
+        if !item.description.is_empty() { item.description.push_str(", "); }
+        item.description.push_str(&extra);
     }
     if let Some((fs, font)) = primary {
         item.font_size = fs;

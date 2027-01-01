@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{Image, ImageCache, ImageId, ImageLimits, Input, SvgFontSnapshot};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::mips::ResizeTarget;
-use crate::place::SurfaceFit;
+use crate::place::{SurfaceFit, snap_box_axis};
 
 #[inline]
 fn capture_for_bytes(bytes: &[u8]) -> SvgFontSnapshot {
@@ -18,12 +18,25 @@ fn capture_for_bytes(bytes: &[u8]) -> SvgFontSnapshot {
     SvgFontSnapshot::empty()
 }
 
+/// Converts a logical extent for `load_resized` / `file_resized` to device pixels using the same
+/// resting nearest-pixel snap as `El::pixels_fit` (`place::snap_box_axis`), clamped to
+/// `1..=MAX_SIDE` (non-finite or non-positive inputs clamp to 1 px).
 #[inline]
-const fn fit_tag(fit: SurfaceFit) -> u8 {
+pub(super) fn resized_pixels(size_pt: f32, scale: f32) -> u32 {
+    if !size_pt.is_finite() || !scale.is_finite() || size_pt <= 0.0 || scale <= 0.0 {
+        return 1;
+    }
+    let (px, _) = snap_box_axis(size_pt, scale, 1.0);
+    if px.is_finite() { px.clamp(1.0, crate::MAX_SIDE as f32) as u32 } else { 1 }
+}
+
+#[inline]
+pub(super) const fn fit_tag(fit: SurfaceFit) -> u8 {
     match fit {
         SurfaceFit::Fit => 0,
         SurfaceFit::Fill => 1,
         SurfaceFit::Stretch => 2,
+        SurfaceFit::ScaleDown => 3,
     }
 }
 
@@ -68,11 +81,11 @@ impl ImageCache {
     /// every frame on the worker, and plays only while an element draws it in a shown window.
     /// On web the browser decodes everything but PNG, SVG and ICNS (and PNG/ICNS too when the
     /// `png` feature is disabled), matching the raster formats Chrome decodes (including animated
-    /// AVIF and JPEG XL). Animated GIF, animated WebP and browser-decoded APNG decode every frame
-    /// through WebCodecs `ImageDecoder` where available (Chrome, Edge and Firefox), feeding the
-    /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
-    /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
-    /// animated AVIF and animated JPEG XL.
+    /// AVIF and JPEG XL). Animated GIF, animated WebP, animated AVIF (`avis`) and browser-decoded
+    /// APNG decode every frame through WebCodecs `ImageDecoder` where available, feeding the same
+    /// timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent or
+    /// lacks the format, they fall back to their first frame through `createImageBitmap`, as does
+    /// animated JPEG XL.
     #[inline]
     pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
         self.load_arc(bytes.into())
@@ -221,6 +234,75 @@ impl ImageCache {
         self.load_keyed_limited(key, bytes, limits)
     }
 
+    /// Like [`ImageCache::rgba`], but deduplicates by a caller-supplied 32-byte `key` instead of
+    /// hashing the pixel buffer on the calling thread.
+    ///
+    /// Use this when an app decodes images itself and already knows a stable identity for the
+    /// pixels (such as the file's SHA-256/BLAKE3 digest or a path and version). The cache hashes
+    /// `key` under a dedicated domain prefix so keys never collide with [`ImageCache::rgba`],
+    /// [`ImageCache::load_keyed`], or other cache methods, and checks for a live entry before
+    /// calling `bytes.into()`: a cache hit returns in O(1) without converting or reading `bytes`.
+    /// On a miss, `bytes` are converted once and validated, premultiplied, and mipmapped just like
+    /// [`ImageCache::rgba`] (inline for small images up to 64 × 64 px and off-thread for larger
+    /// ones on native; async/sync on `wasm32`).
+    ///
+    /// Callers must ensure different pixel buffers use different keys, or drop all existing
+    /// [`Image`] handles for `key` (or call [`ImageCache::evict`]) before reusing a key.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let key = [7u8; 32];
+    /// let first = cache.rgba_keyed(key, 4, 4, vec![200u8; 4 * 4 * 4]);
+    /// let hit = cache.rgba_keyed(key, 4, 4, Vec::new());
+    /// assert_eq!(first.id(), hit.id());
+    /// assert_eq!(first.wait(), Ok([4, 4]));
+    /// ```
+    #[inline]
+    pub fn rgba_keyed(
+        &self,
+        key: ImageId,
+        width: u32,
+        height: u32,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Image {
+        let id = Self::rgba_keyed_id(key);
+        self.request_lazy(id, SvgFontSnapshot::empty(), || Input::Rgba(width, height, bytes.into()))
+    }
+
+    fn rgba_keyed_id(key: ImageId) -> ImageId {
+        let mut hash = rune_core::blake3::Hasher::new();
+        hash.update(b"rune-rgba8-keyed\0");
+        hash.update(&key);
+        *hash.finalize().as_bytes()
+    }
+
+    /// Uploads a pre-decoded straight-alpha RGBA8 animation keyed by `(key, limits)` without
+    /// re-encoding to APNG or GIF, returning an existing live entry in O(1) on a cache hit.
+    ///
+    /// Validates dimensions, frame and delay lengths, and `limits` (`max_side`, `max_pixels`,
+    /// `max_alloc`, `first_frame_only`, `mips`). Single-frame inputs (or `first_frame_only`)
+    /// become stills; multi-frame inputs fail with [`ImageError`] when total eager frame bytes
+    /// exceed `min(256 MiB, limits.max_alloc())` or when `animated` playback is disabled.
+    pub fn rgba_animated_keyed(
+        &self,
+        key: ImageId,
+        animation: crate::AnimatedRgba,
+        limits: ImageLimits,
+    ) -> Image {
+        let id = crate::animated::animated_rgba_keyed_id(key, limits);
+        self.request_lazy(id, SvgFontSnapshot::empty(), || {
+            Input::AnimatedRgba(Box::new((
+                animation,
+                limits,
+                crate::animated::decode_animated_rgba_alive,
+            )))
+        })
+    }
+
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
     /// `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect ratio
     /// and decoding only the first frame of animations, before building mipmaps.
@@ -305,11 +387,14 @@ impl ImageCache {
 
     /// Like [`ImageCache::load_scaled`], but targets a rectangular logical box `size_pt`
     /// (`[width_pt, height_pt]`) at `scale` device pixels per point using `fit`
-    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], or [`SurfaceFit::Stretch`]), decoding directly
+    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], [`SurfaceFit::Stretch`], or [`SurfaceFit::ScaleDown`]), decoding directly
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
-    /// Never upscales rasters whose dimensions are already at or below the target box. Use this
+    /// Each axis rounds to the nearest device pixel using the same resting snap as `El::pixels_fit`
+    /// and clamps to `1..=8192` px (non-finite or non-positive inputs clamp to 1 px), so decoded
+    /// images match their drawn size 1:1 instead of rounding 1 px up. Never upscales rasters whose
+    /// dimensions are already at or below the target box. Use this
     /// for non-square shelf cards and media tiles so decoded textures pack cleanly onto shared
     /// shelf pages (`<= 512 px`) instead of decoding oversized axes. Streaming animations
     /// (`with_stream_animations_over`) and `wasm32` browser-decoded formats fit within the
@@ -362,8 +447,8 @@ impl ImageCache {
         fit: SurfaceFit,
         limits: ImageLimits,
     ) -> Image {
-        let target_w = scaled_pixels(size_pt[0], scale);
-        let target_h = scaled_pixels(size_pt[1], scale);
+        let target_w = resized_pixels(size_pt[0], scale);
+        let target_h = resized_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
         let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
@@ -548,11 +633,13 @@ impl ImageCache {
 
     /// Like [`ImageCache::file_scaled`], but targets a rectangular logical box `size_pt`
     /// (`[width_pt, height_pt]`) at `scale` device pixels per point using `fit`
-    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], or [`SurfaceFit::Stretch`]), decoding directly
+    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], [`SurfaceFit::Stretch`], or [`SurfaceFit::ScaleDown`]), decoding directly
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
-    /// Applies [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
+    /// Each axis rounds to the nearest device pixel using the same resting snap as `El::pixels_fit`
+    /// and clamps to `1..=8192` px (non-finite or non-positive inputs clamp to 1 px). Applies
+    /// [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
     /// `with_first_frame_only(true)` on media-heavy caches). On `wasm32`, browser-fetched URLs
     /// scale to fit `max(target_w, target_h)`. Use [`ImageCache::file_resized_with_limits`] to
     /// override limits per call.
@@ -590,8 +677,8 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         let path = path.to_path_buf();
-        let target_w = scaled_pixels(size_pt[0], scale);
-        let target_h = scaled_pixels(size_pt[1], scale);
+        let target_w = resized_pixels(size_pt[0], scale);
+        let target_h = resized_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
         let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {

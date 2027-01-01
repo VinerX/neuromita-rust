@@ -28,7 +28,8 @@ use crate::event_loop::{
 use crate::monitor::MonitorHandle;
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
-use crate::unix::poll_loop::{WakePipe, poll_fds};
+use crate::unix::io_source::IoPollState;
+use crate::unix::poll_loop::WakePipe;
 use crate::unix::xkb;
 use crate::window::{ActivationToken, Theme, WindowAttributes, WindowId};
 
@@ -36,6 +37,7 @@ use super::X11OwnedDisplay;
 use super::connection::XConnection;
 use super::cursor::X11CursorCache;
 use super::events::{X11EventProcessor, is_keymap_reload_event};
+use super::input::{RawEventSync, root_xinput_event_mask, sync_root_raw_events};
 use super::make_window_id;
 use super::window::{X11Window, X11WindowInner};
 use super::xim::{ImeRequest, XimManager};
@@ -146,26 +148,11 @@ pub(crate) struct X11ActiveLoop {
     wake_pipe: Arc<WakePipe>,
     control_flow: Rc<Cell<ControlFlow>>,
     device_events: Rc<Cell<DeviceEvents>>,
+    raw_sync: Rc<Cell<RawEventSync>>,
     exiting: Rc<Cell<bool>>,
 }
 
 impl X11ActiveLoop {
-    fn update_raw_device_events(&self) {
-        let allow = matches!(self.device_events.get(), DeviceEvents::Always | DeviceEvents::WhenFocused);
-        let mask = if allow {
-            xinput::XIEventMask::RAW_MOTION
-                | xinput::XIEventMask::RAW_BUTTON_PRESS
-                | xinput::XIEventMask::RAW_BUTTON_RELEASE
-                | xinput::XIEventMask::RAW_KEY_PRESS
-                | xinput::XIEventMask::RAW_KEY_RELEASE
-                | xinput::XIEventMask::HIERARCHY
-                | xinput::XIEventMask::DEVICE_CHANGED
-        } else {
-            xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED
-        };
-        let root = self.xconn.default_root().root;
-        self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, mask);
-    }
 
     pub(crate) fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
         startup_notify::read_activation_token_env(false)
@@ -198,7 +185,7 @@ impl ActiveLoopBackend for X11ActiveLoop {
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
         self.device_events.set(allowed);
-        self.update_raw_device_events();
+        sync_root_raw_events(&self.xconn, &self.raw_sync, allowed, None);
     }
 
     fn system_theme(&self) -> Option<Theme> {
@@ -241,6 +228,7 @@ trait X11AppSink {
     fn exiting(&mut self, active: &ActiveEventLoop);
     fn has_user_events(&self) -> bool;
     fn drain_user_events(&mut self, active: &ActiveEventLoop);
+    fn io_source_event(&mut self, active: &ActiveEventLoop, ev: crate::io_source::IoSourceEvent);
     fn close_proxy(&self);
 }
 
@@ -271,6 +259,7 @@ impl<T: Send + 'static> X11AppSink for TypedX11Sink<'_, T> {
         }
         restore_scratch(self.scratch, user_events);
     }
+    fn io_source_event(&mut self, active: &ActiveEventLoop, ev: crate::io_source::IoSourceEvent) { self.app.io_source_event(active, ev); }
     fn close_proxy(&self) { self.proxy_shared.closed.store(true, Ordering::Release); }
 }
 
@@ -285,9 +274,11 @@ struct X11EventLoopCore {
     ime_tx: Sender<ImeRequest>,
     destroyed_tx: Sender<xproto::Window>,
     destroyed_rx: Receiver<xproto::Window>,
+    io: IoPollState,
     wake_pipe: Arc<WakePipe>,
     control_flow: Rc<Cell<ControlFlow>>,
     device_events: Rc<Cell<DeviceEvents>>,
+    raw_sync: Rc<Cell<RawEventSync>>,
     exiting: Rc<Cell<bool>>,
     owned_display: X11OwnedDisplay,
     redraws_scratch: Vec<u32>,
@@ -318,6 +309,10 @@ impl X11EventLoopCore {
                     | randr::NotifyMask::OUTPUT_CHANGE,
             ).ok();
         }
+        // Subscribe to XInput2 hierarchy and device-change notifications before reading initial
+        // valuators so hotplugged or reconnected pointers with new device IDs refresh even when
+        // the host never calls `listen_device_events`, without enabling global raw input events.
+        xconn.select_xinput_events(root, xinput::Device::ALL.into(), root_xinput_event_mask());
 
         let cursor_cache = Arc::new(X11CursorCache::new(&xconn));
         let xim = XimManager::new();
@@ -342,9 +337,11 @@ impl X11EventLoopCore {
             ime_tx,
             destroyed_tx,
             destroyed_rx,
+            io: IoPollState::new(Arc::clone(&wake_pipe)),
             wake_pipe,
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             device_events: Rc::new(Cell::new(DeviceEvents::default())),
+            raw_sync: Rc::new(Cell::new(RawEventSync::default())),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
             redraws_scratch: Vec::new(),
@@ -366,6 +363,7 @@ impl X11EventLoopCore {
             wake_pipe: Arc::clone(&self.wake_pipe),
             control_flow: Rc::clone(&self.control_flow),
             device_events: Rc::clone(&self.device_events),
+            raw_sync: Rc::clone(&self.raw_sync),
             exiting: Rc::clone(&self.exiting),
         }))
     }
@@ -385,6 +383,7 @@ impl X11EventLoopCore {
             }
             self.processor.on_window_destroyed(xwin);
             self.processor.ime_generations.remove(&xwin);
+            sync_root_raw_events(&self.xconn, &self.raw_sync, self.device_events.get(), Some(self.processor.active_window.is_some()));
         }
     }
 
@@ -423,11 +422,27 @@ impl X11EventLoopCore {
             .any(|w| w.has_pending_sync_configure())
     }
 
+    fn next_dnd_offer_timeout(&self, now: rune_core::time::Instant) -> Option<Duration> {
+        self.windows
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter_map(|w| w.dnd_offer_read_deadline())
+            .map(|dl| dl.saturating_duration_since(now))
+            .min()
+    }
+
+    fn poll_dnd_offer_timeouts(&self, now: rune_core::time::Instant) {
+        for w in self.windows.borrow().values().filter_map(Weak::upgrade) {
+            w.poll_dnd_offer_timeout(now);
+        }
+    }
+
     #[inline]
     fn needs_ime_drain(&self) -> bool {
         should_drain_ime(
             self.processor.xim_needs_poll,
-            self.processor.pending_ime_events.len(),
+            0,
             self.processor.pending_xim_drained.len(),
         )
     }
@@ -457,7 +472,9 @@ impl X11EventLoopCore {
                 fill_windows_snapshot(&self.windows, &mut snap);
                 snap_ready = true;
             }
+            self.processor.device_events = self.device_events.get();
             self.processor.process_event(ev, &snap);
+            sync_root_raw_events(&self.xconn, &self.raw_sync, self.device_events.get(), Some(self.processor.active_window.is_some()));
             self.flush_event_sink(active, app);
             self.processor.process_ime_requests();
             if self.needs_ime_drain() {
@@ -480,6 +497,12 @@ impl X11EventLoopCore {
             match ev {
                 QueuedEvent::Window { window_id, event } => {
                     app.window_event(active, window_id, event);
+                }
+                #[cfg(feature = "wayland-full")]
+                QueuedEvent::WindowWithStylus { window_id, event, stylus } => {
+                    crate::platform::stylus::with_stylus_telemetry(Some(stylus), || {
+                        app.window_event(active, window_id, event);
+                    });
                 }
                 QueuedEvent::Device { device_id, event } => {
                     app.device_event(active, device_id, event);
@@ -560,7 +583,14 @@ impl X11EventLoopCore {
                 }
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
-                let sync_fallback = self.any_pending_sync_configure().then_some(Duration::from_millis(16));
+                let sync_fallback = [
+                    self.any_pending_sync_configure().then_some(Duration::from_millis(16)),
+                    self.next_dnd_offer_timeout(start),
+                    self.processor.next_ime_spot_timeout(start),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let (timeout, requested_resume) = if self.has_pending_work(app) {
                     (Some(Duration::ZERO), None)
                 } else {
@@ -576,7 +606,7 @@ impl X11EventLoopCore {
                 };
                 let xcb_fd = self.xconn.xcb().as_raw_fd();
                 let xim_fd = self.processor.xim.as_ref().map(XimManager::fd);
-                match poll_fds(xcb_fd, self.wake_pipe.read_fd(), xim_fd, timeout) {
+                match self.io.poll(xcb_fd, self.wake_pipe.read_fd(), xim_fd, timeout) {
                     Ok(ready) => {
                         if ready.wake_readable {
                             self.wake_pipe.drain();
@@ -618,8 +648,9 @@ impl X11EventLoopCore {
             }
             self.flush_event_sink(&active, app);
 
-            // Deliver user events outside the proxy mutex and `RefCell` borrows.
+            // Deliver user and app I/O events outside the proxy mutex and `RefCell` borrows.
             app.drain_user_events(&active);
+            self.io.drain_ready(|ev| app.io_source_event(&active, ev));
 
             // Deliver RedrawRequested for every window that needs a redraw.
             let mut redraws = core::mem::take(&mut self.redraws_scratch);
@@ -650,6 +681,7 @@ impl X11EventLoopCore {
                 restore_map_scratch(&mut self.windows_scratch, snap);
             }
 
+            self.poll_dnd_offer_timeouts(rune_core::time::now());
             app.about_to_wait(&active);
             // Apply IME requests queued inside `about_to_wait` without dispatching after it.
             self.processor.process_ime_requests();
@@ -657,6 +689,7 @@ impl X11EventLoopCore {
         }
 
         app.close_proxy();
+        self.io.close();
         app.exiting(&active);
         run_result
     }
@@ -685,6 +718,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
 impl<T: Send + 'static> Drop for X11EventLoop<T> {
     fn drop(&mut self) {
         self.proxy_shared.closed.store(true, Ordering::Release);
+        self.core.io.close();
     }
 }
 
@@ -707,10 +741,15 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
 
     fn listen_device_events(&self, allowed: DeviceEvents) {
         self.core.device_events.set(allowed);
+        sync_root_raw_events(&self.core.xconn, &self.core.raw_sync, allowed, Some(self.core.processor.active_window.is_some()));
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {
         self.core.control_flow.set(control_flow);
+    }
+
+    fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> {
+        Some(self.core.io.registry())
     }
 
     fn run_app(

@@ -59,6 +59,7 @@ use crate::runtime::layout_read::LayoutRects;
 
 #[doc(hidden)] pub mod built;
 mod cached;
+mod pair_hasher;
 #[doc(hidden)] pub mod cold_age;
 #[doc(hidden)] pub mod deferred;
 pub mod provided;
@@ -75,6 +76,8 @@ mod keep;
 #[doc(hidden)] pub mod key;
 #[doc(hidden)] pub mod reads;
 mod region;
+#[cfg(all(test, debug_assertions))]
+mod region_tests;
 pub mod retained;
 #[doc(hidden)] pub mod retention;
 #[cfg(test)]
@@ -86,7 +89,7 @@ mod selector_fast_path_tests;
 pub use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_current_url, read_edr_headroom,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
-    read_blur_allowed, read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome, read_system_screen_reader,
+    read_blur_allowed, read_input_source, read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome, read_system_screen_reader,
     read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
     reads_heap_bytes,
@@ -117,10 +120,10 @@ use reads::Seen;
     &retention::MEMO_COLD_GAUGE
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
-/// Whether the innermost active memo scope is running a debug stale-`region` verification pass.
+/// Whether the innermost active memo scope is running a debug stale-memo or `region` verification pass.
+#[inline]
 #[doc(hidden)] pub fn is_verifying() -> bool {
-    SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.verifying))
+    cfg!(debug_assertions) && SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.verifying))
 }
 
 #[cfg(debug_assertions)]
@@ -421,7 +424,7 @@ rune_core::tls::thread_local! {
         retained_region: 0,
         path: Vec::new(),
         nested: Vec::new(),
-        reads: Vec::new(),
+        reads: reads::dep_scratch::take_scope_reads(),
         seen: Seen { caret, layout, window_size, viewport_metrics, window_focused, a11y_active },
         replayed: Replayed::default(),
     };
@@ -609,7 +612,8 @@ impl Guard {
     #[track_caller]
     #[doc(hidden)] pub fn finish(mut self) -> (MemoCache, Replayed) {
         self.0 = false;
-        let Scope { cache, replayed, prev_virtual_row, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        let Scope { cache, replayed, prev_virtual_row, reads, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        reads::dep_scratch::recycle_scope_reads(reads);
         cached::restore_active_virtual_row(prev_virtual_row);
         (cache, replayed)
     }

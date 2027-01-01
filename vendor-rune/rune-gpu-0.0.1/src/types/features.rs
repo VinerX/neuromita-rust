@@ -39,6 +39,15 @@ rune_alloc::bitflags! {
         const VULKAN_EXTERNAL_MEMORY_DMA_BUF = 1 << 32;
         const EXPERIMENTAL_MESH_SHADER = 1 << 33;
         const TEXTURE_INT64_ATOMIC = 1 << 34;
+        const TEXTURE_FORMAT_AYUV = 1 << 35;
+        const TEXTURE_FORMAT_Y410 = 1 << 36;
+        const SHADER_F16_ARITHMETIC = 1 << 37;
+        const TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES = 1 << 38;
+        const MULTISAMPLE_ARRAY = 1 << 39;
+        const VULKAN_FRAGMENT_DENSITY_MAP = 1 << 40;
+        const TEXTURE_BINDING_ARRAY = 1 << 41;
+        const SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING = 1 << 42;
+        const MULTI_DRAW_INDIRECT_COUNT = 1 << 43;
     }
 }
 

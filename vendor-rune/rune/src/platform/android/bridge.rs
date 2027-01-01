@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod attach;
+mod context;
+pub use context::{application_context, java_vm};
+pub(super) use context::capture_application_context;
 #[cfg(test)]
 pub(super) mod thread_name;
 
@@ -29,6 +32,7 @@ static CLIPBOARD_REVISION: AtomicU64 = AtomicU64::new(0);
 struct LinkTarget {
     obj: jobject,
     open_url: jmethodID,
+    open_in_app_browser: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to share across threads
@@ -68,7 +72,7 @@ pub(super) fn jni_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
                 .map(|text| (*text).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_owned());
-            eprintln!("rune: android JNI handler panicked: {message}");
+            rune_core::eprintln_lossy!("rune: android JNI handler panicked: {message}");
             fallback
         }
     }
@@ -517,7 +521,12 @@ unsafe fn replace_link_target(env: *mut JNIEnv, next: Option<LinkTarget>) {
 }
 
 /// Binds `RuneView.openUrl` for link launches. Replaces any previous view's global ref.
-pub(super) unsafe fn set_link_target(env: *mut JNIEnv, view: jobject, open_url: jmethodID) {
+pub(super) unsafe fn set_link_target(
+    env: *mut JNIEnv,
+    view: jobject,
+    open_url: jmethodID,
+    open_in_app_browser: jmethodID,
+) {
     if open_url.is_null() { return; }
     // SAFETY: `env` and `view` are valid JNI handles on the UI thread.
     let global = unsafe {
@@ -527,7 +536,7 @@ pub(super) unsafe fn set_link_target(env: *mut JNIEnv, view: jobject, open_url: 
         g
     };
     // SAFETY: `env` is valid on this thread and `global` is a live global ref.
-    unsafe { replace_link_target(env, Some(LinkTarget { obj: global, open_url })) };
+    unsafe { replace_link_target(env, Some(LinkTarget { obj: global, open_url, open_in_app_browser })) };
 }
 
 pub(super) unsafe fn clear_link_target(env: *mut JNIEnv) {
@@ -594,8 +603,17 @@ pub(super) unsafe fn init_clipboard(env: *mut JNIEnv, view: jobject, get_clipboa
     }
 }
 
-/// Opens a validated `http:`, `https:`, or `mailto:` link via `RuneView.openUrl`.
+/// Opens a validated `http:`, `https:`, `mailto:`, `tel:`, or `sms:` link via `RuneView.openUrl`.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    call_link_method(url, false)
+}
+
+/// Opens a validated `http:` or `https:` link in a Custom Tab via `RuneView.openInAppBrowser`.
+pub(crate) fn open_in_app_browser(url: &str) -> Result<(), String> {
+    call_link_method(url, true)
+}
+
+fn call_link_method(url: &str, in_app: bool) -> Result<(), String> {
     with_jni_env(|env| {
         // SAFETY: `env` is attached to the current thread. Promote the cached view global ref to a
         // local ref under the lock so we never hold `LINK_VIEW` across the Java `startActivity` call.
@@ -608,7 +626,12 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
                 let Some(local) = LocalRef::promote(env, target.obj) else {
                     return Err("no active Android view".into());
                 };
-                (local, target.open_url)
+                let method = if in_app && !target.open_in_app_browser.is_null() {
+                    target.open_in_app_browser
+                } else {
+                    target.open_url
+                };
+                (local, method)
             };
             let Some(url_jstr) = to_jstring_ref(env, url) else {
                 return Err("failed to encode link for Android".into());

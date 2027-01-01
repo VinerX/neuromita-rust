@@ -6,7 +6,10 @@
 
 use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, Meta};
-use super::bridge::{AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, AndroidSourceSpec};
+use super::bridge::{
+    AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
+    AndroidSourceSpec,
+};
 use super::yuv::{
     Yuv420Planes, rgba8_to_bgra_frame, rgba8_to_bgra_pooled, validate_frame_dimensions,
     yuv420_888_to_bgra_frame, yuv420_888_to_bgra_pooled,
@@ -199,6 +202,9 @@ pub(crate) fn validate_source_syntax(
         MediaSource::File(path) => validate_file_path_syntax(path).map(|_| ()),
         MediaSource::Url(url) => validate_url(url).map(|_| ()),
         MediaSource::Stream(stream) => {
+            if stream.is_live() {
+                return super::live::validate_live_stream(stream);
+            }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -244,6 +250,10 @@ pub(crate) fn resolve_source_for_open(
         }
         MediaSource::Url(url) => validate_url(url).map(AndroidSourceSpec::Uri),
         MediaSource::Stream(stream) => {
+            if stream.is_live() {
+                super::live::validate_live_stream(stream)?;
+                return Ok(AndroidSourceSpec::Stream(stream.clone()));
+            }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -521,6 +531,13 @@ pub(crate) trait AndroidMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    fn buffering(&self) -> bool {
+        false
+    }
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        AndroidAudioFocusState::Active
+    }
+    fn sync_audio_tracks(&mut self, _c: &mut Control) {}
     fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
     fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
@@ -605,12 +622,16 @@ pub(crate) fn run_android_turn(
         c.open(Ok(meta));
     }
 
+    super::focus::sync_audio_focus(c, host);
+
     let eff = step(c, Event::Reconcile { now });
     carry_effects(c, host, eff);
 
     if !c.stage.ready() {
         return true;
     }
+
+    host.sync_audio_tracks(c);
 
     let mut frame_landed = None;
     if c.kind == Kind::Video && push_video && !host.seeking() {
@@ -657,7 +678,61 @@ pub(crate) fn run_android_turn(
     let eff = step(c, Event::Finish { now });
     carry_effects(c, host, eff);
 
+    let next_buffering = c.playing() && !c.failed() && !c.ended() && host.buffering();
+    if c.buffering != next_buffering {
+        c.buffering = next_buffering;
+        c.generation = c.generation.wrapping_add(1);
+    }
+
     c.active() && !c.failed()
+}
+
+/// Applies an Activity `onStop` background pause to `Control` alongside pausing the native
+/// Android session (`targetRate = 0f`).
+///
+/// Mirrors `web::state::playback::apply_play_error`'s externally-triggered pause:
+/// - snapshots `live_position_us` into `Control.time` (clamped to `duration`) while live position
+///   reads are still active and no seek is pending, so `Player::time()` does not jump backwards
+///   once `Stage::Ready.rate` is cleared;
+/// - steps `Event::Pause` and bumps `Control.generation` when playback was active so
+///   `Shared::settle(true)` notifies the app's waker and windows;
+/// - zeroes `Stage::Ready.rate` (even if `Run` was already `Paused` before a turn reconciled
+///   `SetRate(0.0)`) so a subsequent `play()` before the next turn re-emits `Effect::SetRate`
+///   instead of leaving the native session paused at `0f`.
+///
+/// Returns `true` when playback transitioned from playing to paused.
+pub(crate) fn apply_background_pause(c: &mut Control, live_position_us: Option<i64>) -> bool {
+    if c.live()
+        && !c.is_seeking()
+        && !c.failed()
+        && !c.ended()
+        && let Some(current) = live_position_us.and_then(us_to_secs)
+    {
+        c.time = clamp_pts(current, c.duration);
+    }
+    let was_playing = c.playing();
+    if was_playing {
+        let _ = step(c, Event::Pause);
+        c.generation = c.generation.wrapping_add(1);
+    } else {
+        c.focus_interrupted = false;
+        c.play_pending_focus_sync = false;
+        c.buffering = false;
+    }
+    if let Stage::Ready { rate, .. } = &mut c.stage {
+        *rate = 0.0;
+    }
+    was_playing
+}
+
+/// Whether an Android player should be paused when the hosting `Activity` enters `onStop`.
+///
+/// Audio players that opted into `Player::set_background_playback(true)` stay untouched; video
+/// players and default audio players always pause.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn should_pause_for_background(c: &Control) -> bool {
+    !(c.kind == Kind::Audio && c.background_playback)
 }
 
 /// Computes the next wake deadline for an Android video clip so paused clips sleep indefinitely

@@ -13,7 +13,9 @@ use super::asset;
 use super::stream::{StreamAsset, StreamHandle};
 use crate::native_surface::macos::PixelBuffer;
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
-use crate::video::virtual_plan::{DrawnCap, SampleStream, SequentialDecoder, TimedSample};
+use crate::video::virtual_plan::{
+    DrawnCap, SampleStream, SequentialDecoder, TimedSample, copy_strided_bgra,
+};
 use crate::video::{MediaSource, VirtualFrameRequest, VirtualPicture};
 use rune_objc::av_foundation::{
     AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
@@ -27,6 +29,7 @@ use rune_objc::core_graphics::{
 use rune_objc::core_media::CMTimeRange;
 use rune_objc::core_video::{
     CVAttachmentMode, CVImageBuffer, CVPixelBuffer, CVPixelBufferLockFlags,
+    kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVImageBufferAlphaChannelModeKey,
     kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_32BGRA,
@@ -383,37 +386,38 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
     let stride = buf.bytes_per_row();
     // SAFETY: `buf` is currently locked via `lock_base_address` until `drop(lock)`.
     let base = unsafe { buf.base_address() };
-    let row_bytes = w.checked_mul(4).ok_or("BGRA row width overflow")?;
-    if w == 0 || h == 0 || base.is_null() || stride < row_bytes {
-        return Err("decoded an empty or invalid CVPixelBuffer".into());
-    }
-    let total = row_bytes.checked_mul(h).ok_or("BGRA buffer size overflow")?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total).map_err(|_| "BGRA buffer allocation failed".to_owned())?;
-    // SAFETY: `buf` is locked read-only for `h` rows of `stride >= row_bytes` bytes starting at `base`.
-    let src = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), stride * h) };
-    if stride == row_bytes {
-        out.extend_from_slice(&src[..total]);
-    } else {
-        for y in 0..h {
-            out.extend_from_slice(&src[y * stride..y * stride + row_bytes]);
-        }
-    }
-    debug_assert_eq!(out.len(), total);
+    // SAFETY: `buf` stays locked read-only until `drop(lock)`; CoreVideo guarantees active BGRA
+    // pixel bytes `[y * stride .. y * stride + w * 4]` are initialized and readable for `0..h`.
+    let (layout, mut out) = unsafe { copy_strided_bgra(base.cast::<u8>().cast_const(), w, h, stride) }?;
     drop(lock);
     if let Some(src_space) = buffer_color_space(buf)
         && !is_srgb_space(&src_space)
     {
-        return convert_bgra_with_color_space(w, h, row_bytes, &out, &src_space)
+        return convert_bgra_with_color_space(w, h, layout.row_bytes, &out, &src_space)
             .map(SharedBytes::from_byte_frame);
     }
+    if is_premultiplied_alpha(buf) {
+        asset::unpremultiply_bgra(&mut out);
+    }
     Ok(SharedBytes {
-        width: w as u32,
-        height: h as u32,
+        width: layout.width,
+        height: layout.height,
         format: Format::Bgra,
         color: ColorInfo::default(),
         planes: [out, Vec::new()],
     })
+}
+
+fn is_premultiplied_alpha(buf: &CVPixelBuffer) -> bool {
+    // SAFETY: `buf` is a live `CVPixelBuffer`, and `kCVImageBufferAlphaChannelModeKey` and
+    // `kCVImageBufferAlphaChannelMode_PremultipliedAlpha` are immutable static `CFStringRef`s.
+    unsafe {
+        let premul = kCVImageBufferAlphaChannelMode_PremultipliedAlpha;
+        !premul.is_null()
+            && buf
+                .copy_attachment(kCVImageBufferAlphaChannelModeKey, None)
+                .is_some_and(|v| CFEqual(std::ptr::from_ref(&*v).cast(), premul.cast()) != 0)
+    }
 }
 
 fn buffer_color_space(buf: &CVPixelBuffer) -> Option<CfRef<CGColorSpace>> {

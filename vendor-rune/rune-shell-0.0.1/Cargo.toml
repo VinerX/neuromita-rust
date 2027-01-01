@@ -71,6 +71,7 @@ png = [
 ]
 test-hooks = [
     "dep:rune-json",
+    "dep:rune-rand",
     "rune-el/test-helpers",
     "rune-host/test-hooks",
 ]
@@ -161,6 +162,19 @@ default-features = false
 path = '..\rune-x11'
 optional = true
 
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies.rune-rand]
+path = '..\rune-rand'
+default-features = false
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_arch = "wasm32")))'.dependencies.rune-rand]
+path = '..\rune-rand'
+optional = true
+default-features = false
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_arch = "wasm32")))'.dev-dependencies.rune-rand]
+path = '..\rune-rand'
+default-features = false
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.rune-host]
 path = '..\rune-host'
 features = ["test-hooks"]
@@ -224,6 +238,8 @@ features = [
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -264,4 +280,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

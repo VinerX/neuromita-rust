@@ -212,7 +212,7 @@ fn dot_cycle_coalesce_barrier() -> El {
 }
 
 fn step_triple_with_skips<S: 'static>(
-    rts: &mut [crate::Runtime<S>; 3],
+    rts: &mut [Box<crate::Runtime<S>>; 3],
     dt: f64,
 ) -> Vec<(usize, usize)> {
     rts[0].frame(dt);
@@ -289,6 +289,8 @@ fn assert_deferred_inh_parity<S: 'static>(
 #[test]
 fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_and_zero_opacity_rows()
 {
+    // Exercise non-spatial shifted `PaintKeep` reuse so `verify-scroll` runs a paint pass.
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let rows = (0..100).map(|i| {
             let base = row()
@@ -299,6 +301,13 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
             if i == 0 {
                 return base.hover_fill(rgb(0.26, 0.38, 0.62));
             }
+            // Pin the row right before the deferred run as a nested scroller so sibling bulk
+            // coalescing stops before `run_start` and lets `try_skip_deferred_cull_run` run.
+            let base = if i == 14 {
+                base.scroll(ScrollSpec { stick_bottom: false })
+            } else {
+                base
+            };
             match i % 5 {
                 1 => base
                     .clip_x()
@@ -496,6 +505,8 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
 
 #[test]
 fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifies_inh() {
+    // Spatial scroll scopes bail out of `try_skip_deferred_cull_run` when parent `Inh` changes.
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let rows = (0..100).map(|i| {
             let base = row()
@@ -503,6 +514,11 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
                 .w(240.0)
                 .h(34.0)
                 .fill(rgb(0.10, 0.12, 0.16));
+            let base = if i == 14 {
+                base.scroll(ScrollSpec { stick_bottom: false })
+            } else {
+                base
+            };
             match i {
                 70 => base.child(
                     el().key("mod-70")
@@ -687,8 +703,13 @@ fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fres
     assert_triple_parity(&rts, "clip-fade-scroll-1");
     assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "clip-fade-scroll-1");
 
-    // Frame 2: same scroll offset with a dirty row immediately before `run_start` so sibling
-    // coalescing stops there and `try_skip_deferred_cull_run` runs under `clip_fade`.
+    // Frame 2: commit once at the scrolled offset so `eager_scroll_cull` reflects `scroll_y = 68`,
+    // then dirty the row immediately before `run_start` so sibling coalescing stops there and
+    // `try_skip_deferred_cull_run` runs under `clip_fade`.
+    for r in &mut rts {
+        r.update(|_, tx| tx.instant());
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
     let (_, run_start, run_end) = first_deferred_run(&rts[1]);
     let run_row = rts[1].tree.node(run_start)
         .key

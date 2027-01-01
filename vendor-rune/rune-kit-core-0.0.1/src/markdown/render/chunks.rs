@@ -419,11 +419,16 @@ impl Renderer<'_> {
         if start == 0 {
             self.stable_block_paths.hash(&mut h);
         }
-        if summary.meta_flags & CHUNK_TABLE != 0
-            && let Some(w) = &self.table_wire
-        {
-            if w.any_unkeyed() { return None; }
-            w.keys().hash(&mut h);
+        if summary.meta_flags & CHUNK_TABLE != 0 {
+            if self.s.table_shrink == crate::markdown::TableShrink::Optimal && self.scroll_wide {
+                if self.streaming || !self.hash_optimal_table_memo(&mut h) {
+                    return None;
+                }
+            }
+            if let Some(w) = &self.table_wire {
+                if w.any_unkeyed() { return None; }
+                w.keys().hash(&mut h);
+            }
         }
         if self.block_reads_text_width(summary.flags, summary.meta_flags & CHUNK_TABLE != 0) {
             self.s.text_width.map(f32_bits).hash(&mut h);
@@ -453,6 +458,9 @@ impl Renderer<'_> {
                     ready_gen.hash(&mut h);
                 }
             }
+        }
+        if summary.flags & memo::HAS_QUOTE != 0 {
+            self.alert_title.as_ref().map(|w| (w.type_id, self.alert_title_key)).hash(&mut h);
         }
         if summary.src_n > 0 {
             (src_at, summary.sources_digest).hash(&mut h);

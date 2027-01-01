@@ -98,6 +98,7 @@ use crate::states::{States, StatesRef};
     fn sync_primary_focus(self: Box<Self>, rt: &mut Runtime<S>, focused: bool);
     fn drain_shared_windows(self: Box<Self>, rt: &mut Runtime<S>);
     fn set_network_status_all(self: Box<Self>, rt: &mut Runtime<S>, status: NetworkStatus) -> bool;
+    fn set_input_source_all(self: Box<Self>, rt: &mut Runtime<S>, source: crate::InputSource) -> bool;
     fn notify_network_path_change_all(self: Box<Self>, rt: &mut Runtime<S>);
     fn notify_clock_change_all(self: Box<Self>, rt: &mut Runtime<S>, kind: ClockChangeKind);
     fn set_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, at: SystemTime);
@@ -158,6 +159,8 @@ use crate::states::{States, StatesRef};
     fn on_service_worker_update(&mut self, tx: &mut Tx);
     fn has_on_network_change(&self) -> bool;
     fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx);
+    fn has_on_input_source_change(&self) -> bool;
+    fn on_input_source_change(&mut self, source: crate::InputSource, tx: &mut Tx);
     fn has_on_clock_change(&self) -> bool;
     fn on_clock_change(&mut self, kind: crate::ClockChangeKind, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
@@ -170,10 +173,16 @@ use crate::states::{States, StatesRef};
     fn on_magic_tap(&mut self, tx: &mut Tx) -> bool;
     fn has_on_back_gesture(&self) -> bool;
     fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool;
+    fn has_on_shake(&self) -> bool;
+    fn on_shake(&mut self, tx: &mut Tx);
+    fn has_on_screenshot(&self) -> bool;
+    fn on_screenshot(&mut self, tx: &mut Tx);
     fn has_on_field_menu(&self) -> bool;
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
     fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx);
+    #[cfg(not(target_arch = "wasm32"))] fn has_shared_popup_sync(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))] fn shared_popup_op(&mut self, _op: super::api::shared_popup::SharedPopupOp, _tx: &mut Tx) -> super::api::shared_popup::SharedPopupOutcome { Default::default() }
     #[cfg(feature = "hot")]
     fn has_hot_setup(&self) -> bool;
     #[cfg(feature = "hot")]
@@ -223,14 +232,18 @@ type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
     #[doc(hidden)] pub on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
+    #[doc(hidden)] pub on_shake: Option<fn(&mut S, &mut Tx)>,
+    #[doc(hidden)] pub on_screenshot: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    #[cfg(not(target_arch = "wasm32"))] #[doc(hidden)] pub shared_popup_sync: Option<super::api::config::SharedPopupSync<S>>,
     #[doc(hidden)] pub turn_scope: Option<crate::app::TurnScope<S>>,
     #[doc(hidden)] pub turn_scope_open: bool,
     #[cfg(feature = "hot")]
@@ -260,14 +273,18 @@ impl<S: 'static> RuntimeHooks<S> {
             on_url_change: None,
             on_service_worker_update: None,
             on_network_change: None,
+            on_input_source_change: None,
             on_clock_change: None,
             on_file_drag: None,
             on_frame_landed: None,
             on_ime: None,
             on_magic_tap: None,
             on_back_gesture: None,
+            on_shake: None,
+            on_screenshot: None,
             on_field_menu: None,
             on_popup_menu: None,
+            #[cfg(not(target_arch = "wasm32"))] shared_popup_sync: None,
             turn_scope: None,
             turn_scope_open: false,
             #[cfg(feature = "hot")]
@@ -410,6 +427,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         {
             return true;
         }
+        #[cfg(not(target_arch = "wasm32"))] if self.hooks.shared_popup_sync.is_some() { return true; }
         self.poll.is_some()
     }
 
@@ -547,6 +565,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         }
     }
 
+    fn has_on_input_source_change(&self) -> bool {
+        self.hooks.on_input_source_change.is_some()
+    }
+
+    fn on_input_source_change(&mut self, source: crate::InputSource, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_input_source_change {
+            app_call!(f, self.state, source, tx);
+        }
+    }
+
     fn has_on_clock_change(&self) -> bool {
         self.hooks.on_clock_change.is_some()
     }
@@ -594,9 +622,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         })
     }
 
-    fn has_on_magic_tap(&self) -> bool {
-        self.hooks.on_magic_tap.is_some()
-    }
+    fn has_on_magic_tap(&self) -> bool { self.hooks.on_magic_tap.is_some() }
 
     fn on_magic_tap(&mut self, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_magic_tap else { return false };
@@ -613,25 +639,21 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         key_state(self.hooks.playground.as_deref_mut(), self.state)
             .is_some_and(|s| Tx::took(app_call!(f, s, ev, tx), tx))
     }
+    fn has_on_shake(&self) -> bool { self.hooks.on_shake.is_some() }
+    fn on_shake(&mut self, tx: &mut Tx) { if let Some(f) = self.hooks.on_shake { app_call!(f, self.state, tx); } }
+    fn has_on_screenshot(&self) -> bool { self.hooks.on_screenshot.is_some() }
+    fn on_screenshot(&mut self, tx: &mut Tx) { if let Some(f) = self.hooks.on_screenshot { app_call!(f, self.state, tx); } }
 
-    fn has_on_field_menu(&self) -> bool {
-        self.hooks.on_field_menu.is_some()
-    }
-
-    fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx) {
-        if let Some(f) = self.hooks.on_field_menu {
-            app_call!(f, self.state, req, tx);
-        }
-    }
-
-    fn has_on_popup_menu(&self) -> bool {
-        self.hooks.on_popup_menu.is_some()
-    }
-
-    fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx) {
-        if let Some(f) = self.hooks.on_popup_menu {
-            app_call!(f, self.state, req, tx);
-        }
+    fn has_on_field_menu(&self) -> bool { self.hooks.on_field_menu.is_some() }
+    fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx) { if let Some(f) = self.hooks.on_field_menu { app_call!(f, self.state, req, tx); } }
+    fn has_on_popup_menu(&self) -> bool { self.hooks.on_popup_menu.is_some() }
+    fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx) { if let Some(f) = self.hooks.on_popup_menu { app_call!(f, self.state, req, tx); } }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_shared_popup_sync(&self) -> bool { self.hooks.shared_popup_sync.is_some() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shared_popup_op(&mut self, op: super::api::shared_popup::SharedPopupOp, tx: &mut Tx) -> super::api::shared_popup::SharedPopupOutcome {
+        let Some(f) = self.hooks.shared_popup_sync.clone() else { return Default::default() };
+        f(self.state, op, tx)
     }
 
     #[cfg(feature = "hot")]

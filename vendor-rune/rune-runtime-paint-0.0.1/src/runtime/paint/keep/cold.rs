@@ -16,7 +16,7 @@ pub(super) struct UnrecordedCtx<'a> {
     pub(super) prev_key: Option<u64>, pub(super) key: Option<u64>,
     pub(super) retry_stamp_ok: bool, pub(super) was_off_once: bool,
     pub(super) cur_focus: Option<&'a str>, pub(super) cur_focus_flags: (bool, bool, bool),
-    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 2],
+    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 3],
 }
 
 pub(super) struct BeginOffCtx {
@@ -27,7 +27,7 @@ pub(super) struct BeginOffCtx {
     pub(super) has_lifted: bool, pub(super) layer_order_gen: u64,
     pub(super) cur_epoch: u32, pub(super) text_fill_gen: u64,
     pub(super) cur_focus_flags: (bool, bool, bool),
-    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 2],
+    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 3],
 }
 
 #[derive(Default)] pub(super) struct CleanStops { vs: usize, vl: usize, cache: usize, gd: usize, pgd: usize }
@@ -187,7 +187,8 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
     if has_sticky && k.sticky_frame.len() != k.prev.len() {
         k.sticky_frame.prepare_reusing_ancestors(k.prev.len(), None);
     }
-    // `update_layer_paint_order` gives modal/portal nodes rank 257 only while `has_sticky`.
+    // `update_layer_paint_order` gives modal/portal nodes rank 257 only beside a sticky sibling
+    // (while `has_sticky`).
     for (i, node) in tree.walk_nodes() {
         if node.handlers.get().is_some_and(|h| h.modal.is_some())
             || (tree.has_portal && node.portal_meta().is_some())
@@ -198,7 +199,8 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
 }
 
 #[cold] #[inline(never)] pub(super) fn verify_bank_stamps(rt: &mut RuntimeCore, n: usize) {
-    let capture = bank::ENABLED && n >= bank::MIN_BANK_NODES && !rt.paint.spatial.is_active_entries();
+    if !bank::ENABLED { return; }
+    let capture = n >= bank::MIN_BANK_NODES && !rt.paint.spatial.is_active_entries();
     let geom = rt.tree.geom(&rt.commit.layout);
     let (scene, tree, text, trg) = (&rt.scene, &rt.tree, &rt.text, rt.tree.text_release_gen);
     let k = rt.paint.keep.or_insert();

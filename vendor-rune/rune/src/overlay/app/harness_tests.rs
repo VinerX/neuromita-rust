@@ -33,6 +33,8 @@ pub(crate) struct Overlay<T: 'static> {
     pub(in crate::overlay) setup: Option<fn(&mut T, Waker)>,
     pub(in crate::overlay) on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     pub(in crate::overlay) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
+    pub(in crate::overlay) on_outside_press_detail: Option<fn(&mut T, crate::OutsidePress, &mut Tx)>,
+    pub(in crate::overlay) on_placement: Option<fn(&mut T, crate::ResolvedPlacement, &mut Tx)>,
     pub(in crate::overlay) on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
     pub(in crate::overlay) on_active_space: Option<fn(&mut T, &mut Tx)>,
     pub(in crate::overlay) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<T>>,
@@ -61,6 +63,8 @@ struct BorrowOverlayApp<'a, T: 'static> {
     setup: &'a mut Option<fn(&mut T, Waker)>,
     on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
+    on_outside_press_detail: Option<fn(&mut T, crate::OutsidePress, &mut Tx)>,
+    on_placement: Option<fn(&mut T, crate::ResolvedPlacement, &mut Tx)>,
     on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
     on_active_space: Option<fn(&mut T, &mut Tx)>,
     on_frame_drawn: &'a mut Option<crate::frame::encoded::OnFrameDrawn<T>>,
@@ -84,6 +88,8 @@ macro_rules! with_app {
             setup: &mut $self.setup,
             on_availability: $self.on_availability,
             on_outside_press: $self.on_outside_press,
+            on_outside_press_detail: $self.on_outside_press_detail,
+            on_placement: $self.on_placement,
             on_displays: $self.on_displays,
             on_active_space: $self.on_active_space,
             on_frame_drawn: &mut $self.on_frame_drawn,
@@ -134,6 +140,8 @@ impl<T: 'static> Overlay<T> {
             setup,
             on_availability,
             on_outside_press,
+            on_outside_press_detail,
+            on_placement,
             on_displays,
             on_active_space,
             on_frame_drawn,
@@ -151,6 +159,8 @@ impl<T: 'static> Overlay<T> {
                 setup,
                 on_availability,
                 on_outside_press,
+                on_outside_press_detail,
+                on_placement,
                 on_displays,
                 on_active_space,
                 on_frame_drawn,
@@ -210,6 +220,7 @@ impl<T: 'static> Overlay<T> {
         fn refresh_for_reveal_at(now: Instant);
         fn resume_live();
         fn fit_for_show();
+        fn apply_scale_factor_changed(scale: f32, work_area: Option<(f32, f32)>);
         fn hidden_input();
         fn dispatch_immediate_keyboard() -> bool;
         fn dispatch_immediate_pointer() -> bool;
@@ -372,6 +383,10 @@ impl<T: 'static> Overlay<T> {
         }
         with_app!(self, |core, app| core
             .apply_wake_drained(&mut app, woken, queued, updated));
+    }
+
+    pub(in crate::overlay) fn apply_poll_wake(&mut self) {
+        with_app!(self, |core, app| core.apply_poll_wake(&mut app));
     }
 
     pub(in crate::overlay) fn step_frame(&mut self, at: Instant, prewarm: bool) -> (bool, f64) {

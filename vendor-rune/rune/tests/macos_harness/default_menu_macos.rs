@@ -52,7 +52,8 @@ pub fn main() {
             assert_eq!(item_mods(&item), modifiers);
         }
         let services = services_menu(&app).unwrap();
-        assert!(std::ptr::eq(services.as_ptr(), menu.item_at_index(2).unwrap().submenu().unwrap().as_ptr()));
+        let first_services_item = menu.item_at_index(2).unwrap();
+        assert!(std::ptr::eq(services.as_ptr(), first_services_item.submenu().unwrap().as_ptr()));
         assert_eq!(root.number_of_items(), 1, "no Edit menu intercepts Rune text commands");
         assert_eq!(app.activation_policy(), NSApplicationActivationPolicy::Accessory);
 
@@ -318,6 +319,237 @@ pub fn main() {
         default_macos::sync_standard_objc(&app);
         assert_eq!(key_of(&root, "Window", "Close"), "w", "standard Close restores ⌘W after nested submenu removal");
         app.set_main_menu(None);
+
+        // Re-setting menus keeps the app's View items ahead of an AppKit-injected trailing item
+        // (such as Enter Full Screen), while `after` items and the app menu keep their own rules.
+        use rune_shell::native_menu::{Description, EntryKind, ItemMeta, Location, macos};
+        let mut native = macos::Native::new().expect("main-thread Native");
+        let sink: macos::Sink = std::sync::Arc::new(|_| {});
+        let menu_desc = |title: &str, location: Location, after: Option<&str>| {
+            let mut meta = ItemMeta::new(title.to_owned());
+            meta.location = location;
+            meta.after = after.map(str::to_owned);
+            Description { meta, kind: EntryKind::Action }
+        };
+        let view_items = [
+            menu_desc("Light", Location::Named("View".into()), None),
+            menu_desc("Dark", Location::Named("View".into()), None),
+            menu_desc("Next Page", Location::Named("View".into()), None),
+            menu_desc("Settings", Location::App, None),
+        ];
+        native.set(&view_items, sink.clone()).expect("first Native::set");
+        let root = app.main_menu().expect("main menu");
+        let view_menu = (0..root.number_of_items())
+            .filter_map(|i| root.item_at_index(i))
+            .find(|i| default_macos::name(i) == "View")
+            .and_then(|i| i.submenu())
+            .expect("View menu");
+        let full_screen = make_item("Enter Full Screen", Some(sel!(toggleFullScreen:)), "f");
+        view_menu.add_item(&full_screen);
+        let menu_titles = |menu: &NSMenu| -> Vec<String> {
+            (0..menu.number_of_items())
+                .filter_map(|i| menu.item_at_index(i))
+                .map(|i| i.title().to_string())
+                .collect()
+        };
+        assert_eq!(menu_titles(&view_menu), ["Light", "Dark", "Next Page", "Enter Full Screen"]);
+        for _ in 0..2 {
+            native.set(&view_items, sink.clone()).expect("repeat Native::set");
+            assert_eq!(menu_titles(&view_menu), ["Light", "Dark", "Next Page", "Enter Full Screen"]);
+        }
+        let with_after = [
+            menu_desc("Light", Location::Named("View".into()), None),
+            menu_desc("Dark", Location::Named("View".into()), None),
+            menu_desc("Next Page", Location::Named("View".into()), None),
+            menu_desc("After Full Screen", Location::Named("View".into()), Some("toggleFullScreen:")),
+            menu_desc("Settings", Location::App, None),
+        ];
+        for _ in 0..2 {
+            native.set(&with_after, sink.clone()).expect("Native::set with after");
+            assert_eq!(
+                menu_titles(&view_menu),
+                ["Light", "Dark", "Next Page", "Enter Full Screen", "After Full Screen"],
+            );
+        }
+        let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
+        assert_eq!(app_menu.item_at_index(1).unwrap().title().to_string(), "Settings");
+        view_menu.remove_item(&full_screen);
+        native.set(&view_items, sink).expect("Native::set after trailing item removed");
+        assert_eq!(menu_titles(&view_menu), ["Light", "Dark", "Next Page"]);
+        drop(native);
+        app.set_main_menu(None);
+
+        // The default app menu installed by `rune-window` (and an untagged default app menu)
+        // translates all six items (including Services, Hide Others, and Show All) on initial
+        // setup and across repeated `set_labels` switches, even when translated titles do not end
+        // with the process name, while leaving custom submenus, targeted items, custom-tagged
+        // items, and custom About replacements untouched.
+        let set_german = || {
+            rune::set_labels(|label| match label {
+                rune::Label::About(app) => Some(format!("Über {app}")),
+                rune::Label::Services => Some("Dienste".into()),
+                rune::Label::Hide(app) => Some(format!("{app} ausblenden")),
+                rune::Label::HideOthers => Some("Andere ausblenden".into()),
+                rune::Label::ShowAll => Some("Alle einblenden".into()),
+                rune::Label::Quit(app) => Some(format!("{app} beenden")),
+                _ => None,
+            });
+        };
+        let german_titles = [
+            format!("Über {name}"),
+            "".into(),
+            "Dienste".into(),
+            format!("{name} ausblenden"),
+            "Andere ausblenden".into(),
+            "Alle einblenden".into(),
+            "".into(),
+            format!("{name} beenden"),
+        ];
+        set_german();
+        rune_window::platform::macos::install_default_menu();
+        let root = app.main_menu().expect("default main menu");
+        let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
+        default_macos::add_standard_objc(&app);
+        assert_eq!(menu_titles(&app_menu), german_titles);
+
+        let extra_sub = NSMenu::new();
+        let extra_top = NSMenuItem::new();
+        extra_top.set_title(&NSString::from_str("Extra Submenu"));
+        extra_top.set_submenu(Some(&extra_sub));
+        let targeted_hide = make_item("Custom Hide", Some(sel!(hide:)), "");
+        let _: () = msg_send![&targeted_hide, setTarget: app.as_ptr().cast::<AnyObject>()];
+        let tagged_quit = make_item("Custom Quit", Some(sel!(terminate:)), "");
+        tagged_quit.set_tag(42);
+        let replaced_about = make_item("Custom About", Some(sel!(orderFrontStandardAboutPanel:)), "");
+        replaced_about.set_tag(default_macos::ABOUT_REPLACEMENT);
+        app_menu.add_item(&extra_top);
+        app_menu.add_item(&targeted_hide);
+        app_menu.add_item(&tagged_quit);
+        app_menu.add_item(&replaced_about);
+
+        rune::set_labels(|label| match label {
+            rune::Label::About(app) => Some(format!("À propos de {app}")),
+            rune::Label::Services => Some("Services (FR)".into()),
+            rune::Label::Hide(app) => Some(format!("Masquer {app}")),
+            rune::Label::HideOthers => Some("Masquer les autres".into()),
+            rune::Label::ShowAll => Some("Tout afficher".into()),
+            rune::Label::Quit(app) => Some(format!("Quitter {app}")),
+            _ => None,
+        });
+        default_macos::relabel_objc(&app);
+        assert_eq!(
+            &menu_titles(&app_menu)[..8],
+            [
+                format!("À propos de {name}"),
+                "".into(),
+                "Services (FR)".into(),
+                format!("Masquer {name}"),
+                "Masquer les autres".into(),
+                "Tout afficher".into(),
+                "".into(),
+                format!("Quitter {name}"),
+            ],
+        );
+        assert_eq!(
+            &menu_titles(&app_menu)[8..],
+            ["Extra Submenu", "Custom Hide", "Custom Quit", "Custom About"],
+        );
+
+        rune::set_labels(|_| None);
+        default_macos::relabel_objc(&app);
+        assert_eq!(
+            &menu_titles(&app_menu)[..8],
+            [
+                format!("About {name}"),
+                "".into(),
+                "Services".into(),
+                format!("Hide {name}"),
+                "Hide Others".into(),
+                "Show All".into(),
+                "".into(),
+                format!("Quit {name}"),
+            ],
+        );
+
+        // An untagged (tag == 0) default app menu referencing `NSApp.servicesMenu` also relabels
+        // all six items without needing `APP_ITEM`.
+        app.set_main_menu(None);
+        first_services_item.set_submenu(None);
+        let untagged_root = NSMenu::new();
+        let untagged_top = NSMenuItem::new();
+        let untagged_app = NSMenu::new();
+        let untagged_services = make_item("Services", None, "");
+        untagged_services.set_submenu(Some(&services));
+        let untagged_hide_others = make_item("Hide Others", Some(sel!(hideOtherApplications:)), "h");
+        untagged_hide_others.set_key_equivalent_modifier_mask(command | Flags::Option);
+        for entry in [
+            make_item(&format!("About {name}"), Some(sel!(orderFrontStandardAboutPanel:)), ""),
+            NSMenuItem::separator_item(),
+            untagged_services,
+            make_item(&format!("Hide {name}"), Some(sel!(hide:)), "h"),
+            untagged_hide_others,
+            make_item("Show All", Some(sel!(unhideAllApplications:)), ""),
+            NSMenuItem::separator_item(),
+            make_item(&format!("Quit {name}"), Some(sel!(terminate:)), "q"),
+        ] {
+            assert_eq!(entry.tag(), 0);
+            untagged_app.add_item(&entry);
+        }
+        untagged_top.set_submenu(Some(&untagged_app));
+        untagged_root.add_item(&untagged_top);
+        app.set_main_menu(Some(&untagged_root));
+        set_german();
+        default_macos::relabel_objc(&app);
+        assert_eq!(menu_titles(&untagged_app), german_titles);
+
+        // A deferred launch menu bar installed with no pending standard-menu request (such as a
+        // windowless launch) also picks up `set_labels` immediately.
+        app.set_main_menu(None);
+        set_german();
+        rune_shell::native_menu::guard::bar_waits_impl();
+        assert!(rune_shell::native_menu::guard::bar_ready_impl());
+        let root = app.main_menu().expect("bar_ready main menu");
+        let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
+        assert_eq!(menu_titles(&app_menu), german_titles);
+        rune::set_labels(|_| None);
+        app.set_main_menu(None);
+
+        // Repeat-bypass availability check for standard `paste:` tracks visibility, enabled state
+        // (including enclosing Edit menu), nil target, and yielding when a custom item claims ⌘V.
+        use rune_shell::native_menu::standard_macos;
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let root = default_macos::ensure_objc(&app);
+        default_macos::add_standard_objc(&app);
+        assert!(standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let edit_top = root.item_at_index(1).unwrap();
+        let edit_menu = edit_top.submenu().unwrap();
+        let paste_item = (0..edit_menu.number_of_items())
+            .filter_map(|i| edit_menu.item_at_index(i))
+            .find(|i| item_action(i) == Some(sel!(paste:)))
+            .expect("standard Paste item");
+        let _: () = msg_send![&edit_menu, setAutoenablesItems: rune_objc::NO];
+        let _: () = msg_send![&paste_item, setEnabled: rune_objc::NO];
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let _: () = msg_send![&paste_item, setEnabled: rune_objc::YES];
+        paste_item.set_hidden(true);
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        paste_item.set_hidden(false);
+        let _: () = msg_send![&root, setAutoenablesItems: rune_objc::NO];
+        let _: () = msg_send![&edit_top, setEnabled: rune_objc::NO];
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let _: () = msg_send![&edit_top, setEnabled: rune_objc::YES];
+        let _: () = msg_send![&paste_item, setTarget: app.as_ptr().cast::<AnyObject>()];
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let _: () = msg_send![&paste_item, setTarget: std::ptr::null::<AnyObject>()];
+        assert!(standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        let custom_paste = make_item("Custom Paste", Some(sel!(runeMenuAction:)), "v");
+        default_macos::adding_objc(&app, || edit_menu.add_item(&custom_paste));
+        assert!(!standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        edit_menu.remove_item(&custom_paste);
+        default_macos::sync_standard_objc(&app);
+        assert!(standard_macos::has_available_responder_item(&app, sel!(paste:)));
+        standard_macos::shutdown();
+        app.set_main_menu(None);
     }
-    println!("PASS: default titles/selectors/keys, Services, idempotence, custom and empty menus preserved; standard Edit/Window items, nil targets, Mac menu order, custom equivalents win (including ⌘Q across promote), custom About hides/restores standard About, shared menus kept, no Quit until promoted");
+    println!("PASS: default titles/selectors/keys, Services, idempotence, custom and empty menus preserved; standard Edit/Window items, nil targets, Mac menu order, custom equivalents win (including ⌘Q across promote), custom About hides/restores standard About, shared menus kept, no Quit until promoted, trailing AppKit items stay after app items on set_menu, untagged default app menu follows set_labels");
 }

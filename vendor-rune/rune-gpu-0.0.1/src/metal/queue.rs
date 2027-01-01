@@ -23,7 +23,7 @@ impl MetalQueue {
     #[allow(unsafe_code)]
     pub(super) fn write_buffer_direct(&self, metal: &MetalBuffer, offset: crate::types::BufferAddress, data: &[u8]) {
         let store = &metal.store;
-        if !store.is_valid() { return }
+        if !store.is_valid() || store.is_destroyed() { return }
         if let Err(err) = check_write_buffer(BufferSide { size: store.size(), usage: metal.usage }, offset, data.len() as u64) {
             self.0.report(
                 crate::types::ErrorFilter::Validation,
@@ -38,6 +38,7 @@ impl MetalQueue {
             let idle = || self.0.recording.load(Ordering::Acquire) == 0;
             if store.write_ahead(&self.0, offset, data, idle) { return }
         }
+        if store.is_destroyed() { return }
         let len = data.len() as u64;
         let (staging, mut lease, src_offset) = if len <= RING_MAX_SLICE {
             let Some(mut lease) = self.0.trim.upload_ring.lease(&self.0, len, crate::types::COPY_BUFFER_ALIGNMENT) else {
@@ -60,6 +61,7 @@ impl MetalQueue {
             };
             (Arc::new(staging), None, 0)
         };
+        if store.is_destroyed() { return }
         let Some(target) = store.gpu_write() else { return };
         self.0.upload("write_buffer", |blit| {
             // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above and `MetalUploadRing::lease`.
@@ -196,7 +198,15 @@ impl MetalQueue {
     }
 
     pub(super) fn present_direct(&self, output: &MetalOutput) {
-        let Some(drawable) = &output.drawable else { return };
+        let _ = self.present_direct_inner(output, false);
+    }
+
+    /// Presents `output`, optionally waiting until the committed command buffer is scheduled
+    /// (`-[MTLCommandBuffer waitUntilScheduled]`) before returning so an off-main-thread lease
+    /// hands back to the main thread in strict submission order. Returns `true` when the drawable
+    /// was queued/presented (not suppressed by `present_gate`).
+    pub(super) fn present_direct_inner(&self, output: &MetalOutput, wait_scheduled: bool) -> bool {
+        let Some(drawable) = &output.drawable else { return false };
         let mtl_drawable: &MTLDrawable = drawable;
         let is_current = || {
             output
@@ -204,17 +214,17 @@ impl MetalQueue {
                 .as_ref()
                 .is_none_or(|(gate, acquired)| gate.is_current(*acquired))
         };
-        let wait_cb = {
+        let (wait_cb, schedule_cb, queued) = {
             let mut st = self.0.lock();
             let Held { cb, value, keep, has_external_wait } = match st.held.take() {
                 Some(held) => held,
-                None if !is_current() => return,
+                None if !is_current() => return false,
                 None => {
                     let Some(cb) = self.0.command_buffer() else {
                         let lost = self.0.record_lost(&mut st, crate::types::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
                         drop(st);
                         if lost { self.0.dispatch(); }
-                        return;
+                        return false;
                     };
                     #[cfg(debug_assertions)]
                     cb.set_label(Some(&NSString::from_str("rune metal present")));
@@ -222,16 +232,26 @@ impl MetalQueue {
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
-            let wait_cb = if !output.transaction {
-                match &output.present_gate {
+            let (wait_cb, schedule_cb, queued) = if !output.transaction {
+                #[allow(unsafe_code)]
+                let present_async = || {
+                    output.post_evict.attach_before_present(mtl_drawable);
+                    // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
+                    unsafe { cb.present_drawable(mtl_drawable) };
+                };
+                let queued = match &output.present_gate {
                     Some((gate, acquired)) => {
-                        let _ = gate.run_if_current(*acquired, || cb.present_drawable(mtl_drawable));
+                        gate.run_if_current(*acquired, present_async).is_some()
                     }
-                    None => cb.present_drawable(mtl_drawable),
-                }
-                None
+                    None => {
+                        present_async();
+                        true
+                    }
+                };
+                let sched = (wait_scheduled && queued).then(|| cb.clone());
+                (None, sched, queued)
             } else {
-                is_current().then(|| cb.clone())
+                (is_current().then(|| cb.clone()), None, false)
             };
             // Always commit and signal the shared-event fence even when presentation was skipped
             // so completion waiters never deadlock and `drawable` stays alive until the GPU ends.
@@ -241,19 +261,36 @@ impl MetalQueue {
                 value,
                 transaction: wait_cb.is_some(),
             });
-            wait_cb
+            (wait_cb, schedule_cb, queued)
         };
-        if let Some(cb) = wait_cb {
-            cb.wait_until_scheduled();
-            // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
-            // wait or a full hide–restore cycle cannot present a stale drawable.
-            match &output.present_gate {
-                Some((gate, acquired)) => {
-                    let _ = gate.run_if_current(*acquired, || mtl_drawable.present());
-                }
-                None => mtl_drawable.present(),
+        if let Some(cb) = schedule_cb {
+            #[allow(unsafe_code)]
+            // SAFETY: `cb` was just committed via `commit_pending` above.
+            unsafe {
+                cb.wait_until_scheduled();
             }
         }
+        if let Some(cb) = wait_cb {
+            #[allow(unsafe_code)]
+            // SAFETY: `cb` was just committed via `commit_pending` above.
+            unsafe {
+                cb.wait_until_scheduled();
+            }
+            // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
+            // wait or a full hide–restore cycle cannot present a stale drawable.
+            let present_sync = || {
+                output.post_evict.attach_before_present(mtl_drawable);
+                mtl_drawable.present();
+            };
+            return match &output.present_gate {
+                Some((gate, acquired)) => gate.run_if_current(*acquired, present_sync).is_some(),
+                None => {
+                    present_sync();
+                    true
+                }
+            };
+        }
+        queued
     }
 
     /// Commits `cb` and any queued clears/uploads without retiring or dispatching pending

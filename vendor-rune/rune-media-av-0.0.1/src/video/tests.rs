@@ -120,6 +120,7 @@ fn bare_audio() -> Arc<Shared> {
     Arc::new(Shared {
         source: MediaSource::from("missing.m4a"),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Audio,
         video_only: false,
         ctl: Mutex::new(Control { muted: false, kind: Kind::Audio, ..Control::default() }),
@@ -128,6 +129,7 @@ fn bare_audio() -> Arc<Shared> {
         notified: AtomicU64::new(0),
         native: Mutex::new(backend::Native::default()),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] text_tracks: Default::default(),
+        grade: Default::default(),
         backend: &BACKEND,
     })
 }
@@ -143,6 +145,7 @@ fn bare_video() -> Arc<Shared> {
     Arc::new(Shared {
         source: MediaSource::from("missing.mp4"),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Video,
         video_only: false,
         ctl: Mutex::new(Control { muted: true, kind: Kind::Video, ..Control::default() }),
@@ -151,6 +154,7 @@ fn bare_video() -> Arc<Shared> {
         notified: AtomicU64::new(0),
         native: Mutex::new(backend::Native::default()),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))] text_tracks: Default::default(),
+        grade: Default::default(),
         backend: &BACKEND,
     })
 }

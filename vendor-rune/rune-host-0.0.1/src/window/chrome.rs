@@ -315,6 +315,9 @@ fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMod
             Some(t) => linux_caption(t, layout, maximized, full_screen, resizable, wm),
             None => linux_system_caption(layout, maximized, full_screen, resizable, wm),
         };
+        if caption.system_bar {
+            caption.focused = w.window.has_focus();
+        }
         let tiled = wm.tiled_edges.unwrap_or_default();
         let csd_alpha = wayland
             && crate::window::surface::corners::surface_has_csd_alpha(w.config.alpha_mode);
@@ -392,7 +395,13 @@ fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMod
     #[cfg(target_os = "macos")]
     mac::titlebar_double_click(window);
     #[cfg(not(target_os = "macos"))]
-    toggle_maximized(window);
+    {
+        #[cfg(target_os = "windows")]
+        if window.fullscreen().is_some() {
+            return;
+        }
+        toggle_maximized(window);
+    }
 }
 
 /// Whether a non-maximized window may be maximized: requires both `resizable` and
@@ -425,8 +434,18 @@ fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMod
 /// `App::full_screen`): maximized first, so leaving full screen returns to it.
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub fn open_as(window: &Window, open_as: crate::windows::OpenAs) {
+    open_as_on(window, open_as, None);
+}
+
+/// Like [`open_as`], targeting `monitor` when entering borderless full screen.
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub fn open_as_on(
+    window: &Window,
+    open_as: crate::windows::OpenAs,
+    monitor: Option<winit::monitor::MonitorHandle>,
+) {
     if open_as.maximizes() { window.set_maximized(true); }
-    if open_as.full_screens() { window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))); }
+    if open_as.full_screens() { window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor))); }
 }
 
 /// Sets the window's full-screen state (`true` for borderless full screen over its display,
@@ -435,6 +454,14 @@ fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMod
     #[cfg(target_os = "macos")]
     if crate::platform::macos::is_panel(window) { return; }
     window.set_fullscreen(full_screen.then_some(winit::window::Fullscreen::Borderless(None)));
+}
+
+/// Enters borderless full screen on `monitor` (or the current/compositor-chosen display when
+/// `None`). Adopted macOS panels ignore it.
+#[doc(hidden)] pub fn set_full_screen_on(window: &Window, monitor: Option<winit::monitor::MonitorHandle>) {
+    #[cfg(target_os = "macos")]
+    if crate::platform::macos::is_panel(window) { return; }
+    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
 }
 
 /// The window menu, where a custom titlebar (at `at`, the click's point in window points, else

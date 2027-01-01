@@ -210,7 +210,7 @@ fn push_snapshot_selection_box(
 #[allow(clippy::too_many_arguments)]
 fn emit_snapshot_selection_boxes(
     rec: &mut SnapshotRecorder, flow: crate::text::TextFlow<'_>, a: usize, b: usize,
-    origin: [f32; 2], tk: f32, s: f32, inv_s: f32, clip: [f32; 4],
+    origin: [f32; 2], tk: f32, s: f32, inv_s: f32, radius: f32, clip: [f32; 4],
     element_index: Option<usize>, key: &Option<Arc<str>>, hl_color: Color,
     override_bytes: Option<std::ops::Range<usize>>,
 ) {
@@ -218,7 +218,7 @@ fn emit_snapshot_selection_boxes(
     for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
         let rect = selection::text_marks::pixel_rect(origin, bb, tk);
         let text_bytes = override_bytes.clone().unwrap_or_else(|| flow_box_text_bytes(flow, &boxes, bi, a, b));
-        push_snapshot_selection_box(rec, rect, [2.0 * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx, text_bytes);
+        push_snapshot_selection_box(rec, rect, [radius * s * tk; 4], inv_s, clip, element_index, key, "selection", hl_color, line_idx, text_bytes);
     }
 }
 
@@ -457,6 +457,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
         let n = self.tree.node(i);
         let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else { return };
         let e = &inp.edit;
+        let sel_radius = crate::SelectionStyle::radius_of(inp.selection_style);
 
         // Unmasked secure fields (revealed secure inputs or inputs inside `.secure()` subtrees)
         // must compute selection & caret geometry strictly on the constant-length masked bullet
@@ -474,12 +475,12 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 if a != b && e.preedit().is_none() {
                     let (da, db) = super::redacted::masked_selection_range(a, b, mask_len);
                     if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
+                        emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, sel_radius, clip, Some(i), key, hl_color, Some(da..db));
                     }
                 }
                 let masked_caret = || SnapshotCaret {
-                    rect: Self::caret_rect_for_flow(
-                        flow, spec, mask_len, crate::text::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
+                    rect: crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
+                        flow, spec, &m.text, mask_len, crate::text::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
                     ),
                     line_index: Some(0),
                     byte_offset: Some(mask_len),
@@ -493,7 +494,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                         if sa != sf {
                             let (da, db) = super::redacted::masked_selection_range(sa, sf, mask_len);
                             if da < db && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, clip, Some(i), key, hl_color, Some(da..db));
+                                emit_snapshot_selection_boxes(rec, flow, da, db, origin, tk, s, inv_s, sel_radius, clip, Some(i), key, hl_color, Some(da..db));
                             }
                         } else if e.focused && input_caret.is_some() {
                             carets.secondary.push(masked_caret());
@@ -523,7 +524,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 if let Some((shown_a, shown_b)) = shown_bytes {
                     let (sa, sb) = (da.max(shown_a), db.min(shown_b));
                     if sa < sb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                        emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
+                        emit_snapshot_selection_boxes(rec, flow, sa, sb, origin, tk, s, inv_s, sel_radius, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                     }
                 }
                 if let Some(c) = ink {
@@ -547,7 +548,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                             let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
                             let (ca, cb) = (da.max(shown_a), db.min(shown_b));
                             if ca < cb && hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
+                                emit_snapshot_selection_boxes(rec, flow, ca, cb, origin, tk, s, inv_s, sel_radius, clip, Some(i), key, hl_color, secure_sel_bytes.clone());
                             }
                         }
                         if selected_ink.is_none() && let Some(c) = ink {
@@ -558,8 +559,8 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                         let secondary = if let Some(g) = inp.geometry.as_deref() {
                             geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
                         } else {
-                            let rect = Self::caret_rect_for_flow(
-                                flow, spec, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
+                            let rect = crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
+                                flow, spec, content, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
                             );
                             Some(flow_snapshot_caret(flow, rect, drawn_byte, aff, origin[0], tk, inv_s))
                         };
@@ -611,8 +612,8 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
             let drop_caret = if let Some(g) = inp.geometry.as_deref() {
                 geometry_snapshot_caret(g, content, drawn_byte, side, None, inp.caret_style, r, tk, s, inv_s)
             } else {
-                let rect = Self::caret_rect_for_flow(
-                    flow, spec, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+                let rect = crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
+                    flow, spec, content, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
                 );
                 Some(flow_snapshot_caret(flow, rect, drawn_byte, side, origin[0], tk, inv_s))
             };
@@ -737,7 +738,7 @@ impl SnapshotSelectableTextInner for RuntimeCore {
                 .map_or((spec.cold.selection, None), |st| st.pick(window_focused));
             let hl_color = scale_color_alpha(highlight, o);
             if hl_color.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, clip, Some(i), key, hl_color, None);
+                emit_snapshot_selection_boxes(rec, flow, a, b, base_origin, tk, s, inv_s, crate::SelectionStyle::radius_of(spec.cold.selection_style), clip, Some(i), key, hl_color, None);
             }
             if let Some(c) = ink {
                 *selected_ink = Some((a, b, c));

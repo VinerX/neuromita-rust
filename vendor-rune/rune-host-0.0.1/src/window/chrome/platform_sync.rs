@@ -25,6 +25,7 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
     ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme, sync_tooltip: bool) {
     let focused = l.window.has_focus();
     secure_input.set(rt.has_secure_focus() && focused);
+    if focused { rune_el::hooks::set_focus_claims_menu_keys(rt.focus_claims_menu_keys()); }
     l.apply_pointer_lock_core(rt, focused);
     #[cfg(target_os = "macos")]
     let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
@@ -99,20 +100,16 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
             } else {
                 l.request_redraw();
             }
-            for (_, op) in rt.take_drop_finishes() {
-                crate::platform::wayland::drop::finish_drop(&l.window, op);
-            }
-        } else {
-            let _ = rt.take_drop_finishes();
         }
         #[cfg(feature = "x11")]
         if l.native.x11_drag_window.is_some() {
+            sync_x11_dnd_interest(l, rt);
             if !publish {
                 l.request_redraw();
             } else if let Some(fb) = rt.drop_feedback() {
                 use winit::platform::x11::WindowExtX11;
-                l.window.set_x11_dnd_feedback_for_gen(
-                    !fb.accepted_operations().is_empty(),
+                l.window.set_x11_dnd_feedback_action_for_gen(
+                    x11_dnd_action_from_feedback(fb),
                     l.native.x11_dnd_gen.get(),
                 );
             }
@@ -121,8 +118,9 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
             l.native.native_views.schedule_focus(cmd);
         }
     }
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    let _ = rt.take_drop_finishes();
+    if flush_drop_offer_requests(l, rt) {
+        l.request_redraw();
+    }
     clipboard.flush_core(rt);
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
 }
@@ -135,6 +133,108 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
 #[doc(hidden)]
 pub fn should_publish_drop_feedback(files_held: bool) -> bool {
     !files_held
+}
+
+/// Maps runtime [`DropFeedback`] to the X11 XDND action atom reported in `XdndStatus` and
+/// `XdndFinished` (`None` when the target rejects the drag).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "x11"))]
+#[inline]
+pub(crate) fn x11_dnd_action_from_feedback(
+    fb: &crate::el::DropFeedback,
+) -> Option<winit::platform::x11::X11DndAction> {
+    use rune_transfer::drag_out::DragOperation;
+    use winit::platform::x11::X11DndAction;
+    let accepted = fb.accepted_operations();
+    if accepted.is_empty() {
+        return None;
+    }
+    let op = fb.operation().filter(|&op| accepted.contains(op)).or_else(|| {
+        [DragOperation::Copy, DragOperation::Move, DragOperation::Link, DragOperation::Ask]
+            .into_iter()
+            .find(|&op| accepted.contains(op))
+    });
+    Some(op.map_or(X11DndAction::Private, x11_dnd_action_from_op))
+}
+
+/// Forwards queued `Tx::cancel_drop_read`, `Tx::read_drop_format`, and `Tx::finish_drop` requests
+/// to the active Linux drop backend, or settles reads with `DropReadError::Unavailable` when no
+/// MIME-offer backend is active. Returns `true` if a synchronous error reply was queued on `rt`.
+pub(crate) fn flush_drop_offer_requests(l: &Win, rt: &mut RuntimeCore) -> bool {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        if l.native.drop_target.is_some() {
+            if !rt.take_drop_read_cancels().is_empty() {
+                crate::platform::wayland::drop::cancel_offer_read(&l.window);
+            }
+            let mut queued = false;
+            for req in rt.take_drop_read_requests() {
+                if !crate::platform::wayland::drop::read_offer(
+                    &l.window,
+                    req.read_id,
+                    req.mime,
+                    req.max_bytes,
+                ) {
+                    queued |= rt.complete_drop_read(req.read_id, Err(crate::el::DropReadError::Unavailable));
+                }
+            }
+            for (_, op) in rt.take_drop_finishes() {
+                crate::platform::wayland::drop::finish_drop(&l.window, op);
+            }
+            return queued;
+        }
+        #[cfg(feature = "x11")]
+        if l.native.x11_drag_window.is_some() {
+            use winit::platform::x11::WindowExtX11;
+            if !rt.take_drop_read_cancels().is_empty() {
+                l.window.cancel_x11_dnd_offer_read();
+            }
+            for req in rt.take_drop_read_requests() {
+                l.window.request_x11_dnd_offer_read(req.read_id, &req.mime, req.max_bytes);
+            }
+            for (_, op) in rt.take_drop_finishes() {
+                l.window.finish_x11_dnd_offer(op.map(x11_dnd_action_from_op));
+            }
+            return false;
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let _ = l;
+    let _ = rt.take_drop_read_cancels();
+    let mut queued = false;
+    for req in rt.take_drop_read_requests() {
+        queued |= rt.complete_drop_read(req.read_id, Err(crate::el::DropReadError::Unavailable));
+    }
+    let _ = rt.take_drop_finishes();
+    queued
+}
+
+/// Syncs whether an X11 window mounts local-file and/or `El::on_drop_offer` targets, gated on
+/// `(commit_generation, active_modal)` so steady frames never scan the tree.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "x11"))]
+pub(crate) fn sync_x11_dnd_interest(l: &Win, rt: &RuntimeCore) {
+    let key = (rt.commit_generation(), rt.active_modal());
+    if l.native.x11_dnd_interest_key.get() == Some(key) {
+        return;
+    }
+    l.native.x11_dnd_interest_key.set(Some(key));
+    let (files, _, mimes) = rt.drop_target_kinds_all();
+    winit::platform::x11::WindowExtX11::set_x11_dnd_offer_interest(l.window.as_ref(), files, mimes);
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "x11"))]
+#[inline]
+pub(crate) fn x11_dnd_action_from_op(
+    op: rune_transfer::drag_out::DragOperation,
+) -> winit::platform::x11::X11DndAction {
+    use rune_transfer::drag_out::DragOperation;
+    use winit::platform::x11::X11DndAction;
+    match op {
+        DragOperation::Copy => X11DndAction::Copy,
+        DragOperation::Move => X11DndAction::Move,
+        DragOperation::Link => X11DndAction::Link,
+        DragOperation::Ask => X11DndAction::Ask,
+        _ => X11DndAction::Private,
+    }
 }
 
 /// Synchronizes the Win32 layered `El::help` popup strictly when the owner `HWND` hosts actual

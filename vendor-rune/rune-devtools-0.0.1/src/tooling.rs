@@ -541,6 +541,8 @@ mod lean_runtime_hooks {
         fn poll(&mut self) {}
         fn handler(&mut self, _: &'static str, _: Option<&str>, _: Option<&'static std::panic::Location<'static>>) {}
         fn read(&mut self, _: &str, _: Option<&'static std::panic::Location<'static>>) {}
+        fn wants_noop_check(&self) -> bool { false }
+        fn rebuild_done(&mut self, _: bool) {}
         fn frame_ends(&mut self, _: bool, _: bool, _: Option<&str>) {}
     }
 
@@ -586,10 +588,14 @@ mod lean_runtime_hooks {
         #[cfg(not(target_arch = "wasm32"))] process_age: || None,
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] dev_tooling_enabled: || false,
         #[cfg(debug_assertions)] perf_warn_warm: || {},
+        #[cfg(debug_assertions)] perf_warn_enabled: || false,
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))] record_first_view: |_| {},
         #[cfg(debug_assertions)] live_text_ignored: |_, _| {},
         #[cfg(debug_assertions)] overbuilt: |_, _, _, _| {},
         #[cfg(debug_assertions)] virtual_remount_fallback: |_, _| {},
+        #[cfg(debug_assertions)] scroll_spill: |_, _, _, _, _, _| {},
+        #[cfg(debug_assertions)] virtual_list_feature_disabled: |_, _, _| {},
+        #[cfg(debug_assertions)] retained_paint_caret_blink_fallback: || {},
         #[cfg(debug_assertions)] poll_round_cap: |_| {},
         #[cfg(debug_assertions)] handler_site: |name, path| format!("{name} {path}"),
         #[cfg(debug_assertions)] stall_start: || None,

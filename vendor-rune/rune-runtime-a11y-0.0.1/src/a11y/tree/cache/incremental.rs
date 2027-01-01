@@ -51,6 +51,7 @@ use crate::runtime::semantic::SemanticView;
         view.a11y_expand_static_text_runs(),
         modal_mask.is_some(),
     );
+    let labelled_buttons_keep_text = view.labelled_buttons_keep_text();
     let (has_sticky, has_virtuals, has_exiting, nodes_gen, presence_gen) = (
         view.has_sticky(),
         view.has_virtuals(),
@@ -63,6 +64,7 @@ use crate::runtime::semantic::SemanticView;
         && !cache.prev.nodes.is_empty()
         && cache.scale_bits == scale_bits
         && cache.web_focus == web_focus
+        && cache.labelled_buttons_keep_text == labelled_buttons_keep_text
         && cache.prev.expand_static_text_runs == expand_static;
     let commits = view.commits();
     let live_text_gen = view.live_text_gen();
@@ -204,7 +206,7 @@ use crate::runtime::semantic::SemanticView;
         if node_has_relation(n) {
             flags |= F_HAS_RELATION | F_SUB_REL;
         }
-        if !is_input && view.is_caret_browsing_node(n) {
+        if !is_input && (view.is_caret_browsing_node(n) || n.selection_group()) {
             flags |= F_CARET_BROWSE | F_SUB_CARET;
         }
         if has_virtuals {
@@ -216,7 +218,7 @@ use crate::runtime::semantic::SemanticView;
             }
         }
         let anc_gone = parent.is_some_and(|p| (cache.node_flags[p] & F_SUBTREE_GONE) != 0);
-        let subtree_gone = anc_gone || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01;
+        let subtree_gone = anc_gone || n.a11y.hidden || n.hidden() || n.inert() || n.vis.opacity <= 0.01;
         if subtree_gone {
             flags |= F_SUBTREE_GONE;
         }
@@ -697,6 +699,7 @@ use crate::runtime::semantic::SemanticView;
     cache.proxy_focus = proxy_focus;
     cache.scale_bits = scale_bits;
     cache.web_focus = web_focus;
+    cache.labelled_buttons_keep_text = labelled_buttons_keep_text;
     cache.prev_commits = commits;
     cache.prev_live_text_gen = live_text_gen;
     cache.prev_live_layout_gen = view.live_layout_gen();

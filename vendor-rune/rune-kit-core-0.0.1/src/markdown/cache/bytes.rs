@@ -117,8 +117,11 @@ pub(in crate::markdown) fn block_map_heap_bytes(root: &BlockMap) -> usize {
             | BlockMap::Code(s)
             | BlockMap::Diff { map: s, .. }
             | BlockMap::DeepTail { map: s, .. } => total += s.heap_bytes(),
-            BlockMap::Quote(inner) => {
+            BlockMap::Quote(inner, meta) => {
                 total += inner.capacity() * size_of::<BlockMap>();
+                if matches!(meta, crate::markdown::parser::QuoteMeta::Details(_)) {
+                    total += size_of::<crate::markdown::parser::DetailsMeta>();
+                }
                 stack.extend(inner.iter());
             }
             BlockMap::List(items) => {

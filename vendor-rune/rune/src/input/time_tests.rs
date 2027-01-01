@@ -15,6 +15,103 @@ fn an_event_timestamp_is_the_instant_that_long_before_the_uptime_read() {
     assert_eq!(since_boot(now, 1000.0, f64::NAN), now);
 }
 
+#[test]
+fn display_server_ms_maps_recent_and_wrapped_stamps_and_rejects_invalid_ones() {
+    let now = crate::time::now() + Duration::from_secs(20);
+    assert_eq!(since_server_ms(now, 5_000, 4_750), Some(now - Duration::from_millis(250)));
+    assert_eq!(since_server_ms(now, 5_000, 5_000), Some(now), "stamped at the clock read");
+    assert_eq!(since_server_ms(now, 20_000, 10_000), Some(now - Duration::from_secs(10)), "exact 10 s bound");
+    assert_eq!(since_server_ms(now, 20_000, 9_999), None, "stale or unrelated epoch");
+    assert_eq!(
+        since_server_ms(now, 100, u32::MAX - 99),
+        Some(now - Duration::from_millis(200)),
+        "32-bit millisecond wraparound",
+    );
+    assert_eq!(since_server_ms(now, 5_000, 5_001), None, "ahead of the local clock");
+    assert_eq!(since_server_ms(now, u32::MAX, 1), None, "ahead across 32-bit wraparound");
+    assert_eq!(since_server_ms(now, 900_000, 0), None, "zero stamp (CurrentTime / untimestamped)");
+    assert_eq!(since_server_ms(now, 500, 0), None, "zero stamp right after boot or wraparound");
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[test]
+fn linux_arrived_uses_display_server_timestamp_and_falls_back_cleanly() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{
+        DeviceId, ElementState, KeyEvent as WinitKeyEvent, MouseButton, MouseScrollDelta,
+        MouseScrollSource, TouchPhase as WinitTouchPhase, WindowEvent,
+    };
+    use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, NativeKey, PhysicalKey};
+
+    let device = DeviceId::dummy();
+    let key_at = |time| WindowEvent::KeyboardInput {
+        device_id: device,
+        event: WinitKeyEvent {
+            physical_key: PhysicalKey::Code(KeyCode::KeyA),
+            logical_key: WinitKey::Unidentified(NativeKey::Unidentified),
+            text: None,
+            location: KeyLocation::Standard,
+            state: ElementState::Pressed,
+            repeat: false,
+            text_with_all_modifiers: None,
+            key_without_modifiers: WinitKey::Unidentified(NativeKey::Unidentified),
+        },
+        is_synthetic: false,
+        time,
+    };
+
+    let clock_ms = (rune_host::frame::host_clock::now_ns() / 1_000_000) as u32;
+    let raw_past = clock_ms.wrapping_sub(400);
+    let past_ms = if raw_past == 0 { clock_ms.wrapping_sub(401) } else { raw_past };
+    let past = Some(Duration::from_millis(u64::from(past_ms)));
+
+    let recent_events = [
+        ("key", key_at(past)),
+        ("button", WindowEvent::MouseInput { device_id: device, state: ElementState::Pressed, button: MouseButton::Left, time: past }),
+        ("move", WindowEvent::CursorMoved { device_id: device, position: PhysicalPosition::new(4.0, 8.0), time: past }),
+        ("wheel", WindowEvent::MouseWheel {
+            device_id: device,
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: WinitTouchPhase::Moved,
+            source: MouseScrollSource::Wheel,
+            inverted: None,
+            momentum: None,
+            may_begin: None,
+            momentum_follows: None,
+            time: past,
+        }),
+    ];
+    for (label, event) in &recent_events {
+        let before = crate::time::now();
+        let _guard = arrived(event).expect("input event opens scope");
+        let stamped = current().expect("current() is set");
+        let dispatched = last_input().expect("last_input() is set");
+        let age = before.saturating_duration_since(stamped);
+        assert!(
+            age >= Duration::from_millis(300) && age <= Duration::from_secs(2),
+            "{label}: expected ~400 ms age, got {age:?}",
+        );
+        assert!(dispatched >= stamped, "{label}: last_input() tracks dispatch time, not event time");
+    }
+
+    let fallback_times = [
+        ("none", None),
+        ("zero", Some(Duration::ZERO)),
+        ("future", Some(Duration::from_millis(u64::from(clock_ms.wrapping_add(5_000))))),
+        ("stale", Some(Duration::from_millis(u64::from(clock_ms.wrapping_sub(30_000))))),
+        ("overflow", Some(Duration::from_millis(u64::from(u32::MAX) + 1))),
+    ];
+    for (label, time) in fallback_times {
+        let before = crate::time::now();
+        let _guard = arrived(&key_at(time)).expect("key event opens scope");
+        let stamped = current().expect("current() is set");
+        assert!(
+            before.saturating_duration_since(stamped) < Duration::from_millis(200),
+            "{label}: expected fallback near now, got {stamped:?} vs {before:?}",
+        );
+    }
+}
+
 #[derive(Default)]
 struct Seen {
     keys: Vec<(Key, Option<Instant>)>,
@@ -111,10 +208,10 @@ fn window_events_classify_every_live_user_input_kind() {
         ("hovered file cancelled", WindowEvent::HoveredFileCancelled),
         ("ime commit", WindowEvent::Ime(WinitIme::Commit("hi".into()))),
         ("modifiers changed", WindowEvent::ModifiersChanged(Modifiers::default())),
-        ("mouse input", WindowEvent::MouseInput { device_id: device, state: ElementState::Pressed, button: MouseButton::Left }),
-        ("cursor moved", WindowEvent::CursorMoved { device_id: device, position: PhysicalPosition::new(5.0, 5.0) }),
+        ("mouse input", WindowEvent::MouseInput { device_id: device, state: ElementState::Pressed, button: MouseButton::Left, time: None }),
+        ("cursor moved", WindowEvent::CursorMoved { device_id: device, position: PhysicalPosition::new(5.0, 5.0), time: None }),
         ("cursor left", WindowEvent::CursorLeft { device_id: device }),
-        ("mouse wheel", WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: WinitTouchPhase::Moved, source: MouseScrollSource::Unknown }),
+        ("mouse wheel", WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: WinitTouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: None, momentum: None, may_begin: None, momentum_follows: None, time: None }),
         ("pinch gesture", WindowEvent::PinchGesture { device_id: device, delta: 0.1, phase: WinitTouchPhase::Moved }),
         ("rotation gesture", WindowEvent::RotationGesture { device_id: device, delta: 1.0, phase: WinitTouchPhase::Moved }),
         ("double tap gesture", WindowEvent::DoubleTapGesture { device_id: device }),
@@ -247,6 +344,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
                 device_id: device,
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
+                time: None,
             },
         ),
         (
@@ -256,6 +354,11 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
                 delta: MouseScrollDelta::LineDelta(0.0, 1.0),
                 phase: WinitTouchPhase::Moved,
                 source: MouseScrollSource::Unknown,
+                inverted: None,
+                momentum: None,
+                may_begin: None,
+                momentum_follows: None,
+                time: None,
             },
         ),
         ("touch", touch(WinitTouchPhase::Started)),
@@ -280,6 +383,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
         WindowEvent::CursorMoved {
             device_id: device,
             position: PhysicalPosition::new(5.0, 5.0),
+            time: None,
         },
         WindowEvent::CursorLeft { device_id: device },
         WindowEvent::ModifiersChanged(Modifiers::default()),
@@ -287,6 +391,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
             device_id: device,
             state: ElementState::Released,
             button: MouseButton::Left,
+            time: None,
         },
         touch(WinitTouchPhase::Moved),
         WindowEvent::HoveredFile(PathBuf::from("a.txt")),
@@ -306,11 +411,13 @@ fn arrived_marks_the_first_input_only_while_startup_spans_are_on() {
     let moved = WindowEvent::CursorMoved {
         device_id: device,
         position: PhysicalPosition::new(5.0, 5.0),
+        time: None,
     };
     let press = WindowEvent::MouseInput {
         device_id: device,
         state: ElementState::Pressed,
         button: MouseButton::Left,
+        time: None,
     };
     let first = || {
         crate::marks::marks()

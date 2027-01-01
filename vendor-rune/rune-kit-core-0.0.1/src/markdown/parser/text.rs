@@ -52,6 +52,21 @@ pub(super) fn push_plain_inline_text(b: &mut Builder, raw: &str, t: &str, range:
     inl.3.push_checked(range, start..inl.1.text.len(), raw.as_bytes(), inl.1.text.as_bytes());
 }
 
+/// Returns `true` for an HTML line-break tag (`<br>`, `<br/>`, `<br />`) in any ASCII case.
+#[inline]
+pub(super) fn is_html_break(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
+        return false;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    if inner.len() < 2 || !inner[..2].eq_ignore_ascii_case(b"br") {
+        return false;
+    }
+    let rest = inner[2..].trim_ascii_start();
+    rest.is_empty() || rest == b"/"
+}
+
 /// Appends `Event::InlineHtml` as inline text, turning internal line breaks into `' '` or `'\n'`
 /// according to `hard_breaks` (matching `Event::SoftBreak`).
 pub(super) fn push_inline_html(b: &mut Builder, raw: &str, t: &str, range: Range<usize>, hard_breaks: bool) {
@@ -156,6 +171,18 @@ fn is_cjk_letter(c: char) -> bool {
     )
 }
 
+/// Whether `c` is a Hangul syllable or Jamo character.
+fn is_hangul(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+    )
+}
+
 /// Japanese/CJK non-starter kana and marks (UAX #14 `CJ` / `NS`) that must not start a new line.
 fn is_cjk_non_starter(c: char) -> bool {
     matches!(
@@ -213,11 +240,18 @@ pub(super) fn should_break_before_code(prev: char, code: &str) -> bool {
 
 /// Whether a zero-width break opportunity belongs after `CLOSE` so `U+202F` (`GL`) does not glue
 /// a padded inline code span to `next` where CSS `<code>` would allow a break.
+///
+/// Hangul immediately following inline code without a space stays attached (no `U+200B`) so
+/// Korean particles and suffixes such as `` `file.rs`는 `` are not orphaned onto the next line;
+/// an explicit `U+200B` in the Markdown source still allows a break.
 fn should_break_after_code(before_close: &str, next: char) -> bool {
     if next.is_whitespace() {
         return false;
     }
-    if (is_cjk_letter(next) && !is_cjk_non_starter(next)) || is_cjk_open_punct(next) || next == '—' {
+    if (is_cjk_letter(next) && !is_cjk_non_starter(next) && !is_hangul(next))
+        || is_cjk_open_punct(next)
+        || next == '—'
+    {
         return true;
     }
     next.is_ascii_alphanumeric()

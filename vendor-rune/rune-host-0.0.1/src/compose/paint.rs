@@ -29,12 +29,16 @@ impl AtlasPrepareBefore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn invalidate_if_evicted(self, rt: &mut RuntimeCore) {
-        if rt.text.atlas.clock() != self.clock
+    fn evicted(self, rt: &RuntimeCore) -> bool {
+        rt.text.atlas.clock() != self.clock
             || rt.text.atlas.outlines.generation() != self.outlines
             || rt.text.atlas.resets() != self.resets
             || rt.text.atlas.resident_caches.len() < self.caches
-        {
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_if_evicted(self, rt: &mut RuntimeCore) {
+        if self.evicted(rt) {
             rt.invalidate_rendered_text();
         }
     }
@@ -82,12 +86,18 @@ impl AtlasPrepareBefore {
     {
         let _upload = StageGuard::enter(FrameStage::Upload);
         renderer.set_fade_stops(rt.fade_stops());
+        renderer.set_dither(rt.dither());
         crate::frame::host_step::sync_effect_slices(renderer, rt);
         renderer.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
         let before = AtlasPrepareBefore::capture(rt);
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
-        before.invalidate_if_evicted(rt);
+        if before.evicted(rt) {
+            rt.invalidate_rendered_text();
+            if renderer.armed() && renderer.has_active_spatial_nodes() {
+                renderer.core.disarm_damage();
+            }
+        }
     }
     renderer.draw(encoder, target, clear);
 }
@@ -122,6 +132,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_dither(self.rt.dither());
         self.ui.set_effect_backdrops(self.rt.effect_backdrops());
         self.ui.set_spatial_nodes(self.rt.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.rt.core());
@@ -145,6 +156,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_dither(self.rt.dither());
         self.ui.set_effect_backdrops(&[]);
         self.ui.set_spatial_nodes(self.rt.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.rt.core());

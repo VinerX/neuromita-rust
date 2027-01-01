@@ -122,13 +122,18 @@ impl CanvasStyle {
     }
 }
 
+/// Predicate identifying companion DOM elements owned by a web canvas window.
+pub(crate) type OwnedFocusPredicate = Rc<RefCell<Option<Rc<dyn Fn(&EventTarget) -> bool>>>>;
+
 /// Owned DOM canvas state, style, listeners, observers, and rAF redraw handle.
 pub(crate) struct CanvasState {
     pub(crate) id: WindowId,
+    pub(crate) window: Window,
     pub(crate) document: Document,
     pub(crate) raw: HtmlCanvasElement,
     pub(crate) style: CanvasStyle,
     pub(crate) has_focus: Rc<Cell<bool>>,
+    pub(crate) owned_focus_target: OwnedFocusPredicate,
     pub(crate) prevent_default: Rc<Cell<bool>>,
     pub(crate) occlusion: super::turn_queue::WebOcclusionState,
     pub(crate) old_size: Cell<PhysicalSize<u32>>,
@@ -139,6 +144,7 @@ pub(crate) struct CanvasState {
     pub(crate) intersection: Option<IntersectionObserverHandle>,
     pub(crate) dark_mode: Option<MediaQueryListHandle>,
     pub(crate) animation_frame: Option<AnimationFrameRequest>,
+    pub(crate) lifecycle_listeners: Vec<Box<dyn std::any::Any>>,
     owned_tabindex: bool,
     attrs_cleaned: bool,
 }
@@ -168,6 +174,13 @@ impl CanvasState {
                 .map_err(|_| OsError::new("failed to create <canvas> element"))?
                 .unchecked_into::<HtmlCanvasElement>()
         };
+
+        // Adopt the canvas's own same-origin document and window (e.g. a `window.open` popup) so
+        // listeners, observers, focus queries, DPR, and `requestAnimationFrame` follow that window.
+        let (window, document) = raw
+            .owner_document()
+            .and_then(|doc| doc.default_view().map(|win| (win, doc)))
+            .unwrap_or((window, document));
 
         raw.set_attribute("data-raw-handle", &raw_handle_id.to_string()).ok();
 
@@ -208,10 +221,12 @@ impl CanvasState {
 
         let state = Self {
             id,
+            window,
             document,
             raw,
             style,
             has_focus: Rc::new(Cell::new(initially_focused)),
+            owned_focus_target: Rc::new(RefCell::new(None)),
             prevent_default: Rc::new(Cell::new(attrs.web.prevent_default)),
             occlusion: super::turn_queue::WebOcclusionState::default(),
             old_size: Cell::new(initial_size),
@@ -222,6 +237,7 @@ impl CanvasState {
             intersection: None,
             dark_mode: None,
             animation_frame: None,
+            lifecycle_listeners: Vec::new(),
             owned_tabindex,
             attrs_cleaned: false,
         };
@@ -260,6 +276,10 @@ impl CanvasState {
     /// and removes owned backend DOM attributes (`data-raw-handle`, backend-added `tabindex`).
     pub(crate) fn remove_listeners(&mut self) {
         self.listeners.clear();
+        self.lifecycle_listeners.clear();
+        if let Ok(mut slot) = self.owned_focus_target.try_borrow_mut() {
+            *slot = None;
+        }
         self.resize_scale = None;
         self.intersection = None;
         self.dark_mode = None;

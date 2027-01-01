@@ -24,9 +24,13 @@ mod clock;
 mod compact;
 mod lanes;
 mod raw;
+mod snapshot;
 mod started;
 mod tracks;
 mod typed;
+
+#[doc(hidden)]
+pub use self::snapshot::TrackSnapshot;
 
 use self::tracks::Mode;
 
@@ -219,6 +223,7 @@ pub struct AnimationStore {
     l_layer: Vec<Layer>,
     l_more: Vec<u32>,
     l_pending: Vec<u32>,
+    l_pending_tail: Vec<u32>,
     l_curve: Vec<Curve>,
     lane_free: Vec<Vec<u32>>,
 
@@ -322,6 +327,7 @@ impl AnimationStore {
             l_layer: Vec::new(),
             l_more: Vec::new(),
             l_pending: Vec::new(),
+            l_pending_tail: Vec::new(),
             l_curve: Vec::new(),
             lane_free: (0..=MAX_LANES).map(|_| Vec::new()).collect(),
             t_lane0: Vec::new(),
@@ -372,6 +378,7 @@ impl AnimationStore {
         s.l_layer.reserve(lanes);
         s.l_more.reserve(lanes);
         s.l_pending.reserve(lanes);
+        s.l_pending_tail.reserve(lanes);
         s.l_curve.reserve(lanes);
         s.t_lane0.reserve(tracks);
         s.t_n.reserve(tracks);
@@ -466,7 +473,7 @@ impl AnimationStore {
     }
 
     #[inline]
-    fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+    pub(crate) fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
         self.any_touch_seq = self.any_touch_seq.wrapping_add(1);
         let keep = match self.touch_filter {
             Some(f) => f(prop_id),
@@ -664,6 +671,7 @@ impl AnimationStore {
             self.l_layer.capacity().saturating_mul(size_of::<Layer>()),
             self.l_more.capacity().saturating_mul(size_of::<u32>()),
             self.l_pending.capacity().saturating_mul(size_of::<u32>()),
+            self.l_pending_tail.capacity().saturating_mul(size_of::<u32>()),
             self.l_curve.capacity().saturating_mul(size_of::<Curve>()),
             self.lane_free.capacity().saturating_mul(size_of::<Vec<u32>>()),
             lane_free_inner,

@@ -216,3 +216,169 @@ fn split_presence_exit_and_revive_keep_spatial_and_effects_continuous() {
         }
     }
 }
+
+#[test]
+fn interrupted_push_and_slide_entrance_do_not_shoot_backward() {
+    let n = NodeId(7);
+    let dt = 1.0 / 120.0;
+    for (label, transition, enters_from_positive) in [
+        ("push(Trailing)", Transition::push(Edge::Trailing), true),
+        ("slide()", Transition::slide(), false),
+    ] {
+        for frames in [1, 2, 4, 8, 16] {
+            let mut s = Scene::new();
+            s.insert(NodeId(1), NodeSpec::new(Rect::new(0.0, 0.0, 800.0, 600.0)), Mount::Initial);
+            s.frame_at(0.0);
+            s.insert(
+                n,
+                NodeSpec::new(Rect::new(0.0, 0.0, 320.0, 200.0)).transition(transition),
+                Mount::Animated,
+            );
+            let mut t = 0.0;
+            let mut at = if enters_from_positive { 320.0 } else { -320.0 };
+            for _ in 0..frames {
+                t += dt;
+                let out = s.frame_at(t);
+                if let Some(p) = out.changed.iter().find(|p| p.node == n) {
+                    at = p.rect.x;
+                }
+            }
+            s.remove(n);
+            let mut furthest = at;
+            for _ in 0..400 {
+                t += dt;
+                let out = s.frame_at(t);
+                if let Some(p) = out.changed.iter().find(|p| p.node == n) {
+                    furthest = if enters_from_positive { furthest.max(p.rect.x) } else { furthest.min(p.rect.x) };
+                }
+                if out.exited.contains(&n) {
+                    break;
+                }
+            }
+            if enters_from_positive {
+                assert!(
+                    furthest <= at + 1.0,
+                    "{label} removed after {frames} frames at x={at:.2} shot backward to {furthest:.2}"
+                );
+            } else {
+                assert!(
+                    furthest >= at - 1.0,
+                    "{label} removed after {frames} frames at x={at:.2} shot backward to {furthest:.2}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn velocity_scale_preserves_symmetric_and_bounds_asymmetric_pairs() {
+    let mut ins = FX_ID;
+    ins[4] = 1.0;
+    // Symmetric transition keeps velocity unchanged.
+    assert_eq!(spatial_velocity_scale(&ins, &FX_ID, &ins, &FX_ID, true), 1.0);
+    // Asymmetric push at p = 0.05: d_old = -1, d_new = +39 -> -1/39.
+    let mut rem = FX_ID;
+    rem[4] = -1.0;
+    let mut at1 = FX_ID;
+    at1[4] = 38.0;
+    let s = spatial_velocity_scale(&ins, &FX_ID, &rem, &at1, true);
+    assert!((s - (-1.0 / 39.0)).abs() < 1e-6, "got {s}");
+    // Orthogonal exit starts from rest instead of injecting velocity on the new axis.
+    let mut ortho_rem = FX_ID;
+    ortho_rem[5] = 1.0;
+    let mut ortho_at1 = FX_ID;
+    ortho_at1[4] = 19.0;
+    ortho_at1[5] = -19.0;
+    assert_eq!(spatial_velocity_scale(&ins, &FX_ID, &ortho_rem, &ortho_at1, true), 0.0);
+}
+
+#[test]
+fn revive_near_exit_start_keeps_identity_lanes_and_velocity() {
+    let fade = Transition::default();
+    let ins = fade.insertion.kit_rules(false);
+    let rem = fade.removal.kit_rules(true);
+    for p in [0.999_f32, 0.9995, 0.9999, 1.0, 1.01] {
+        let (mut state, mut generation) = (Presence::LANDED, 0);
+        step(
+            &mut state,
+            &mut generation,
+            Event::Exit { p: 1.0, p_fx: 1.0, rem, exit: Anim::INSTANT, fx_exit: None },
+        );
+        let acts = step(
+            &mut state,
+            &mut generation,
+            Event::Revive { p, p_fx: p, ins, entrance: Anim::INSTANT, fx_entrance: None },
+        );
+        let (at0, at1) = state.pair();
+        assert_eq!(*at1, FX_ID, "p={p}: at1 must remain identity");
+        for k in SPATIAL_LANES {
+            assert_eq!(at0[k], FX_ID[k], "p={p}: spatial lane {k} drifted from identity");
+        }
+        let vel_scale = acts.into_iter().find_map(|a| match a {
+            Act::RunScaled { vel_scale, .. } => Some(vel_scale),
+            _ => None,
+        });
+        if p <= 1.0 {
+            assert_eq!(vel_scale, Some(1.0), "p={p}: plain fade must keep inherited velocity");
+        }
+    }
+
+    // Split effects curve where opacity is still resting at 1.0 near the start of exit.
+    let slide = Transition::move_edge(Edge::Leading).fade_last(0.01);
+    let (mut state, mut generation) = (Presence::LANDED, 0);
+    step(
+        &mut state,
+        &mut generation,
+        Event::Exit {
+            p: 1.0,
+            p_fx: 1.0,
+            rem: slide.removal.kit_rules(true),
+            exit: Anim::INSTANT,
+            fx_exit: Some(Anim::INSTANT),
+        },
+    );
+    step(
+        &mut state,
+        &mut generation,
+        Event::Revive {
+            p: 0.9995,
+            p_fx: 0.9995,
+            ins: slide.insertion.kit_rules(false),
+            entrance: Anim::INSTANT,
+            fx_entrance: Some(Anim::INSTANT),
+        },
+    );
+    let at0 = state.pair().0;
+    assert_eq!(at0[0], 1.0, "opaque exit revived near start must not invent a fade");
+    assert_eq!(at0[1], 1.0, "non-scaling exit revived near start must keep unit scale");
+    assert_eq!(at0[8], 1.0, "non-drawing exit revived near start must keep unit draw");
+
+    // Scaling exit revived inside the `1e-3` floor stays bounded between its endpoint and 1.0.
+    let scaled = Transition::scale(0.9);
+    let (mut state, mut generation) = (Presence::LANDED, 0);
+    step(
+        &mut state,
+        &mut generation,
+        Event::Exit {
+            p: 1.0,
+            p_fx: 1.0,
+            rem: scaled.removal.kit_rules(true),
+            exit: Anim::INSTANT,
+            fx_exit: None,
+        },
+    );
+    step(
+        &mut state,
+        &mut generation,
+        Event::Revive {
+            p: 0.9995,
+            p_fx: 0.9995,
+            ins: scaled.insertion.kit_rules(false),
+            entrance: Anim::INSTANT,
+            fx_entrance: None,
+        },
+    );
+    let scale_at0 = state.pair().0[1];
+    assert!((0.9..=1.0).contains(&scale_at0), "expected bounded scale, got {scale_at0}");
+    assert!((scale_at0 - 0.95).abs() < 1e-4, "expected ~0.95, got {scale_at0}");
+}

@@ -17,6 +17,8 @@ enum KeyDownPhase {
     #[default]
     Idle,
     Active,
+    /// `setMarkedText:` cleared an active `Preedit` during this `keyDown:`.
+    ClearedMarked,
     Committed,
 }
 
@@ -43,6 +45,14 @@ pub(crate) enum InsertTextAction {
     CommitMarked,
     CommitDirect,
     None,
+}
+
+/// Decision returned by [`MacosIme::unmark_text`].
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum UnmarkTextAction {
+    None,
+    ClearOnly,
+    Commit,
 }
 
 /// Lifecycle state of `RuneView`'s lazy `NSTextInputContext`.
@@ -97,6 +107,21 @@ impl LazyInputContext {
             InputContextAction::None
         }
     }
+
+    /// Returns [`InputContextAction::Activate`] when the view becomes the active first responder
+    /// of a key window while IME is already allowed (for example, when `set_ime_allowed(true)`
+    /// ran before the window became key or before `RuneView` became first responder).
+    pub(crate) fn on_responder_activated(
+        &self,
+        ime_allowed: bool,
+        is_key_window: bool,
+    ) -> InputContextAction {
+        if ime_allowed && is_key_window {
+            InputContextAction::Activate
+        } else {
+            InputContextAction::None
+        }
+    }
 }
 
 /// Saved per-`keyDown:` fields restored when a (possibly nested) `keyDown:` finishes or unwinds.
@@ -106,6 +131,39 @@ pub(crate) struct KeyDownFrame {
     prev_phase: KeyDownPhase,
     prev_forward: bool,
     prev_saw_callback: bool,
+}
+
+impl KeyDownFrame {
+    pub(crate) fn old_state(&self) -> ImeState {
+        self.old_state
+    }
+}
+
+/// Whether a `keyDown:` is an Option dead-key candidate whose initial `setMarkedText:` preedit
+/// should be held and paired with a `Key::Dead` press so key handlers get first refusal.
+pub(crate) fn should_defer_option_dead_key(
+    was_composing: bool,
+    is_repeat: bool,
+    alt: bool,
+    ctrl: bool,
+    cmd: bool,
+    option_as_alt: bool,
+    chars: Option<&str>,
+) -> bool {
+    !was_composing
+        && !is_repeat
+        && alt
+        && !ctrl
+        && !cmd
+        && !option_as_alt
+        && chars.is_none_or(str::is_empty)
+}
+
+/// Returns the single non-control accent scalar of a dead-key preedit string, if any.
+pub(crate) fn single_dead_key_accent(preedit: &str) -> Option<char> {
+    let mut chars = preedit.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && !ch.is_control()).then_some(ch)
 }
 
 /// Explicit macOS `NSTextInputClient` / `keyDown:` IME state machine.
@@ -206,18 +264,42 @@ impl MacosIme {
         if has_marked_text {
             self.state = ImeState::Preedit;
             self.forward_key_to_app = false;
+            if self.key_down_phase == KeyDownPhase::ClearedMarked {
+                self.key_down_phase = KeyDownPhase::Active;
+            }
         } else {
+            if self.state == ImeState::Preedit && self.key_down_phase != KeyDownPhase::Idle {
+                self.key_down_phase = KeyDownPhase::ClearedMarked;
+            }
             self.state = ImeState::Ground;
         }
         emit_enabled
     }
 
-    pub(crate) fn unmark_text(&mut self) -> bool {
+    pub(crate) fn discard_marked_text(&mut self) {
         if self.is_enabled() {
             self.state = ImeState::Ground;
-            true
+        }
+    }
+
+    pub(crate) fn unmark_text(&mut self, text: &str) -> UnmarkTextAction {
+        if !self.is_enabled() {
+            return UnmarkTextAction::None;
+        }
+        if !text.is_empty() && is_text_insertion(text) {
+            if self.key_down_phase == KeyDownPhase::Idle {
+                self.state = ImeState::Ground;
+            } else {
+                self.state = ImeState::Committed;
+                self.key_down_phase = KeyDownPhase::Committed;
+            }
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
+            }
+            UnmarkTextAction::Commit
         } else {
-            false
+            self.state = ImeState::Ground;
+            UnmarkTextAction::ClearOnly
         }
     }
 
@@ -238,12 +320,16 @@ impl MacosIme {
             return InsertTextAction::CommitMarked;
         }
 
-        if self.key_down_phase == KeyDownPhase::Idle
-            && !has_marked_text
+        if !has_marked_text
             && !text.is_empty()
             && insertable
+            && (self.key_down_phase == KeyDownPhase::Idle
+                || (self.key_down_phase == KeyDownPhase::ClearedMarked && self.is_enabled()))
         {
-            if self.state == ImeState::Committed {
+            if self.key_down_phase == KeyDownPhase::ClearedMarked {
+                self.state = ImeState::Committed;
+                self.key_down_phase = KeyDownPhase::Committed;
+            } else if self.state == ImeState::Committed {
                 self.state = ImeState::Ground;
             }
             if self.mouse_down_phase == MouseDownPhase::Active {
@@ -252,7 +338,7 @@ impl MacosIme {
             return InsertTextAction::CommitDirect;
         }
 
-        if self.key_down_phase == KeyDownPhase::Active {
+        if matches!(self.key_down_phase, KeyDownPhase::Active | KeyDownPhase::ClearedMarked) {
             self.saw_insert_or_command = true;
         } else if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
             self.forward_key_to_app = true;
@@ -279,7 +365,8 @@ impl MacosIme {
     }
 
     pub(crate) fn finish_key_down(&mut self, frame: KeyDownFrame, handled_by_ime: bool) -> bool {
-        let committed_in_key_down = self.key_down_phase == KeyDownPhase::Committed;
+        let committed_in_key_down =
+            matches!(self.key_down_phase, KeyDownPhase::Committed | KeyDownPhase::ClearedMarked);
         let forward = self.forward_key_to_app;
         let saw_callback = self.saw_insert_or_command;
         self.restore_key_down(frame);

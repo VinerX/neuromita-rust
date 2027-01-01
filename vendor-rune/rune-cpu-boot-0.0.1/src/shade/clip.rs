@@ -98,16 +98,38 @@ impl Clip {
         let mut fades = [[0; 4]; 4];
         let mut len = 0u8;
         let mut cur = sid;
+        let mut fold_plain =
+            clip.plain && sn0.opacity == 1.0 && clip.rect.iter().all(|v| !v.is_nan());
         while (len as usize) < 4 {
             let sn = crate::spatial_node_at(nodes, cur);
             clips[len as usize] = sn.clip;
             fades[len as usize] = sn.fade;
+            if fold_plain
+                && (sn.fade != [0; 4]
+                    || !sn.clip.iter().all(|&v| v.is_finite() && v == v.floor()))
+            {
+                fold_plain = false;
+            }
             len += 1;
             let parent = ((sn.meta >> 8) & 0xFF) as u16;
             if parent == 0 {
                 break;
             }
             cur = parent;
+        }
+        if fold_plain {
+            // Unfaded whole-pixel spatial clips evaluate to 0 or 1 at every pixel centre
+            // (`x + 0.5, y + 0.5`), so intersecting them into a plain clip stays exact while
+            // keeping span fast paths enabled.
+            for c in &clips[..usize::from(len)] {
+                clip.rect = [
+                    clip.rect[0].max(c[0]),
+                    clip.rect[1].max(c[1]),
+                    clip.rect[2].min(c[2]),
+                    clip.rect[3].min(c[3]),
+                ];
+            }
+            return clip;
         }
         clip.spatial = Some(SpatialMask {
             clips,
@@ -147,6 +169,32 @@ impl Clip {
     #[inline]
     pub(crate) const fn has_spatial(&self) -> bool {
         self.spatial.is_some()
+    }
+
+    /// Number of spatial mask factors and the cumulative node opacity, or `None` when no
+    /// spatial mask is attached.
+    #[inline]
+    pub(crate) fn spatial_len_opacity(&self) -> Option<(usize, f32)> {
+        let sp = self.spatial.as_ref()?;
+        Some((usize::from(sp.len), sp.opacity))
+    }
+
+    /// Spatial mask factor `k` decoded as a local clip; the caller checks `k < len` via
+    /// `spatial_len_opacity`.
+    #[inline]
+    pub(crate) fn spatial_factor(&self, k: usize) -> Clip {
+        let sp = self.spatial.as_ref().expect("spatial factor index checked by caller");
+        Self::from_raw(sp.clips[k], sp.fades[k], sp.stops)
+    }
+
+    /// Whether the local clip or any spatial mask factor has rounded clip radii.
+    #[inline]
+    pub(crate) fn has_any_radii(&self) -> bool {
+        self.radii.is_some()
+            || self
+                .spatial
+                .as_ref()
+                .is_some_and(|sp| (0..usize::from(sp.len)).any(|k| sp.fades[k][3] != 0))
     }
 
     #[inline]
@@ -291,17 +339,44 @@ impl Clip {
 
     /// Constant vertical clip alpha on scanline `y` (`top * bottom`), bit-identical to
     /// `self.alpha([px, y])` for every `px` where the left/right edges and any rounded corners
-    /// evaluate to `1.0`.
+    /// evaluate to `1.0`, including any attached spatial node mask chain and opacity.
     #[inline]
     pub(crate) fn vertical_alpha(&self, y: f32) -> f32 {
         let c = self.rect;
         if !(c[2] > c[0] && c[3] > c[1]) {
             return 0.0;
         }
-        if self.plain {
-            return clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5);
+        let a = if self.plain {
+            clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5)
+        } else {
+            self.edge_alpha(1, y - c[1]) * self.edge_alpha(3, c[3] - y)
+        };
+        let Some(sp) = self.spatial else { return a; };
+        if a <= 0.0 {
+            return 0.0;
         }
-        self.edge_alpha(1, y - c[1]) * self.edge_alpha(3, c[3] - y)
+        let mut sa = sp.opacity;
+        if sa <= 0.0 || sa.is_nan() {
+            return 0.0;
+        }
+        for k in 0..usize::from(sp.len) {
+            let f = sp.fades[k];
+            let factor = if f != [0; 4] {
+                Self::from_raw(sp.clips[k], f, sp.stops).vertical_alpha(y)
+            } else {
+                let c = sp.clips[k];
+                if c[2] > c[0] && c[3] > c[1] {
+                    clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5)
+                } else {
+                    return 0.0;
+                }
+            };
+            sa *= factor;
+            if sa <= 0.0 || sa.is_nan() {
+                return 0.0;
+            }
+        }
+        a * sa
     }
 
     /// How far in from each edge (`[left, top, right, bottom]`) the clip is whole: a hard edge

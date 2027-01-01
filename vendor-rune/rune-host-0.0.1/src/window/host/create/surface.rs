@@ -16,7 +16,9 @@ impl Host {
     /// strikes, evicts `gpu_pool` when unshared or lost, invalidates text and image GPU residency
     /// for lazy re-upload on restore, and triggers `maybe_trim_heap()`.
     #[doc(hidden)] pub fn release_live_gpu(&mut self) {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
+        self.reset_hidden_surface();
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
             // The old surface goes before the device that made it and before any replacement: a
@@ -60,7 +62,7 @@ impl Host {
                 w.native.dxgi_present.reset();
             }
             #[cfg(target_os = "macos")]
-            w.native.slot_wake.detach_surface(w.surface.as_ref());
+            { w.native.slot_wake.detach_surface(w.surface.as_ref()); w.native.present = None; }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if let Some(wp) = w.native.wayland_present.as_mut() {
                 wp.reset();
@@ -135,7 +137,12 @@ impl Host {
 
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        if let Some(err) = crate::render::surface_setup::windows_unavailable_backend_error() {
+            return Err(ReattachError::other(err.message));
+        }
         if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));
         }
@@ -250,7 +257,7 @@ impl Host {
         let wide_color_depth = self.wide_color_depth;
         let vsync = self.vsync;
         let present_mode = self.present_mode;
-        let retain_large_damage = self.retain_large_damage;
+        let (retain_large_damage, layer_cache_budget) = (self.retain_large_damage, self.layer_cache_budget);
         let prewarm_effects = self.prewarm_effects;
         let prewarm_shaders = self.prewarm_shaders.clone();
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
@@ -265,15 +272,19 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, layer_cache_budget, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let mut wl_color = None;
             let (config, launch_drawables) = configure_surface(
                 gpu, surface, size, &params, "the GPU adapter can't present to this window",
                 |config, translucent| {
                     #[cfg(target_os = "macos")]
                     let launch_drawables = LaunchDrawables::cap(config);
                     set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                    { wl_color = crate::window::surface::wayland_color::prepare_surface_color(&window, surface, &gpu.adapter, config); }
                     #[cfg(target_os = "macos")]
                     return Ok(launch_drawables);
                     #[cfg(not(target_os = "macos"))]
@@ -282,6 +293,8 @@ impl Host {
                 || "the new GPU surface refused its configuration".to_owned(),
             )?;
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            crate::window::surface::wayland_color::finish_surface_color(&window, wl_color);
             Ok((config, launch_drawables, renderer))
         };
         #[cfg(target_os = "macos")]
@@ -448,6 +461,8 @@ impl Host {
             w.native.metal_alpha.reset();
             w.note_surface_configured();
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        Self::reset_wayland_under_alpha_on(w, transparent);
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
         let device_key = gpu.device_key().as_u64();
@@ -536,7 +551,15 @@ impl Host {
     /// window, a device and a surface. False when there is nothing to draw with this frame.
     #[doc(hidden)] pub fn replace_lost_surface(&mut self) -> bool {
         if let Some(mode) = self.minimized_gpu.released_mode() {
-            return self.restore_minimized_gpu(mode);
+            self.revoke_stall_present(); return self.restore_minimized_gpu(mode);
+        }
+        #[cfg(target_os = "macos")]
+        if self.hidden_surface.is_detached() {
+            self.revoke_stall_present(); match self.restore_hidden_surface_for_frame() {
+                super::super::hidden_surface::RestoreOutcome::Restored => return true,
+                super::super::hidden_surface::RestoreOutcome::Deferred => return false,
+                super::super::hidden_surface::RestoreOutcome::FallbackToRecovery => {}
+            }
         }
         let lost = self.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
         #[cfg(target_os = "windows")]
@@ -559,7 +582,7 @@ impl Host {
                 return false;
             }
             crate::window::host::gpu_loss::LostSurfaceAction::RecreateSurfaceSameDevice
-            | crate::window::host::gpu_loss::LostSurfaceAction::Recover => {}
+            | crate::window::host::gpu_loss::LostSurfaceAction::Recover => self.revoke_stall_present(),
         }
         let (minimized, inner_size) = match self.win.as_ref() {
             Some(w) => {

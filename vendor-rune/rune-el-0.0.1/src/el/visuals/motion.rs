@@ -33,6 +33,18 @@ impl El {
         self
     }
 
+    /// The curve this element's text or icon colour changes on, overriding the default
+    /// halved-duration (100 ms floor) colour spring without affecting other elements or
+    /// properties in the same commit.
+    ///
+    /// Accepts a [`Spring`], a timed [`Curve`] (for example `Curve::tween(0.14, Easing::EASE)`),
+    /// or an [`Anim`], and runs at its full duration. Under Reduce Motion, colour-fade reduction
+    /// still applies; instant transactions land at once.
+    pub fn text_color_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().text_color_motion = Some(Box::new(anim.into()));
+        self
+    }
+
     /// Scale this element and its entire subtree independently along X and Y by `(sx, sy)` about
     /// its [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
     ///
@@ -45,7 +57,8 @@ impl El {
     ///
     /// Multiplies with [`Self::scale`] and composes in CSS order
     /// (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about [`Self::origin`].
-    /// Non-finite components default to `1.0`.
+    /// Non-finite components default to `1.0`. Non-uniform and negative scales require the
+    /// default-on `layer-effects` feature on `rune` (otherwise drawn untransformed, warning once).
     pub fn scale_xy(mut self, sx: f32, sy: f32) -> Self {
         let clean = |v: f32| if v.is_finite() { if v == 0.0 { 0.0 } else { v } } else { 1.0 };
         let next = [clean(sx), clean(sy)];
@@ -72,7 +85,8 @@ impl El {
     /// `tan(ax) * tan(ay) == 1.0`) collapse cleanly to an empty, non-hittable rect.
     ///
     /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn skew_xy(mut self, ax: f32, ay: f32) -> Self {
         let clean = |rad: f32| {
             if rad.is_finite() && rad.abs() < std::f32::consts::FRAC_PI_2 {
@@ -106,7 +120,8 @@ impl El {
     /// collapse the subtree cleanly to an empty, non-hittable rect without `NaN` or panics.
     ///
     /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn transform_matrix(mut self, matrix: [f32; 6]) -> Self {
         let next = if matrix.iter().all(|v| v.is_finite()) {
             let clean = matrix.map(|v| if v == 0.0 { 0.0 } else { v });
@@ -140,6 +155,10 @@ impl El {
     /// [`Self::system_material`] backdrop views and any external child view (such as a platform
     /// web view) positioned from the reported rect—stay upright. Hit testing follows the turned
     /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
+    ///
+    /// Offscreen-layer rotation (anything other than a pure vector [`Shape`] or plain solid-box
+    /// leaf) requires the default-on `layer-effects` feature on `rune`; under
+    /// `default-features = false` without it, the subtree draws upright with a one-time warning.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
         if r != 0.0 {
@@ -174,7 +193,8 @@ impl El {
     /// A change springs on the element's layout spring (or [`Self::rotate_y_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
     /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_y`]. Non-finite
-    /// values and `-0.0` normalize to `0.0`.
+    /// values and `-0.0` normalize to `0.0`. Requires the default-on `layer-effects` feature on
+    /// `rune` (otherwise drawn untransformed with a one-time warning).
     pub fn rotate_y(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
         if r != 0.0 {
@@ -207,7 +227,8 @@ impl El {
     /// A change springs on the element's layout spring (or [`Self::rotate_x_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
     /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_x`]. Non-finite
-    /// values and `-0.0` normalize to `0.0`.
+    /// values and `-0.0` normalize to `0.0`. Requires the default-on `layer-effects` feature on
+    /// `rune` (otherwise drawn untransformed with a one-time warning).
     pub fn rotate_x(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
         if r != 0.0 {
@@ -235,7 +256,8 @@ impl El {
     /// normalized safely in `f64`; a zero-length axis, zero angle, or any non-finite input is a
     /// no-op with zero cold allocation. Composes in order
     /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn rotate_3d(mut self, x: f32, y: f32, z: f32, radians: f32) -> Self {
         let next = if x.is_finite() && y.is_finite() && z.is_finite() && radians.is_finite() && radians != 0.0 {
             let (ax, ay, az) = (f64::from(x), f64::from(y), f64::from(z));
@@ -279,7 +301,8 @@ impl El {
     ///
     /// Composes in order
     /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn transform_4x4(mut self, m: [f32; 16]) -> Self {
         const IDENTITY_4X4: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0,
@@ -307,8 +330,8 @@ impl El {
 
     /// Set the perspective viewing distance in logical points for [`Self::rotate_y`],
     /// [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::live_rotate_y`],
-    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at its
-    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at
+    /// [`Self::perspective_origin`] (or [`Self::origin`], default centre `(0.5, 0.5)`, when unset).
     ///
     /// Smaller positive values strengthen foreshortening; larger values approach orthographic
     /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
@@ -325,6 +348,27 @@ impl El {
         }
         if d != 0.0 || self.vis.cold.perspective != 0.0 {
             self.vis.cold_mut().perspective = d;
+        }
+        self
+    }
+
+    /// Set the vanishing point (eye position) for [`Self::perspective`] and 3D transforms
+    /// ([`Self::rotate_y`], [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`],
+    /// [`Self::live_rotate_y`], [`Self::live_rotate_x`]), in units of this element's own size
+    /// like [`Self::origin`] (matching CSS `perspective-origin`).
+    ///
+    /// Moves only the camera's vanishing point while [`Self::origin`] stays the rotation hinge.
+    /// Unset (or reset with any non-finite coordinate), it follows [`Self::origin`]. Values
+    /// outside `0..1` place the vanishing point outside the element. Has zero overhead (no
+    /// isolated layer) when the element has no active 3D transform.
+    pub fn perspective_origin(mut self, x: f32, y: f32) -> Self {
+        let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
+        if x.is_finite() && y.is_finite() {
+            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_effect_warm();
+            self.vis.cold_mut().perspective_origin = Some([clean(x), clean(y)]);
+        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|e| e.perspective_origin.is_some()) {
+            extra.perspective_origin = None;
         }
         self
     }

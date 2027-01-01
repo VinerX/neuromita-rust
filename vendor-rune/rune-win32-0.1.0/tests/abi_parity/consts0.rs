@@ -185,7 +185,9 @@ fn consts0() {
     check_val!(Win32::Security::Cryptography::CERT_TRUST_IS_NOT_TIME_VALID);
     check_val!(Win32::Security::Cryptography::CERT_TRUST_IS_OFFLINE_REVOCATION);
     check_val!(Win32::Security::Cryptography::CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
+    check_val!(Win32::Security::Cryptography::CMSG_CTRL_VERIFY_SIGNATURE);
     check_val!(Win32::Security::Cryptography::CMSG_SIGNER_CERT_INFO_PARAM);
+    check_val!(Win32::Security::Cryptography::USAGE_MATCH_TYPE_AND);
     check_guid!(Win32::Security::WinTrust::WINTRUST_ACTION_GENERIC_VERIFY_V2);
     check_val!(Win32::Security::WinTrust::WTD_CACHE_ONLY_URL_RETRIEVAL);
     check_val!(Win32::Security::WinTrust::WTD_CHOICE_FILE);
@@ -225,10 +227,14 @@ fn consts0() {
     check_val!(Win32::System::Com::COINIT_MULTITHREADED);
     check_val!(Win32::System::Com::DATADIR_GET);
     check_val!(Win32::System::Com::DVASPECT_CONTENT);
+    check_val!(Win32::System::Com::STGC_DEFAULT);
+    check_val!(Win32::System::Com::STGM_FAILIFTHERE);
     check_val!(Win32::System::Com::STGM_READ);
     check_val!(Win32::System::Com::STGM_READWRITE);
     check_val!(Win32::System::Com::STGM_SHARE_DENY_WRITE);
+    check_val!(Win32::System::Com::STGM_SHARE_EXCLUSIVE);
     check_val!(Win32::System::Com::TYMED_HGLOBAL);
+    check_val!(Win32::System::Com::TYMED_ISTORAGE);
     check_val!(Win32::System::Com::TYMED_ISTREAM);
     check_val!(Win32::System::Diagnostics::Debug::FORMAT_MESSAGE_FROM_SYSTEM);
     check_val!(Win32::System::Diagnostics::Debug::FORMAT_MESSAGE_IGNORE_INSERTS);
@@ -310,6 +316,7 @@ fn consts0() {
     check_val!(Win32::System::Variant::VT_UI8);
     check_val!(Win32::System::Variant::VT_UNKNOWN);
     check_val!(Win32::System::Variant::VT_VECTOR);
+    check_val!(Win32::UI::Accessibility::AnnotationType_Highlighted);
     check_val!(Win32::UI::Accessibility::AnnotationType_SpellingError);
     check_val!(Win32::UI::Accessibility::Assertive);
     check_val!(Win32::UI::Accessibility::AutomationIdentifierType_Property);
@@ -505,7 +512,9 @@ fn consts0() {
     check_ptr_mut!(Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     check_val!(Win32::UI::HiDpi::MDT_EFFECTIVE_DPI);
     check_val!(Win32::UI::HiDpi::PROCESS_PER_MONITOR_DPI_AWARE);
+    check_val!(Win32::UI::Input::MOUSE_ATTRIBUTES_CHANGED);
     check_val!(Win32::UI::Input::MOUSE_MOVE_ABSOLUTE);
+    check_val!(Win32::UI::Input::MOUSE_VIRTUAL_DESKTOP);
     check_val!(Win32::UI::Input::RID_INPUT);
     check_val!(Win32::UI::Input::RIDEV_DEVNOTIFY);
     check_val!(Win32::UI::Input::RIDEV_INPUTSINK);
@@ -527,10 +536,13 @@ fn consts0() {
     check_val!(Win32::UI::Input::Ime::GCS_RESULTSTR);
     check_val!(Win32::UI::Input::Ime::IACE_CHILDREN);
     check_val!(Win32::UI::Input::Ime::IACE_DEFAULT);
+    check_val!(Win32::UI::Input::Ime::IME_CMODE_ALPHANUMERIC);
+    check_val!(Win32::UI::Input::Ime::IME_CMODE_NATIVE);
     check_val!(Win32::UI::Input::Ime::IMN_CHANGECANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_CLOSECANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_OPENCANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_SETCANDIDATEPOS);
+    check_val!(Win32::UI::Input::Ime::IMN_SETCONVERSIONMODE);
     check_val!(Win32::UI::Input::Ime::IMN_SETOPENSTATUS);
     check_val!(Win32::UI::Input::Ime::IMR_CONFIRMRECONVERTSTRING);
     check_val!(Win32::UI::Input::Ime::IMR_DOCUMENTFEED);

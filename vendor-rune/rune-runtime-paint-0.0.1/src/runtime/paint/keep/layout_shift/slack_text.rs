@@ -60,6 +60,7 @@ use crate::runtime::paint::PaintSlotExt;
         || n.vis_flags.raise()
         || n.vis_flags.hover_group()
         || n.focus.get().is_some()
+        || n.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.hit_slop != [0.0; 4])
         || !n.in_flow()
         || n.vis.fill.a != 0.0
         || n.vis.border_width() > 0.0
@@ -94,6 +95,7 @@ use crate::runtime::paint::PaintSlotExt;
             || tc.text_columns.is_active()
             || tc.text_indent < 0.0
             || tc.trailing_last_line.is_some()
+            || tc.ellipsis_el.is_some()
             || tc.positioned.is_some()
             || !tc.inline_boxes.is_empty()
             || !tc.inline_anchors.is_empty()

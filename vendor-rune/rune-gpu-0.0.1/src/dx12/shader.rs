@@ -85,6 +85,7 @@ pub struct Dx12WgslCompilerHooks {
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
+        paired_vertex: Option<(&str, &str)>,
     ) -> Result<Vec<u8>, String>,
 }
 
@@ -112,10 +113,18 @@ pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
 }
 
 #[cfg(feature = "wgsl-compiler")]
+static BRIDGE_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "wgsl-compiler")]
 #[cold]
 #[inline(never)]
 pub(crate) fn install_hook_bridge() -> bool {
-    register_wgsl_compiler(Dx12WgslCompilerHooks { compile: compile_dx12_via_hooks })
+    let installed =
+        register_wgsl_compiler(Dx12WgslCompilerHooks { compile: compile_dx12_via_hooks });
+    if installed {
+        BRIDGE_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    installed
 }
 
 #[cfg(feature = "wgsl-compiler")]
@@ -125,6 +134,31 @@ fn compile_dx12_via_hooks(
     stage: ShaderStageKind,
     bindings: &RootSignatureBindings,
     constants: &[(&str, f64)],
+    paired_vertex: Option<(&str, &str)>,
+) -> Result<Vec<u8>, String> {
+    compile_dx12_via_hooks_with(
+        source,
+        entry_point,
+        stage,
+        bindings,
+        constants,
+        paired_vertex,
+        &crate::Dx12Compiler::Auto,
+        false,
+    )
+}
+
+#[cfg(feature = "wgsl-compiler")]
+#[allow(clippy::too_many_arguments)]
+fn compile_dx12_via_hooks_with(
+    source: &str,
+    entry_point: &str,
+    stage: ShaderStageKind,
+    bindings: &RootSignatureBindings,
+    constants: &[(&str, f64)],
+    paired_vertex: Option<(&str, &str)>,
+    shader_compiler: &crate::Dx12Compiler,
+    is_software: bool,
 ) -> Result<Vec<u8>, String> {
     let table = crate::wgsl_hooks::get()
         .ok_or_else(|| ShaderError::NoWgslCompiler.to_string())?;
@@ -136,14 +170,17 @@ fn compile_dx12_via_hooks(
         immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
         special_constants_register: bindings.special_constants,
         constants,
+        paired_vertex,
     };
     let hlsl = (table.emit_hlsl)(&req)?;
-    let profile = match stage {
-        ShaderStageKind::Vertex => "vs_5_1",
-        ShaderStageKind::Fragment => "ps_5_1",
-        ShaderStageKind::Compute => "cs_5_1",
-    };
-    compile_hlsl_fxc(&hlsl.source, entry_point, profile).map_err(|e| e.to_string())
+    super::dxc::compile_hlsl_for_stage(
+        &hlsl.source,
+        entry_point,
+        stage,
+        shader_compiler,
+        is_software,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Backing shader payload inside a [`Dx12ShaderModule`].
@@ -245,13 +282,26 @@ impl Dx12ShaderModule {
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
+        shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         let precompiled = self.try_resolve_precompiled(entry_point, bindings, constants);
-        self.resolve_bytecode_with_precompiled(entry_point, stage, bindings, constants, precompiled)
+        self.resolve_bytecode_with_precompiled(
+            entry_point,
+            stage,
+            bindings,
+            constants,
+            precompiled,
+            None,
+            shader_compiler,
+            is_software,
+        )
     }
 
     /// Like [`Self::resolve_bytecode`], reusing caller-validated `precompiled` bytes when
     /// `Some` and compiling WGSL via [`wgsl_compiler`] when `None`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "wgsl-compiler"), allow(unused_variables))]
     pub(crate) fn resolve_bytecode_with_precompiled<'a>(
         &'a self,
         entry_point: &str,
@@ -259,6 +309,9 @@ impl Dx12ShaderModule {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
         precompiled: Option<&'a [u8]>,
+        paired_vertex: Option<(&str, &str)>,
+        shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
@@ -269,7 +322,24 @@ impl Dx12ShaderModule {
                     return Ok(std::borrow::Cow::Borrowed(bytes));
                 }
                 let hook = wgsl_compiler().ok_or(ShaderError::NoWgslCompiler)?;
-                let compiled = (hook.compile)(src, entry_point, stage, bindings, constants)
+                #[cfg(feature = "wgsl-compiler")]
+                let compiled = if BRIDGE_INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
+                    compile_dx12_via_hooks_with(
+                        src,
+                        entry_point,
+                        stage,
+                        bindings,
+                        constants,
+                        paired_vertex,
+                        shader_compiler,
+                        is_software,
+                    )
+                } else {
+                    (hook.compile)(src, entry_point, stage, bindings, constants, paired_vertex)
+                }
+                .map_err(ShaderError::CompileFailed)?;
+                #[cfg(not(feature = "wgsl-compiler"))]
+                let compiled = (hook.compile)(src, entry_point, stage, bindings, constants, paired_vertex)
                     .map_err(ShaderError::CompileFailed)?;
                 validate_dxbc_container(&compiled)?;
                 Ok(std::borrow::Cow::Owned(compiled))
@@ -288,6 +358,13 @@ pub(crate) enum Dx12ShaderRef<'a> {
 }
 
 impl<'a> Dx12ShaderRef<'a> {
+    pub(crate) fn wgsl_source(self) -> Option<&'a str> {
+        match self {
+            Self::Module(Dx12ShaderModule { binary: Dx12ShaderBinary::Wgsl(src), .. }) => Some(src.as_str()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn try_resolve_precompiled(
         self,
         entry_point: &str,
@@ -306,13 +383,23 @@ impl<'a> Dx12ShaderRef<'a> {
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
+        shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match self {
-            Self::Module(module) => module.resolve_bytecode(entry_point, stage, bindings, constants),
+            Self::Module(module) => module.resolve_bytecode(
+                entry_point,
+                stage,
+                bindings,
+                constants,
+                shader_compiler,
+                is_software,
+            ),
             Self::StaticDxbc(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_bytecode_with_precompiled(
         self,
         entry_point: &str,
@@ -320,6 +407,9 @@ impl<'a> Dx12ShaderRef<'a> {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
         precompiled: Option<&'a [u8]>,
+        paired_vertex: Option<(&str, &str)>,
+        shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match self {
             Self::Module(module) => module.resolve_bytecode_with_precompiled(
@@ -328,6 +418,9 @@ impl<'a> Dx12ShaderRef<'a> {
                 bindings,
                 constants,
                 precompiled,
+                paired_vertex,
+                shader_compiler,
+                is_software,
             ),
             Self::StaticDxbc(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
         }
@@ -336,6 +429,11 @@ impl<'a> Dx12ShaderRef<'a> {
 
 /// FourCC identifier for the DXBC resource-definition reflection chunk (`"RDEF"`).
 const RDEF_FOURCC: &[u8; 4] = b"RDEF";
+/// FourCC identifier for the DXC DXIL program chunk (`"DXIL"`).
+const DXIL_FOURCC: &[u8; 4] = b"DXIL";
+/// FourCC identifiers for legacy FXC DXBC shader bytecode chunks (`"SHDR"` SM 4, `"SHEX"` SM 5).
+const SHDR_FOURCC: &[u8; 4] = b"SHDR";
+const SHEX_FOURCC: &[u8; 4] = b"SHEX";
 const RDEF_MIN_LEN: usize = 28;
 const RDEF_BIND_STRIDE_SM50: usize = 32;
 const RDEF_BIND_STRIDE_SM51: usize = 40;
@@ -365,17 +463,11 @@ fn parse_sampler_index_group(name: &[u8]) -> Option<u32> {
     std::str::from_utf8(digits).ok()?.parse::<u32>().ok()
 }
 
-/// Returns `true` when `bytes`'s DXBC `RDEF` chunk (if present) agrees with `sampler_index_buffers`.
-///
-/// Built-in DXBC lookups are keyed only by WGSL hash and entry point, so a WGSL shader shared
-/// across distinct root signatures (for example Windfoil with group 0's sampler-index SRV at
-/// `(space 0, t4)` versus Classic at `(space 0, t3)`) can hit bytecode compiled for the wrong
-/// layout. Returns `false` on any mismatched sampler-index SRV, any other SRV overlapping a
-/// reserved sampler-index slot, or any malformed `RDEF`/container offset so
-/// [`Dx12ShaderModule::resolve_bytecode`] falls through to [`wgsl_compiler`].
-fn dxbc_matches_sampler_index_buffers(
-    bytes: &[u8],
-    sampler_index_buffers: &[(u32, (u32, u32))],
+/// Walks every `(fourcc, payload)` chunk in a `DXBC` container, returning `false` on any truncated
+/// or out-of-bounds header, offset, or chunk length.
+fn visit_dxbc_chunks<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(&'a [u8], &'a [u8]) -> std::ops::ControlFlow<()>,
 ) -> bool {
     if bytes.len() < DXBC_MIN_LEN || &bytes[..4] != DXBC_MAGIC {
         return false;
@@ -395,6 +487,9 @@ fn dxbc_matches_sampler_index_buffers(
         else {
             return false;
         };
+        if chunk_off < table_end {
+            return false;
+        }
         let Some(header_end) = chunk_off.checked_add(8) else {
             return false;
         };
@@ -412,11 +507,56 @@ fn dxbc_matches_sampler_index_buffers(
         let Some(payload) = bytes.get(header_end..chunk_end) else {
             return false;
         };
-        if fourcc == RDEF_FOURCC {
-            return rdef_matches_sampler_index_buffers(payload, sampler_index_buffers);
+        if visit(fourcc, payload).is_break() {
+            return true;
         }
     }
     true
+}
+
+/// Returns `true` when `bytes` is a well-framed `DXBC` container holding a non-empty `DXIL`
+/// program chunk and no legacy FXC `SHDR`/`SHEX` bytecode chunk.
+///
+/// Inspects the resolved bytecode rather than [`Dx12ShaderBinary`] so runtime WGSL compiled to
+/// DXIL via DXC or [`register_wgsl_compiler`] is recognized, while malformed or mixed containers
+/// fail closed (`false`) and keep `DX12_PSO_LOCK` serialization.
+#[must_use]
+pub(crate) fn is_dxil_container(bytes: &[u8]) -> bool {
+    let mut has_dxil = false;
+    let mut has_legacy_dxbc = false;
+    let valid = visit_dxbc_chunks(bytes, |fourcc, payload| {
+        if fourcc == DXIL_FOURCC && !payload.is_empty() {
+            has_dxil = true;
+        } else if fourcc == SHDR_FOURCC || fourcc == SHEX_FOURCC {
+            has_legacy_dxbc = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    valid && has_dxil && !has_legacy_dxbc
+}
+
+/// Returns `true` when `bytes`'s DXBC `RDEF` chunk (if present) agrees with `sampler_index_buffers`.
+///
+/// Built-in DXBC lookups are keyed only by WGSL hash and entry point, so a WGSL shader shared
+/// across distinct root signatures (for example Windfoil with group 0's sampler-index SRV at
+/// `(space 0, t4)` versus Classic at `(space 0, t3)`) can hit bytecode compiled for the wrong
+/// layout. Returns `false` on any mismatched sampler-index SRV, any other SRV overlapping a
+/// reserved sampler-index slot, or any malformed `RDEF`/container offset so
+/// [`Dx12ShaderModule::resolve_bytecode`] falls through to [`wgsl_compiler`].
+fn dxbc_matches_sampler_index_buffers(
+    bytes: &[u8],
+    sampler_index_buffers: &[(u32, (u32, u32))],
+) -> bool {
+    let mut matched = true;
+    let valid = visit_dxbc_chunks(bytes, |fourcc, payload| {
+        if fourcc == RDEF_FOURCC {
+            matched = rdef_matches_sampler_index_buffers(payload, sampler_index_buffers);
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    valid && matched
 }
 
 fn rdef_matches_sampler_index_buffers(
@@ -547,6 +687,28 @@ fn load_fxc_compile() -> Result<D3DCompileFn, ShaderError> {
     Ok(func)
 }
 
+/// `D3DCOMPILE_SKIP_OPTIMIZATION` from `d3dcompiler.h`.
+#[cfg_attr(not(feature = "wgsl-compiler"), allow(dead_code))]
+pub(crate) const D3DCOMPILE_SKIP_OPTIMIZATION: u32 = 1 << 2;
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL3` from `d3dcompiler.h`.
+pub(crate) const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+/// Selects FXC `Flags1` for runtime WGSL-to-DXBC compilation.
+///
+/// Software adapters (DX12 WARP) skip FXC's `-O3` optimization passes because `d3dcompiler_47.dll`
+/// spends minutes per compile optimizing large loop-heavy shaders (such as the Windfoil uber
+/// fragment shader, which WARP compiles at runtime to avoid the precompiled DXBC JIT overflow).
+/// Hardware DX12 adapters keep `D3DCOMPILE_OPTIMIZATION_LEVEL3`.
+#[cfg_attr(not(feature = "wgsl-compiler"), allow(dead_code))]
+#[inline]
+pub(crate) const fn fxc_compile_flags(is_software: bool) -> u32 {
+    if is_software {
+        D3DCOMPILE_SKIP_OPTIMIZATION
+    } else {
+        D3DCOMPILE_OPTIMIZATION_LEVEL3
+    }
+}
+
 /// Compiles HLSL source into DXBC bytecode via lazily loaded System32 `d3dcompiler_47.dll`.
 ///
 /// Only invoked when a caller explicitly requests HLSL compilation; precompiled `.dxbc` paths
@@ -556,6 +718,16 @@ pub fn compile_hlsl_fxc(
     entry_point: &str,
     target_profile: &str,
 ) -> Result<Vec<u8>, ShaderError> {
+    compile_hlsl_fxc_with_flags(hlsl, entry_point, target_profile, D3DCOMPILE_OPTIMIZATION_LEVEL3)
+}
+
+/// Like [`compile_hlsl_fxc`], passing explicit `D3DCOMPILE_*` `flags1` to `D3DCompile`.
+pub(crate) fn compile_hlsl_fxc_with_flags(
+    hlsl: &str,
+    entry_point: &str,
+    target_profile: &str,
+    flags1: u32,
+) -> Result<Vec<u8>, ShaderError> {
     let compile = load_fxc_compile()?;
     let entry_c = CString::new(entry_point)
         .map_err(|_| ShaderError::CompileFailed("entry point contains interior NUL".into()))?;
@@ -564,8 +736,6 @@ pub fn compile_hlsl_fxc(
 
     let mut code_raw: *mut c_void = ptr::null_mut();
     let mut err_raw: *mut c_void = ptr::null_mut();
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-    const D3DCOMPILE_OPT3: u32 = 1 << 15;
     // SAFETY: `hlsl` slice, NUL-terminated `entry_c` and `target_c`, and out pointers are valid
     // for the duration of the synchronous `D3DCompile` call.
     let hr = unsafe {
@@ -577,7 +747,7 @@ pub fn compile_hlsl_fxc(
             ptr::null(),
             entry_c.as_ptr().cast(),
             target_c.as_ptr().cast(),
-            D3DCOMPILE_OPT3,
+            flags1,
             0,
             &mut code_raw,
             &mut err_raw,
@@ -598,9 +768,7 @@ pub fn compile_hlsl_fxc(
             .as_ref()
             .map(|b| {
                 // SAFETY: `ID3DBlob` exposes a contiguous buffer of `GetBufferSize()` bytes.
-                let slice = unsafe {
-                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-                };
+                let slice = unsafe { crate::dx12::blob::blob_bytes(b) };
                 String::from_utf8_lossy(slice).trim().to_owned()
             })
             .filter(|s| !s.is_empty())
@@ -610,178 +778,11 @@ pub fn compile_hlsl_fxc(
     // SAFETY: `code_raw` is a non-null owned `ID3DBlob` returned by `D3DCompile`.
     let code_blob = unsafe { ID3DBlob::from_raw(code_raw) };
     // SAFETY: `code_blob` owns a contiguous buffer of `GetBufferSize()` bytes.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            code_blob.GetBufferPointer().cast::<u8>(),
-            code_blob.GetBufferSize(),
-        )
-    }
-    .to_vec();
+    let bytes = unsafe { crate::dx12::blob::blob_bytes(&code_blob) }.to_vec();
     validate_dxbc_container(&bytes)?;
     Ok(bytes)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_dxbc_with_rdef(
-        major: u8,
-        minor: u8,
-        entries: &[(&[u8], u32, u32, u32, u32)],
-    ) -> Vec<u8> {
-        let is_sm51 = major > 5 || (major == 5 && minor >= 1);
-        let stride = if is_sm51 { RDEF_BIND_STRIDE_SM51 } else { RDEF_BIND_STRIDE_SM50 };
-        let rb_off = RDEF_MIN_LEN;
-        let names_base = rb_off + entries.len() * stride;
-        let mut names = Vec::new();
-        let mut rdef = Vec::new();
-        rdef.extend_from_slice(&0u32.to_le_bytes()); // cb_count
-        rdef.extend_from_slice(&0u32.to_le_bytes()); // cb_off
-        rdef.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        rdef.extend_from_slice(&(rb_off as u32).to_le_bytes());
-        rdef.push(minor);
-        rdef.push(major);
-        rdef.extend_from_slice(&0xffffu16.to_le_bytes()); // pixel shader
-        rdef.extend_from_slice(&0u32.to_le_bytes()); // flags
-        rdef.extend_from_slice(&0u32.to_le_bytes()); // creator_off
-        for &(name, res_type, space, bind_point, bind_count) in entries {
-            let name_off = (names_base + names.len()) as u32;
-            names.extend_from_slice(name);
-            names.push(0);
-            rdef.extend_from_slice(&name_off.to_le_bytes());
-            rdef.extend_from_slice(&res_type.to_le_bytes());
-            rdef.extend_from_slice(&0u32.to_le_bytes()); // return_type
-            rdef.extend_from_slice(&1u32.to_le_bytes()); // dimension
-            rdef.extend_from_slice(&0u32.to_le_bytes()); // num_samples
-            rdef.extend_from_slice(&bind_point.to_le_bytes());
-            rdef.extend_from_slice(&bind_count.to_le_bytes());
-            rdef.extend_from_slice(&0u32.to_le_bytes()); // flags
-            if is_sm51 {
-                rdef.extend_from_slice(&space.to_le_bytes());
-                rdef.extend_from_slice(&0u32.to_le_bytes()); // id
-            }
-        }
-        rdef.extend_from_slice(&names);
-
-        let chunk_off = (DXBC_MIN_LEN + 4) as u32;
-        let total_len = (chunk_off as usize + 8 + rdef.len()) as u32;
-        let mut blob = Vec::with_capacity(total_len as usize);
-        blob.extend_from_slice(DXBC_MAGIC);
-        blob.extend_from_slice(&[0u8; 16]); // digest
-        blob.extend_from_slice(&1u32.to_le_bytes()); // version
-        blob.extend_from_slice(&total_len.to_le_bytes());
-        blob.extend_from_slice(&1u32.to_le_bytes()); // chunk_count
-        blob.extend_from_slice(&chunk_off.to_le_bytes());
-        blob.extend_from_slice(RDEF_FOURCC);
-        blob.extend_from_slice(&(rdef.len() as u32).to_le_bytes());
-        blob.extend_from_slice(&rdef);
-        blob
-    }
-
-    #[test]
-    fn rdef_guard_checks_sampler_index_buffers_and_srv_overlaps() {
-        let windfoil = make_dxbc_with_rdef(
-            5,
-            1,
-            &[
-                (b"images", D3D_SIT_TEXTURE, 0, 1, 1),
-                (b"nagaGroup0SamplerIndexArray", D3D_SIT_STRUCTURED, 0, 4, 1),
-            ],
-        );
-        assert!(dxbc_matches_sampler_index_buffers(&windfoil, &[(0, (0, 4))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&windfoil, &[(0, (0, 3))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&windfoil, &[(0, (1, 4))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&windfoil, &[]));
-
-        let wgsl_idx = make_dxbc_with_rdef(5, 1, &[(b"_SamplerIdx_1", D3D_SIT_STRUCTURED, 2, 6, 1)]);
-        assert!(dxbc_matches_sampler_index_buffers(&wgsl_idx, &[(0, (0, 3)), (1, (2, 6))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&wgsl_idx, &[(0, (0, 3)), (1, (2, 5))]));
-
-        // Regular SRV overlapping the sampler-index slot is rejected; CBV (type 0) is not.
-        let srv_overlap = make_dxbc_with_rdef(5, 1, &[(b"tex", D3D_SIT_TEXTURE, 0, 3, 1)]);
-        assert!(!dxbc_matches_sampler_index_buffers(&srv_overlap, &[(0, (0, 3))]));
-        let cbv_same_reg = make_dxbc_with_rdef(5, 1, &[(b"g", 0, 0, 3, 1)]);
-        assert!(dxbc_matches_sampler_index_buffers(&cbv_same_reg, &[(0, (0, 3))]));
-
-        // SM 5.0 (32-byte entries, implicit space 0) and malformed/empty containers.
-        let sm50 = make_dxbc_with_rdef(5, 0, &[(b"nagaGroup0SamplerIndexArray", D3D_SIT_STRUCTURED, 9, 3, 1)]);
-        assert!(dxbc_matches_sampler_index_buffers(&sm50, &[(0, (0, 3))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&sm50, &[(0, (0, 4))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&windfoil[..windfoil.len() - 4], &[(0, (0, 4))]));
-        assert!(!dxbc_matches_sampler_index_buffers(&windfoil[..16], &[]));
-
-        let mut no_rdef = vec![0u8; DXBC_MIN_LEN];
-        no_rdef[..4].copy_from_slice(DXBC_MAGIC);
-        assert!(dxbc_matches_sampler_index_buffers(&no_rdef, &[(0, (0, 3))]));
-
-        let dxbc_mod = Dx12ShaderModule::from_dxbc(None, &windfoil).unwrap();
-        let bindings = RootSignatureBindings { sampler_index_buffers: vec![(0, (0, 3))], ..Default::default() };
-        assert_eq!(dxbc_mod.try_resolve_precompiled("fs", &bindings, &[]), Some(windfoil.as_slice()));
-        let wgsl_mod = Dx12ShaderModule::from_wgsl(None, "");
-        assert!(matches!(
-            wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil)),
-            Ok(std::borrow::Cow::Borrowed(b)) if b == windfoil.as_slice(),
-        ));
-    }
-
-    #[test]
-    fn from_wgsl_cow_moves_owned_source_without_cloning() {
-        let owned = String::from("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }");
-        let ptr = owned.as_ptr();
-        let len = owned.len();
-        let module = Dx12ShaderModule::from_wgsl_cow(Some("owned"), std::borrow::Cow::Owned(owned));
-        assert_eq!(module.label.as_deref(), Some("owned"));
-        assert!(matches!(
-            module.binary,
-            Dx12ShaderBinary::Wgsl(ref src) if src.as_ptr() == ptr && src.len() == len
-        ));
-    }
-
-    #[test]
-    fn shader_ref_static_dxbc_borrows_without_cloning_and_preserves_public_layout() {
-        static VALID: [u8; DXBC_MIN_LEN] = {
-            let mut buf = [0u8; DXBC_MIN_LEN];
-            buf[0] = b'D';
-            buf[1] = b'X';
-            buf[2] = b'B';
-            buf[3] = b'C';
-            buf
-        };
-        assert!(validate_dxbc_container(&VALID).is_ok());
-        assert!(matches!(validate_dxbc_container(b"DXBC"), Err(ShaderError::InvalidBytecode(_))));
-        assert!(matches!(validate_dxbc_container(&[0u8; DXBC_MIN_LEN]), Err(ShaderError::InvalidBytecode(_))));
-
-        let bindings = RootSignatureBindings::default();
-        let static_ref = Dx12ShaderRef::StaticDxbc(&VALID);
-        let pre = static_ref.try_resolve_precompiled("vs", &bindings, &[]).expect("static pre");
-        assert_eq!(pre.as_ptr(), VALID.as_ptr());
-        assert_eq!(pre.len(), VALID.len());
-        assert!(matches!(
-            static_ref.resolve_bytecode("cs", ShaderStageKind::Compute, &bindings, &[]),
-            Ok(std::borrow::Cow::Borrowed(b)) if b.as_ptr() == VALID.as_ptr() && b.len() == VALID.len()
-        ));
-        assert!(matches!(
-            static_ref.resolve_bytecode_with_precompiled("vs", ShaderStageKind::Vertex, &bindings, &[], None),
-            Ok(std::borrow::Cow::Borrowed(b)) if b.as_ptr() == VALID.as_ptr() && b.len() == VALID.len()
-        ));
-
-        let owned = Dx12ShaderModule::from_dxbc(Some("owned"), &VALID).expect("owned dxbc");
-        assert!(matches!(
-            Dx12ShaderRef::Module(&owned).resolve_bytecode("vs", ShaderStageKind::Vertex, &bindings, &[]),
-            Ok(std::borrow::Cow::Borrowed(b)) if b == VALID
-        ));
-
-        // Public `Dx12ShaderModule` fields and exhaustive `Dx12ShaderBinary` variants stay unchanged.
-        let literal = Dx12ShaderModule {
-            label: Some(String::from("lit")),
-            binary: Dx12ShaderBinary::Dxbc(Vec::new()),
-        };
-        let label_ref: Option<&String> = literal.label.as_ref();
-        assert_eq!(label_ref.map(String::as_str), Some("lit"));
-        match literal.binary {
-            Dx12ShaderBinary::Dxbc(v) => assert!(v.is_empty()),
-            Dx12ShaderBinary::Dxil(_) | Dx12ShaderBinary::Wgsl(_) => panic!("unexpected variant"),
-        }
-    }
-}
+#[path = "shader_tests.rs"]
+mod tests;

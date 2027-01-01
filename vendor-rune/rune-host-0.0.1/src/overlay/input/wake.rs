@@ -30,8 +30,9 @@ impl OverlayCore {
         let cb = self.clipboard.receive_core(app.rt_mut());
         let cap = self.frame_capture.receive_core(app.rt_mut());
         let ow = app.rt_mut().take_open_with_results();
+        let ou = app.rt_mut().take_open_url_results();
         let trash = app.rt_mut().take_trash_answers();
-        if !cb && !cap && !sub && !ow && !trash { return; }
+        if !cb && !cap && !sub && !ow && !ou && !trash { return; }
         self.dirty = true;
         if self.frameless() { self.advance(app); }
     }
@@ -86,7 +87,7 @@ impl OverlayCore {
         self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(app)
     }
 
-    fn run_immediate_dispatch(&mut self, app: &mut dyn OverlayApp) -> bool {
+    pub(crate) fn run_immediate_dispatch(&mut self, app: &mut dyn OverlayApp) -> bool {
         if !app.rt().has_input_waiting() {
             return false;
         }
@@ -111,6 +112,7 @@ impl OverlayCore {
         if closed {
             return true;
         }
+        self.begin_drag_out(app.rt_mut());
         self.open_popup(app);
         self.open_file_dialog(app);
         let live = self.presence.shown() && !self.presence.occluded();
@@ -166,6 +168,7 @@ impl OverlayCore {
         if self.take_shell_close(app) {
             return;
         }
+        if queued || woken || pasted { self.begin_drag_out(app.rt_mut()); }
         let urgent = app.rt_mut().take_urgent_frame();
         let asked_hold = app.rt_mut().take_hold_frame();
         if !woken && !updated {
@@ -209,6 +212,55 @@ impl OverlayCore {
             self.arm_frame_hold(asked_hold, can_hold, now);
             if self.frame_hold.is_holding() {
                 self.idle = false;
+            }
+        }
+    }
+
+    /// Runs a poll-only wake (such as a child Wayland popup event on a layer-shell overlay)
+    /// without invalidating or redrawing the overlay unless `poll` itself changes visible state,
+    /// and without waiting for an in-flight overlay `wl_surface.frame` callback.
+    #[doc(hidden)] pub fn apply_poll_wake(&mut self, app: &mut dyn OverlayApp) {
+        if self.closed || self.dialog_suspend.is_suspended() {
+            return;
+        }
+        let now = crate::time::now();
+        if !self.frameless() && !self.backing_off(now) && (!self.idle || self.dirty) {
+            // A drawn frame is already queued or animating on this overlay and will run `poll`.
+            return;
+        }
+        let (stale, needs_input) = app.driver(|rt, drv| {
+            let stale = rt.poll_alone(drv);
+            if rt.has_pending_input() || rt.drag_ends_pending() {
+                let polled = rt.clock;
+                rt.frame.set_follow_up_poll(polled);
+                return (stale, true);
+            }
+            rt.frame.schedule_pending_wakes_from(rt.clock);
+            (stale, false)
+        });
+        let _ = app.rt_mut().take_hold_frame();
+        let closed = self.take_shell_close(app);
+        self.take_window_requests(app.rt_mut());
+        self.clipboard.flush_core(app.rt_mut());
+        if closed {
+            return;
+        }
+        self.begin_drag_out(app.rt_mut());
+        self.open_popup(app);
+        let dialog_answered = self.open_file_dialog(app);
+        if needs_input && self.frameless() {
+            self.commit_at(app, now);
+            return;
+        }
+        if stale
+            || needs_input
+            || dialog_answered
+            || app.rt().needs_commit()
+            || app.rt().has_pending_input()
+        {
+            self.dirty = true;
+            if !self.presence.drawing() && self.retained() && app.rt().needs_commit() {
+                self.hidden_pace.changed(now);
             }
         }
     }
@@ -260,6 +312,7 @@ impl OverlayCore {
         if closed {
             return;
         }
+        self.begin_drag_out(app.rt_mut());
         self.open_popup(app);
         self.open_file_dialog(app);
         if self.presence.drawing() {
@@ -285,6 +338,7 @@ impl OverlayCore {
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if !closed {
+            self.begin_drag_out(app.rt_mut());
             self.open_popup(app);
             self.open_file_dialog(app);
         }
@@ -351,6 +405,7 @@ impl OverlayCore {
         self.turn_frame.step(frame::TurnEvent::FrameMissed);
         if stepped {
             self.take_window_requests(app.rt_mut());
+            self.begin_drag_out(app.rt_mut());
             self.clipboard.flush_core(app.rt_mut());
         } else {
             self.advance_at(app, now);

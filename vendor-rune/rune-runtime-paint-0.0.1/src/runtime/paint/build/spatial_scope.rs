@@ -18,6 +18,9 @@ use crate::runtime::paint::paint_ext::*;
 use crate::runtime::paint::soft_edges::{inherit_fade, mixed_fade_overlap_mask};
 mod live_leaf;
 mod rigid;
+mod rigid_offset;
+mod scroll_rigid;
+use scroll_rigid::{spatial_rigid_raw, try_commit_spatial_rigid_scroll};
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))] pub(crate) use rigid::reconcile_rigid_scopes;
 
 use crate::runtime::paint::spatial::{
@@ -31,8 +34,41 @@ use crate::runtime::{HashMap, types::ScrollState};
 use super::*;
 
 const MAX_SPATIAL_RETRIES: u8 = 32;
-const MAX_FAST_RIGID_TRACKS: usize = 32;
+const SPATIAL_REBASE_KEEP_PT: f64 = 16_384.0;
+const SPATIAL_REBASE_KEEP_PX: f64 = 65_536.0;
+const SPATIAL_REBASE_MAX_PX: f64 = (1u64 << 40) as f64;
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn spatial_scroll_rel_ok(base_y: f64, drawn_y: f64, s: f32) -> bool {
+    if !drawn_y.is_finite() { return false; }
+    if base_y == 0.0 {
+        return drawn_y == f64::from(drawn_y as f32)
+            && drawn_y.abs() < crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
+    }
+    let rel = drawn_y - base_y;
+    rel.is_finite() && rel.abs() < SPATIAL_REBASE_KEEP_PT && (rel * f64::from(s)).abs() < SPATIAL_REBASE_KEEP_PX
+}
+
+#[inline]
+fn choose_scroll_base_y(sp: &spatial::SpatialTree, id: NodeId, drawn_y: f64, s: f32) -> Option<f64> {
+    if !drawn_y.is_finite() || !s.is_finite() || s <= 0.0 { return None; }
+    if sp.prev_had_spatial
+        && let Some(ps) = sp.prev_scopes.iter().skip(1).find(|ps| ps.node_id == id && ps.kind == SpatialKind::Scroll)
+        && ps.base_y_pt != 0.0
+        && spatial_scroll_rel_ok(ps.base_y_pt, drawn_y, s)
+    {
+        return Some(ps.base_y_pt);
+    }
+    if spatial_scroll_rel_ok(0.0, drawn_y, s) { return Some(0.0); }
+    let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
+    let base = (drawn_y / span).floor() * span;
+    let base_px = base * f64::from(s);
+    if base == 0.0 || !base.is_finite() || !base_px.is_finite() || base_px.abs() >= SPATIAL_REBASE_MAX_PX {
+        return None;
+    }
+    spatial_scroll_rel_ok(base, drawn_y, s).then_some(base)
+}
 
 #[inline(always)] fn fx_step(acc: u64, word: u64) -> u64 { (acc.rotate_left(5) ^ word).wrapping_mul(FX_K) }
 
@@ -60,7 +96,7 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     #[inline]
     fn begin_spatial_frame(&mut self, retry: bool, vp: [f32; 4]) {
-        if !spatial::spatial_nodes_enabled() {
+        if self.paint.spatial.disabled || !spatial::spatial_nodes_enabled() {
             if !self.paint.spatial.is_empty() || self.paint.spatial.prev_had_spatial {
                 self.paint.spatial.clear();
                 self.paint.keep.or_insert().off_once = true;
@@ -121,14 +157,14 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     fn apply_spatial_sticky(
         &mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented,
         sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>,
-        pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>,
+        pinh: &mut Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>,
         layers: &[(usize, usize, usize)],
     ) -> f32 {
         if self.paint.spatial.needs_retry { return 1.0; }
         let Some(pr) = node_parent else { self.spill_active_spatial(); return 1.0; };
         let n = self.tree.node(i);
         let pmod = self.paint.inh_mod_of(pinh);
-        let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+        let pcold = *pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let parent_sid = self.paint.spatial.cur_sid();
         let has_stuck_shadow = n.sticky.as_deref().is_some_and(|st| !st.shadows.is_empty());
         let bad_sticky = n.sticky.as_deref().is_some_and(|st| st.fade.is_some() || st.reveal.is_some());
@@ -154,7 +190,16 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return 1.0;
         }
         let own_off = self.scene_get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
+        let pe = self.paint.spatial.entries[usize::from(parent_sid)];
+        let top64 = f64::from(p.rect.y - own_off.y) + f64::from(pinh.dy) + pcold.scroll_dy_err;
+        let thresh = crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
+        let sticky_base = if sticky_y.is_some() && pe.is_scroll() && pe.base_y_pt != 0.0 {
+            if (top64 + pe.base_y_pt).abs() < thresh { pe.base_y_pt }
+            else if top64.abs() < thresh { 0.0 }
+            else { self.spill_active_spatial(); return 1.0; }
+        } else { 0.0 };
+        let top = if sticky_base != 0.0 { (top64 + sticky_base) as f32 } else { p.rect.y - own_off.y + pinh.dy };
+        let left = p.rect.x - own_off.x + pinh.dx;
         let row_h = self.paint.row_h_at(i);
         let h = if row_h >= 0.0 { row_h } else { p.rect.h };
         let local_rect = [top, top + h, left, left + p.rect.w];
@@ -171,7 +216,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let Some(vp_parent) = self.paint.spatial.find_vp_parent_sid(vp_idx) else { self.spill_active_spatial(); return 1.0; };
             let eff_inset = if tail { inset - h } else { inset };
             let target = if edge == StickyEdge::Top { frame[0] + eff_inset } else { frame[1] - eff_inset };
-            if self.tree.node(vp_idx).scroll_edges.fade > 0.0 || is_frac(local_rect[0]) || is_frac(local_rect[1]) || is_frac(target) || self.paint.spatial.active_rigid_sid().is_some_and(|rsid| vp_parent < rsid && self.paint.spatial.rigid_has_axis_residual(rsid, 1, s)) {
+            if (sticky_base != 0.0 && pe.node_idx != vp_idx) || self.tree.node(vp_idx).scroll_edges.fade > 0.0 || pcold.snap_phase_exact != 0.0 || is_frac(local_rect[0]) || is_frac(local_rect[1]) || is_frac(target) || self.paint.spatial.active_rigid_sid().is_some_and(|rsid| vp_parent < rsid && self.paint.spatial.rigid_has_axis_residual(rsid, 1, s)) {
                 self.spill_active_spatial();
                 return 1.0;
             }
@@ -191,17 +236,27 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             spec.band_x = [frame[4], frame[5]];
             (spec.local_box[2], spec.local_box[3], spec.vp_x_parent_sid) = (frame[6], frame[7], vp_parent);
         }
-        let pe = self.paint.spatial.entries[usize::from(parent_sid)];
+        let sb_frac = spatial::base_frac_px(sticky_base, s);
         let entry = SpatialEntry {
             parent: parent_sid, node_id: self.tree.node(i).id, node_idx: i, kind: SpatialKind::Sticky,
-            has_stuck_shadow,
+            has_stuck_shadow, base_y_pt: sticky_base, snap_phase_px: [0.0, sb_frac],
             snap_int: pe.snap_int, outline_glide: pe.outline_glide, rigid_corr_px: pe.rigid_corr_px,
             pixel_locked_y: pe.pixel_locked_y, sticky: Some(spec), ..SpatialEntry::IDENTITY
         };
         let Some(sid) = self.paint.spatial.push_entry(entry, s) else { self.spill_active_spatial(); return 1.0; };
+        if sticky_base != 0.0 {
+            let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
+            scroll_pose::add_f64_err(&mut pinh.dy, &mut pc.scroll_dy_err, sticky_base);
+            scroll_pose::add_f64_err(&mut pinh.rigid[1], &mut pc.scroll_rigid_err, sticky_base);
+            if sb_frac != 0.0 {
+                let rem = f64::from(pc.snap_phase) + pc.snap_phase_err - sb_frac;
+                let r32 = if rem.abs() < 1e-11 { 0.0 } else { rem as f32 };
+                (pc.snap_phase, pc.snap_phase_err) = (r32, if rem.abs() < 1e-11 { 0.0 } else { rem - f64::from(r32) });
+            }
+        }
         self.paint.spatial.active_stack.push((i, sid));
         let off = self.paint.spatial.entries[usize::from(sid)].offset_pt;
-        let stuck_xy = [off[0] as f32, off[1] as f32];
+        let stuck_xy = [off[0] as f32, (off[1] + sticky_base) as f32];
         if let Some(slot) = self.scroll.stuck.get_mut(i) { *slot = stuck_xy; }
         if has_stuck_shadow {
             let alpha = self.stuck_shadow_alpha(i);
@@ -228,7 +283,10 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let cur_rigid = self.paint.spatial.current_is_rigid_translate();
         let (bad_contain, clip_in_scroll) = n.vis.cold.get().map_or((false, false), |c| (match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false }, c.clip_in_scroll));
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
-        if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) { self.spill_active_spatial(); return; }
+        if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) {
+            #[cfg(debug_assertions)] { let n = self.tree.node(i); let (id, r) = (n.id, spatial::spill_warn::describe_node_spill(n, blocked, bad_contain, clip_in_scroll)); self.paint.spatial.mark_active_spilled_for(id, r); }
+            self.spill_active_spatial(); return;
+        }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.slot_cap(), cur_sid);
         let len = self.instances.len();
@@ -237,7 +295,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             #[cfg(debug_assertions)] { let want = pack_kind_spatial(Kind::Glyph, cur_sid).to_bits(); for inst in &self.instances[range.clone()] { debug_assert!(inst.params[1].to_bits() == want && inst.spatial_id() == cur_sid && inst.kind() == Some(Kind::Glyph), "pretagged glyph mismatch: params[1]={:#x} want={want:#x}", inst.params[1].to_bits()); } }
             tag_instance_slice(&mut self.instances[first_instance..range.start], cur_sid) && tag_instance_slice(&mut self.instances[range.end..len], cur_sid)
         } else { tag_instance_slice(&mut self.instances[first_instance..len], cur_sid) };
-        if !ok { self.spill_active_spatial(); } else if self.paint.spatial.has_chained_fade(cur_sid) { super::cold::note_chained_fade_desc_cold(self, i, cur_sid); }
+        if !ok { #[cfg(debug_assertions)] { let id = self.tree.node(i).id; self.paint.spatial.mark_active_spilled_for(id, "an unsupported paint primitive"); } self.spill_active_spatial(); } else if self.paint.spatial.has_chained_fade(cur_sid) { super::cold::note_chained_fade_desc_cold(self, i, cur_sid); }
     }
 
     #[cold]
@@ -281,23 +339,25 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let Some(nc) = a.next_cold else { return false; };
         let Some(st) = self.scroll.scrolls.get(&id) else { return false; };
         if st.slack.height() != 0.0 { return false; }
-        let (has_scroll_y_state, drawn_y) = if n.scroll.is_some() {
+        let (has_scroll_y_state, base_y, rel_y) = if n.scroll.is_some() {
             let (_, lag) = self.stuck_offset_with_lag(a.i, a.presented_bottom_pt).unwrap_or((st.offset, 0.0));
-            if lag != 0.0 || st.paint_drawn_y != f64::from(st.paint_drawn_y as f32) || st.paint_drawn_y.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD { return false; }
-            (true, st.paint_drawn_y)
-        } else { (false, 0.0) };
+            if lag != 0.0 { return false; }
+            let Some(base) = choose_scroll_base_y(&self.paint.spatial, id, st.paint_drawn_y, a.s) else { return false; };
+            (true, base, st.paint_drawn_y - base)
+        } else { (false, 0.0, 0.0) };
+        let base_frac = spatial::base_frac_px(base_y, a.s);
         let drawn_x = if n.scroll_axes.x() { f64::from(st.drawn_x) } else { 0.0 };
         let locks_y = self.reduced_motion || self.snaps_scroll_y(a.s);
         let snap_int = [!nc.rigid_gliding[0], !nc.rigid_gliding[1] || locks_y];
         let outline_glide = (!snap_int[0] || !snap_int[1]) && self.text.draws_outline_glides();
-        let snap_phase_px = [0.0, f64::from(nc.snap_phase) + nc.snap_phase_err];
+        let snap_phase_px = [0.0, f64::from(nc.snap_phase) + nc.snap_phase_err - base_frac];
         let rigid_corr_px = [if !snap_int[0] { nc.rigid_corr[0] } else { 0.0 }, if !snap_int[1] { nc.rigid_corr[1] } else { 0.0 }];
         let authored_fade_pt = n.clip_axes().unwrap_or(ClipAxes::Both).mask_fade(n.vis.clip.unwrap_or([0.0; 4]));
         let entry = SpatialEntry {
             parent: parent_sid, node_id: id, node_idx: a.i, kind: SpatialKind::Scroll,
             scroll_axes: [n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
             has_scroll_y_state, pixel_locked_y: !a.snap_off && locks_y, has_edge_fade, snap_int, outline_glide,
-            offset_pt: [-drawn_x, -drawn_y], pre_rigid_pt: a.pre_offset.2, snap_phase_px, rigid_corr_px,
+            offset_pt: [-drawn_x, -rel_y], base_y_pt: base_y, pre_rigid_pt: a.pre_offset.2, snap_phase_px, rigid_corr_px,
             local_clip_px: *a.clip, own_bounds_px: a.r, authored_fade_pt,
             outer_fade: a.outer_fade, fade: (*a.fade, *a.fade_origin),
             round_clip: *a.rounded, presented_bottom_pt: a.presented_bottom_pt,
@@ -307,8 +367,17 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if chained_anc { let g = self.paint.inh_mod_of(a.pinh).group; if !super::cold::register_chained_fade_scope_cold(self, a.i, parent_sid, sid, a.r, g) { self.spill_active_spatial(); return false; } }
         self.paint.spatial.active_stack.push((a.i, sid));
         (*a.dx, *a.dy, *a.next_rigid) = a.pre_offset;
-        (nc.in_scroll, nc.scroll_dy_err, nc.scroll_rigid_err) = (pc_orig.in_scroll, pc_orig.scroll_dy_err, pc_orig.scroll_rigid_err);
-        (nc.snap_phase, nc.snap_phase_err, nc.snap_phase_exact, nc.snap_shift_int) = (pc_orig.snap_phase, pc_orig.snap_phase_err, pc_orig.snap_phase_exact, pc_orig.snap_shift_int);
+        // `SpatialEntry::snap_phase_px` carries the rigid half (`snap_phase + snap_phase_err`) of
+        // the viewport's reflow phase; preserve `snap_phase_exact` (and `in_scroll` while active)
+        // so content-local descendants subtract the matching phase before 1/64-px quantization.
+        let phase_exact = nc.snap_phase_exact;
+        (nc.in_scroll, nc.scroll_dy_err, nc.scroll_rigid_err) = (pc_orig.in_scroll || phase_exact != 0.0 || base_y != 0.0, pc_orig.scroll_dy_err, pc_orig.scroll_rigid_err);
+        (nc.snap_phase, nc.snap_phase_err, nc.snap_phase_exact, nc.snap_shift_int) = (pc_orig.snap_phase, pc_orig.snap_phase_err, phase_exact, pc_orig.snap_shift_int);
+        if base_y != 0.0 {
+            scroll_pose::add_f64_err(a.dy, &mut nc.scroll_dy_err, -base_y);
+            scroll_pose::add_f64_err(&mut a.next_rigid[1], &mut nc.scroll_rigid_err, -base_y);
+            if base_frac != 0.0 { let bf = base_frac as f32; (nc.snap_phase, nc.snap_phase_err) = (bf, base_frac - f64::from(bf)); }
+        }
         (nc.rigid_corr, nc.rigid_gliding) = (pc_orig.rigid_corr, pc_orig.rigid_gliding);
         (*a.clip, *a.hit_clip) = (NO_CLIP, NO_CLIP);
         (*a.fade, *a.fade_origin, *a.hit_fade, *a.hit_origin) = ([0.0; 4], NO_CLIP, [0.0; 4], NO_CLIP);
@@ -334,6 +403,11 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         true
     }
 
+    #[inline]
+    fn snapshot_spatial_rigid_scopes(&mut self, s: f32) {
+        rigid::snapshot_rigid_scopes(self, s);
+    }
+
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool) {
         self.paint.spatial.frame_enabled = false;
         self.paint.spatial.active_stack.clear(); self.paint.spatial.pretagged = (0, 0..0);
@@ -346,9 +420,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return;
         }
         self.paint.spatial.flatten(s);
-        rigid::snapshot_rigid_scopes(self, s);
-        crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
-        {
+        if crate::runtime::paint::keep::chunks::CHUNKS_ENABLED {
+            crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
             let inst_stamp = self.instances_digest_key();
             let drawn_gen = self.paint.drawn_gen();
             let is_snap = self.paint.is_snapshot()
@@ -371,12 +444,19 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         { self.paint.spatial.full_builds = self.paint.spatial.full_builds.saturating_add(1); }
         let stamp_ok = self.paint.spatial.has_scroll_entry() && !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()
             && self.paint.paint_rank.is_none() && self.frame.queue.is_empty()
-            && self.scroll.requests.is_empty() && self.edit.input_scroll.is_empty()
+            && !self.scroll.requests.has_keeps() && self.edit.input_scroll.is_empty()
             && !self.motion.growth_active() && self.motion.flights().is_empty()
             && self.motion.flying.is_empty() && !self.motion.loops_active()
-            && self.scene.exiting().is_empty() && !self.paint.videos_active()
-            && !self.paint.shader_clocks_active() && !self.paint.animated_icons()
-            && !self.has_pull_video_surface()
+            && !self.motion.has_fading_reveals(&self.scene)
+            && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
+            && self.scene.exiting().is_empty() && !self.tree.text_fill_due(&self.paint.text_rows)
+            && !self.text.atlas.missed_this_frame() && !self.text.has_pending_smoothing_change()
+            && !self.edit.caret_blink.is_pulsing() && !self.edit.app_ime_composing()
+            && !self.paint.videos_active() && !self.paint.shader_clocks_active()
+            && !self.has_dynamic_or_unowned_element_shader() && !self.paint.animated_icons()
+            && !self.has_pull_video_surface() && self.images.all_shown_current()
+            && !self.has_dirty_shape_for_mode() && !self.paint.repaint_pending
+            && self.paint.layer_motion_blurs.is_empty()
             && !self.paint.has_lifted_anchors() && !self.paint.drawn_rect_wrote && !self.paint.scale_settling();
         let tracks_ok = !self.scene.store().running() || live_leaf::waiting_opacity_deadline(self).is_some();
         self.paint.spatial.pure_scroll_stamp = (stamp_ok && tracks_ok).then(|| SpatialPureScrollStamp {
@@ -400,7 +480,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
-            || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
+            || !self.edit.input_scroll.is_empty() || self.scroll.requests.has_keeps()
             || self.motion.growth_active() || self.scene.store().has_pending_sets()
             || !self.images.all_shown_current() || self.virtual_viewport_uncovered()
             || self.text.has_pending_smoothing_change() || self.has_dirty_shape_for_mode() || self.help_changes() || self.has_visible_help()
@@ -432,9 +512,9 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 if lag != 0.0 || st.snap_phase.needs_sample(commit_gen, st.pinned(), s) { return false; }
                 let held = self.bottom_offset(e.node_idx, e.presented_bottom_pt).is_some_and(|b| (off - b).abs() < 0.5);
                 let (dy, hold) = st.drawn.draw(off, st.offset, st.pinned(), s);
-                if dy != f64::from(dy as f32) || dy.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD { return false; }
+                if !spatial_scroll_rel_ok(e.base_y_pt, dy, s) { return false; }
                 next_holds[sid] = Some((held, hold, dy, off));
-                dy
+                dy - e.base_y_pt
             } else { 0.0 };
             let drawn_x = if e.scroll_axes[0] { f64::from(grid(st.x.shift() as f32, s)) } else { 0.0 };
             next_offsets[sid] = [-drawn_x, -drawn_y];
@@ -558,7 +638,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 self.tree.drag_hit_gen = self.tree.drag_hit_gen.wrapping_add(1);
             }
         }
-        {
+        if crate::runtime::paint::keep::chunks::CHUNKS_ENABLED {
             let inst_stamp = self.instances_digest_key();
             let drawn_gen = self.paint.drawn_gen();
             let sp = &mut self.paint.spatial;
@@ -572,15 +652,15 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                 sp.prev_vp_size = next_vp;
                 sp.damage_hints = Some(hints);
             }
-            sp.prev_nodes = prev_damage_nodes;
         }
+        self.paint.spatial.prev_nodes = prev_damage_nodes;
         live_leaf::commit_absorbed_live_changes(self, &absorbed, next_wait_at);
         let mut stuck_changed = false;
         for sid in 1..len {
             let e = self.paint.spatial.entries[sid];
             if e.is_live_rect() || e.is_rigid_translate() { continue; }
             if e.is_sticky() {
-                let next_stuck = [e.offset_pt[0] as f32, e.offset_pt[1] as f32];
+                let next_stuck = [e.offset_pt[0] as f32, (e.offset_pt[1] + e.base_y_pt) as f32];
                 if let Some(slot) = self.scroll.stuck.get_mut(e.node_idx) && *slot != next_stuck {
                     *slot = next_stuck;
                     stuck_changed = true;
@@ -595,7 +675,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                     && let Some(ps) = self.paint.pixel_snap.get_mut()
                     && ps.has_rigid_track(e.node_id)
                 {
-                    ps.advance_rigid_raw(e.node_id, spatial_rigid_raw(&e, e.offset_pt, s));
+                    ps.advance_rigid_raw(e.node_id, spatial_rigid_raw(&self.paint.spatial.entries, &e, e.offset_pt, s));
                 }
             }
         }
@@ -638,100 +718,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     }
 }
 
-fn spatial_rigid_input(e: &SpatialEntry, offset_pt: [f64; 2]) -> ([f32; 2], InhCold) {
-    let sp = e.snap_phase_px[1] as f32;
-    let mut cold = InhCold {
-        snap_phase: sp,
-        snap_phase_err: e.snap_phase_px[1] - f64::from(sp),
-        ..InhCold::DEFAULT
-    };
-    let mut rigid = e.pre_rigid_pt;
-    if e.has_scroll_y_state {
-        let drawn_y = -offset_pt[1];
-        let drawn32 = drawn_y as f32;
-        if drawn_y != f64::from(drawn32)
-            || drawn_y.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD
-        {
-            scroll_pose::add_f64_err(&mut rigid[1], &mut cold.scroll_rigid_err, -drawn_y);
-        } else {
-            rigid[1] -= drawn32;
-        }
-        cold.in_scroll = true;
-    }
-    if e.scroll_axes[0] {
-        rigid[0] -= (-offset_pt[0]) as f32;
-    }
-    (rigid, cold)
-}
-
-fn spatial_rigid_raw(e: &SpatialEntry, offset_pt: [f64; 2], s: f32) -> [f32; 2] {
-    let (rigid, cold) = spatial_rigid_input(e, offset_pt);
-    [
-        pixel_snap::quantize_px(rigid[0] * s),
-        scroll_pose::quantize_rigid_y(rigid[1], cold.scroll_rigid_err, cold.snap_phase, cold.snap_phase_err, s),
-    ]
-}
-
-#[inline(never)]
-#[allow(clippy::type_complexity)]
-fn try_commit_spatial_rigid_scroll(
-    rt: &mut RuntimeCore,
-    len: usize,
-    s: f32,
-    vp: [f32; 4],
-    next_offsets: &[[f64; 2]; MAX_SPATIAL_NODES],
-    (fade_sids, fades, fade_len): (&[u16; MAX_SPATIAL_NODES], &[([f32; 4], [f32; 4]); MAX_SPATIAL_NODES], usize),
-) -> bool {
-    let mut saved: [Option<(NodeId, Option<pixel_snap::rigid::RigidTrack>)>; MAX_FAST_RIGID_TRACKS] =
-        [None; MAX_FAST_RIGID_TRACKS];
-    let mut saved_len = 0usize;
-    let frame_snap = rt.paint.pixel_snap.or_insert().begin_rigid_frame(
-        rt.t, [vp[2], vp[3]], rt.settled, rt.reduced_motion, rt.host.renderer_kind.is_cpu(),
-    );
-    let draws_outline = rt.text.draws_outline_glides();
-    let locks_y = rt.reduced_motion || rt.snaps_scroll_y(s);
-    let mut next_rigid_corr = [[0.0f32; 2]; MAX_SPATIAL_NODES];
-    let mut ok = true;
-    for sid in 1..len {
-        let e = rt.paint.spatial.entries[sid];
-        if !e.is_scroll() {
-            next_rigid_corr[sid] = next_rigid_corr[usize::from(e.parent)];
-            continue;
-        }
-        if saved_len >= MAX_FAST_RIGID_TRACKS { ok = false; break; }
-        saved[saved_len] = Some((e.node_id, rt.paint.pixel_snap.or_init().rigid_track(e.node_id)));
-        saved_len += 1;
-        let (next_rigid, mut next_cold) = spatial_rigid_input(&e, next_offsets[sid]);
-        let scroll_y = (e.has_scroll_y_state.then_some(-next_offsets[sid][1]), false);
-        rt.step_node_rigid_glide(e.node_idx, &InhCold::DEFAULT, &mut next_cold, next_rigid, scroll_y, s);
-        let next_snap_int = [!next_cold.rigid_gliding[0], !next_cold.rigid_gliding[1] || locks_y];
-        let next_outline_glide = (!next_snap_int[0] || !next_snap_int[1]) && draws_outline;
-        if next_snap_int != e.snap_int || next_outline_glide != e.outline_glide { ok = false; break; }
-        next_rigid_corr[sid] = [
-            if !next_snap_int[0] { next_cold.rigid_corr[0] } else { 0.0 },
-            if !next_snap_int[1] { next_cold.rigid_corr[1] } else { 0.0 },
-        ];
-    }
-    if ok {
-        for sid in 1..len {
-            let e = &mut rt.paint.spatial.entries[sid];
-            if !e.is_sticky() { e.offset_pt = next_offsets[sid]; }
-            e.rigid_corr_px = next_rigid_corr[sid];
-        }
-        for k in 0..fade_len {
-            rt.paint.spatial.entries[usize::from(fade_sids[k])].fade = fades[k];
-        }
-        ok = rt.paint.spatial.flatten_within_populated(s, vp);
-    }
-    if !ok {
-        let ps = rt.paint.pixel_snap.or_insert();
-        for k in (0..saved_len).rev() {
-            if let Some((id, prev_tr)) = saved[k] { ps.restore_rigid_track(id, prev_tr); }
-        }
-        ps.restore_rigid_frame(frame_snap);
-    }
-    ok
-}
 
 /// Whether scrollport `vp_idx` contains an `El::above` overlay, its live anchor target, or its
 /// live `El::anchored_in` boundary. Those scrollports stay at `sid = 0` (hashed in
@@ -785,11 +771,12 @@ fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[Spa
     fn close_spatial_scopes_for_node(&mut self, node_parent: Option<usize>, lifted: bool);
     fn disable_keep_for_spatial_retry(&mut self);
     fn spill_active_spatial(&mut self);
-    fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)]) -> f32;
+    fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &mut Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) -> f32;
     fn try_open_spatial_promoted_scope(&mut self, i: usize, p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool;
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);
     fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool;
     fn abort_spatial_pass_for_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool;
+    fn snapshot_spatial_rigid_scopes(&mut self, s: f32);
     fn finish_spatial_frame(&mut self, s: f32, vp: [f32; 4], build_changed: bool);
     fn try_spatial_pure_scroll(&mut self, s: f32) -> bool;
     fn finish_spatial_pure_scroll_interaction(&mut self, hit_changed: bool) -> bool;

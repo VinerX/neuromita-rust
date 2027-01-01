@@ -8,6 +8,12 @@
 
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)]
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_render_core::*;
@@ -41,6 +47,10 @@ pub mod fx_wgsl;
 pub mod layer_blur;
 #[doc(hidden)]
 pub mod layers;
+pub mod paint_shader;
+pub mod render_effect;
+#[cfg(feature = "sksl")]
+pub mod runtime_shader;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod draw_frame_fx_tests;

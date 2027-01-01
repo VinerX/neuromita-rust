@@ -5,7 +5,8 @@ use std::rc::Rc;
 use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
 use crate::{
-    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, WindowHandle,
+    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, TouchPhase,
+    WindowHandle,
 };
 
 use super::super::placement::PopupPlacement;
@@ -128,9 +129,22 @@ impl PresentOutcome {
         y: f32,
         wheel: WheelInput,
     },
+    Touch {
+        id: PopupId,
+        touch_id: u64,
+        seat: u32,
+        serial: u32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    },
     OutsidePointerPress,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMoved,
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+    ParentMovedPopup {
+        id: PopupId,
+    },
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMinimized,
     #[cfg_attr(
@@ -150,10 +164,32 @@ impl PresentOutcome {
         modifier_state: KeyModifierState,
     },
     KeyboardKey(Box<BackendKeyEvent>),
+    /// Native external file or text drag step routed to popup `id`. Boxed to keep `BackendEvent`
+    /// within its 56-byte size lock.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    FileDrop {
+        id: PopupId,
+        step: Box<crate::window::FileStep>,
+    },
     SeatRemoved {
         seat: u32,
     },
     DisplayLost,
+}
+
+/// Incoming external drag payload classes requested by a mapped, non-passive popup's live tree.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct PopupDropInterest {
+    pub files: bool,
+    pub text: bool,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl PopupDropInterest {
+    #[doc(hidden)] pub const fn is_empty(self) -> bool {
+        !self.files && !self.text
+    }
 }
 
 /// Boxed payload for [`BackendEvent::KeyboardKey`] so high-rate pointer and frame events in popup
@@ -209,6 +245,11 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         allow(dead_code)
     )]
     pub dismiss_on_escape: bool,
+    #[cfg_attr(
+        not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")),
+        allow(dead_code)
+    )]
+    pub dismiss_on_outside_click: bool,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
     pub native_shadow: bool,
     pub shadow_insets: f32,
@@ -221,6 +262,8 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     /// the caller has not yet attached custom `El` content.
     fn needs_runtime(&self) -> bool;
     fn attach_parent(&mut self, parent: &WindowHandle);
+    /// Binds an overlay (such as a Wayland `zwlr_layer_surface_v1`) as the popup parent.
+    fn attach_overlay(&mut self, _overlay: std::sync::Arc<rune_host::overlay::SharedCore>) {}
     /// Immediately releases any held parent-window serial listener guard (for example on parent
     /// close) instead of retaining it until rebind or host drop.
     fn release_serial_guard(&mut self);
@@ -271,6 +314,13 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         id: PopupId,
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason>;
+    /// True when the compositor owns explicit popup grabs and dismisses them via
+    /// [`BackendEvent::PopupDone`] (such as Wayland `xdg_popup.grab`), so a parent-window
+    /// focus-loss event while a grabbing popup is open may simply be focus moving into the popup
+    /// before its own `KeyboardFocus(true)` arrives.
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        false
+    }
     /// True when the backend currently has an in-flight `wl_surface.frame` callback for `id`
     /// (so `wl_callback.done` will wake the host automatically when the next frame can present).
     fn is_frame_pending(&self, _id: PopupId) -> bool {
@@ -286,6 +336,36 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     /// (`0.0` when `shadow_insets == 0.0` or when an opaque WSI fallback clamped insets to zero).
     fn effective_shadow_insets(&self, _id: PopupId) -> f32 {
         0.0
+    }
+    /// Creates an OS accessibility adapter for mapped popup `id`, waking the parent host with
+    /// `wake`. Callers must drop the returned adapter strictly before [`Self::destroy`].
+    fn create_a11y_adapter(
+        &mut self,
+        _id: PopupId,
+        _wake: crate::Waker,
+    ) -> Option<crate::a11y_host::Adapter> {
+        None
+    }
+    /// Registers, updates, or unregisters the native external drop target for mapped popup `id`.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn set_drop_interest(
+        &mut self,
+        _id: PopupId,
+        _interest: PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+    }
+    /// Publishes the popup runtime's latest hovered [`DropFeedback`](crate::el::DropFeedback) to
+    /// the native drop target for `id`.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn set_drop_feedback(&mut self, _id: PopupId, _feedback: Option<&crate::el::DropFeedback>) {}
+    /// Resolves or cancels a pending `Ask` drop on popup `id` (`Tx::finish_drop`).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn finish_drop(
+        &mut self,
+        _id: PopupId,
+        _action: Option<rune_transfer::drag_out::DragOperation>,
+    ) {
     }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;
@@ -387,11 +467,29 @@ impl PopupBackend for UnsupportedBackend {
         all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     Unsupported(UnsupportedBackend),
+    Simulated(Box<super::simulated::SimulatedBackend>),
     #[cfg(any(test, feature = "test-hooks"))]
     Mock(Box<dyn PopupBackend>),
 }
 
 impl HostBackend {
+    #[doc(hidden)] pub fn native(host_id: u64) -> Self {
+        let _ = host_id;
+        #[cfg(target_os = "macos")]
+        { Self::Mac(MacBackend::new(host_id)) }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        { Self::Unix(super::unix::UnixDesktopBackend::new(host_id)) }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
+        { Self::Wayland(WaylandBackend::new(host_id)) }
+        #[cfg(target_os = "windows")]
+        { Self::Win32(Win32Backend::new()) }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        { Self::Unsupported(UnsupportedBackend) }
+    }
+
     #[doc(hidden)] pub fn as_ref(&self) -> &dyn PopupBackend {
         match self {
             #[cfg(target_os = "macos")]
@@ -407,6 +505,7 @@ impl HostBackend {
                 all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
+            Self::Simulated(b) => &**b,
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(b) => &**b,
         }
@@ -427,6 +526,7 @@ impl HostBackend {
                 all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
+            Self::Simulated(b) => &mut **b,
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(b) => &mut **b,
         }

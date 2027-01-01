@@ -338,12 +338,16 @@ pub mod events {
         use super::super::*;
         #[allow(unused_imports)]
         use super::*;
+        #[path = "host/events/window/app_drag_blur_tests.rs"]
+        mod app_drag_blur_tests;
         #[path = "host/events/window/geometry_tests.rs"]
         mod geometry_tests;
         #[path = "host/events/window/ime_tests.rs"]
         mod ime_tests;
         #[path = "host/events/window/pointer_tests.rs"]
         mod pointer_tests;
+        #[path = "host/events/window/same_app_blur_tests.rs"]
+        mod same_app_blur_tests;
     }
 }
 #[doc(hidden)]

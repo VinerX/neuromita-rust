@@ -122,6 +122,7 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub content_sizing: crate::ContentSizing,
     #[doc(hidden)] pub content_limits: crate::overlay::sizing::SizeLimits,
     #[doc(hidden)] pub system_reduced_motion: bool,
+    #[doc(hidden)] pub natural_scrolling: Option<bool>,
     #[doc(hidden)] pub double_click_interval: f64,
     #[doc(hidden)] pub pointer_locked: bool,
     #[doc(hidden)] pub window_focused: bool,
@@ -137,6 +138,8 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     #[doc(hidden)] pub shader_statuses: cx::shader_status::ShaderStatusCell,
     #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    #[doc(hidden)] pub input_source: Rc<crate::InputSource>,
+    #[doc(hidden)] pub input_source_gen: Rc<std::cell::Cell<u64>>,
     #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
     #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>,
     #[doc(hidden)] pub system_screen_reader: Rc<std::cell::Cell<bool>>,
@@ -151,6 +154,7 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     #[doc(hidden)] pub window_backdrop: crate::WindowBackdrop,
     #[doc(hidden)] pub window_backdrop_supported: u8,
+    #[doc(hidden)] pub native_view_under_supported: bool,
     #[doc(hidden)] pub renderer_kind: crate::RendererKind,
     #[doc(hidden)] pub render_tier: Option<crate::RenderTier>,
     #[doc(hidden)] pub gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
@@ -189,6 +193,9 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub delta: types::CommitDelta,
     #[doc(hidden)] pub undo: types::CommitUndo,
     #[doc(hidden)] pub committing: bool,
+    /// True when `take_or_alloc_layout` rehydrated an empty `LayoutEngine` (after `release_hidden`)
+    /// to match `self.tree`'s existing stable slots; aborts restore an empty `LayoutEngine`.
+    #[doc(hidden)] pub rehydrated_layout: bool,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,
     #[doc(hidden)] pub spare_layout: &'a mut Option<LayoutEngine>,
     #[doc(hidden)] pub memo: &'a mut crate::memo::MemoCache,
@@ -217,6 +224,10 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     /// This commit is a live-only check's: virtual lists keep the rows they mount now.
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub hold_windows: bool,
+    /// True while `virtual_fill` is waiting out `IDLE_FILL_DELAY` before hydrating an offscreen
+    /// overscan tail beyond the immediate `0.5` vp band.
+    #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub idle_fill_waiting: bool,
     /// Windows picked for lists in a memo that `keeps_windows` then expanded, by list path.
     #[doc(hidden)] pub windowed: HashMap<String, measure::Window>,
     /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
@@ -240,6 +251,7 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
     pub(super) shader_reads_epoch: std::cell::Cell<Option<measure::scratch::ScratchEpoch>>,
     #[doc(hidden)] pub network_status_read: bool,
+    #[doc(hidden)] pub input_source_read: bool,
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     #[doc(hidden)] pub blur_allowed_read: bool,
     #[doc(hidden)] pub system_screen_reader_read: bool,
@@ -308,7 +320,11 @@ impl Measurement<'_> {
     #[inline]
     pub(super) fn take_or_alloc_layout(&mut self) -> LayoutEngine {
         if self.committing {
-            return std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+            let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+            if taffy.slot_len() == 0 && !self.tree.is_empty() {
+                self.rehydrate_layout_from_tree(&mut taffy);
+            }
+            return taffy;
         }
         let cap = self.tree.slot_cap().max(32);
         match self.spare_layout.take() {
@@ -319,6 +335,28 @@ impl Measurement<'_> {
             }
             None => LayoutEngine::with_capacity(cap),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rehydrate_layout_from_tree(&mut self, taffy: &mut LayoutEngine) {
+        debug_assert_eq!(self.tree.parked_count(), 0);
+        let slot_cap = self.tree.slot_cap();
+        let tree = &*self.tree;
+        taffy.rehydrate_slots(slot_cap, |s| {
+            if !tree.is_alive(s) {
+                rune_layout::RehydrateSlot::Free
+            } else {
+                let n = tree.node(s);
+                debug_assert_eq!(n.taffy, SlotId(s as u32));
+                if n.geom_flags.is_exiting() {
+                    rune_layout::RehydrateSlot::Exiting(n.id.0)
+                } else {
+                    rune_layout::RehydrateSlot::Mounted(n.id.0)
+                }
+            }
+        });
+        self.rehydrated_layout = true;
     }
 
     /// Removes unvisited slots staged by `taffy.stage_unvisited_retire()` (detaching any exiting
@@ -478,6 +516,34 @@ pub(crate) fn restore_departing_glides(
     }
 }
 
+/// Clears `ComputeSize` caches retained by `LayoutStore::abort_full_commit` on deferred-offscreen
+/// nodes woken during a discarded full commit (and their cached ancestors, so the row root stays
+/// uncached and no `AlreadyEmpty` barrier is left behind).
+#[cold]
+#[inline(never)]
+fn clear_restored_deferred_caches(
+    tree: &types::TreeState,
+    slots: &[types::NodeSlot],
+    layout: &mut LayoutEngine,
+) {
+    for &s in slots {
+        let Some(n) = tree.get_node(s) else { continue };
+        if !n.deferred_offscreen() {
+            continue;
+        }
+        let mut cur = Some(s);
+        while let Some(cs) = cur {
+            let Some(cn) = tree.get_node(cs) else { break };
+            if layout.has_cached_layout(cn.taffy) {
+                layout.clear_slot_cache(cn.taffy);
+            } else if cs != s {
+                break;
+            }
+            cur = cn.parent();
+        }
+    }
+}
+
 impl CommitState {
     /// Rolls back tentative in-place commit mutations on `tree` (or returns a non-committing
     /// probe's scratch tree) and recycles `measured`'s buffers before a commit pass re-measures.
@@ -501,7 +567,18 @@ impl CommitState {
                     measured.layout.restore_and_clear_prev_boxes();
                 }
             }
+            let mut restored_deferred = Vec::new();
+            if matches!(measured.commit_phase, LayoutCommitPhase::Full) && measured.undo.saved_valid {
+                for &(s, ref prev) in &measured.undo.updated_nodes {
+                    if prev.deferred_offscreen() {
+                        restored_deferred.push(s);
+                    }
+                }
+            }
             tree.rollback_undo(&mut measured.undo);
+            if !restored_deferred.is_empty() {
+                clear_restored_deferred_caches(tree, &restored_deferred, &mut measured.layout);
+            }
             crate::runtime::commit::flatten::plain_reuse::restore_deferred_text_undo(
                 tree,
                 &mut self.memo_reuse.defer_patch_undo,
@@ -548,7 +625,11 @@ impl CommitState {
             self.retained.note_fallback(retained_reason);
         }
         if measured.owns_layout {
-            self.layout = measured.layout;
+            self.layout = if measured.rehydrated_layout {
+                LayoutEngine::with_capacity(0)
+            } else {
+                measured.layout
+            };
         } else {
             measured.layout.clear();
             self.spare_layout = Some(measured.layout);

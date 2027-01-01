@@ -324,6 +324,7 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let job = Job {
         source: MediaSource::File(path),
+        audio_source: None,
         kind: Kind::Video,
         start: 0.0,
         exact: true,
@@ -413,6 +414,12 @@ fn trailing_audio_extends_drain_end_and_next_loop_epoch() {
     // Muted (no active audio end) uses duration/video end.
     assert_eq!(drain_end(0.0, 10.0, Some(10.0), None), Some(10.0));
     assert_eq!(next_loop_epoch(0.0, 10.0, None), 10.0);
+    // Untrimmed AAC priming/padding (~29.3 ms) still drains on EOS, but keeps the loop epoch on
+    // `epoch + duration` and advances only the next pass's audio skip cutoff past the queued tail.
+    let aac_end = 142.0 * 1024.0 / 48_000.0;
+    assert_eq!(drain_end(0.0, 3.0, Some(3.0), Some(aac_end)), Some(aac_end));
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(aac_end)), 3.0);
+    assert_eq!(loop_audio_skip(3.0, Some(aac_end)), aac_end);
     // Unknown duration (0.0) falls back to max(video_end, audio_end).
     assert_eq!(drain_end(0.0, 0.0, Some(9.967), Some(12.5)), Some(12.5));
 }
@@ -736,9 +743,17 @@ fn midstream_format_change_drains_prewarms_survives_mute_and_reconciles_seek() {
     assert_eq!(pending_wake_at(5.8, true, true, true, Some(clock)), Some(t0 + Duration::from_millis(800)));
     assert_eq!(next_pending_action(5.8, false, true, true, Some(clock), expected_prewarm), PendingAction::Wait);
 
-    // Pausing (or leaving 1x rate) while pre-warmed requests DropPrewarm so the active output
-    // regains `Clock::wake`; once dropped, paused/stalled stays Wait with no wake_at.
+    // Audible non-1x rates (e.g. 2x) also pre-warm PREWARM_LEAD wall-clock ahead of drain_until.
+    let fast = Anchor { at: t0, pos: 5.0, rate: 2.0 };
+    let fast_prewarm = t0 + Duration::from_millis(400) - PREWARM_LEAD;
+    assert_eq!(pending_wake_at(5.8, false, false, true, Some(fast)), Some(fast_prewarm));
+    assert_eq!(next_pending_action(5.8, false, false, true, Some(fast), fast_prewarm), PendingAction::Prewarm);
+
+    // Pausing (or leaving the audible rate range) while pre-warmed requests DropPrewarm so the
+    // active output regains `Clock::wake`; once dropped, paused/stalled stays Wait with no wake_at.
     assert_eq!(next_pending_action(5.8, true, true, true, None, expected_prewarm), PendingAction::DropPrewarm);
+    let too_fast = Anchor { at: t0, pos: 5.0, rate: 16.0 };
+    assert_eq!(next_pending_action(5.8, true, true, true, Some(too_fast), t0), PendingAction::DropPrewarm);
     let stalled = Anchor { at: t0, pos: 5.0, rate: 0.0 };
     assert_eq!(next_pending_action(5.8, false, false, true, None, t0), PendingAction::Wait);
     assert_eq!(pending_wake_at(5.8, false, false, true, None), None);

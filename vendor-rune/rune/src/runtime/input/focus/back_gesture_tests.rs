@@ -313,3 +313,285 @@ fn predictive_back_respects_live_only_reentrancy_and_keeps_el_node_sizes_packed(
     rt.frame(0.0);
     assert_eq!(rt.core().commit_generation(), gen_before);
 }
+
+#[test]
+fn later_sibling_modal_with_recycled_lower_slot_takes_back_gesture() {
+    #[derive(Default)]
+    struct State {
+        rows: usize,
+        sheet: bool,
+        picker: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(400.0, 600.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(100.0, 20.0))),
+        );
+        if s.sheet {
+            root = root.child(
+                el().key("sheet")
+                    .absolute(0.0, 0.0)
+                    .size(400.0, 400.0)
+                    .role("dialog")
+                    .label("Sheet")
+                    .modal(false, |st: &mut State| st.sheet = false)
+                    .on_back_gesture(|st: &mut State, ev, _| {
+                        if ev == BackGestureEvent::Committed {
+                            st.log.push("sheet");
+                            st.sheet = false;
+                            return true;
+                        }
+                        false
+                    }),
+            );
+        }
+        if s.picker {
+            root = root.child(
+                el().key("picker")
+                    .absolute(40.0, 40.0)
+                    .size(200.0, 200.0)
+                    .role("dialog")
+                    .label("Picker")
+                    .modal(false, |st: &mut State| st.picker = false)
+                    .on_back_gesture(|st: &mut State, ev, _| {
+                        if ev == BackGestureEvent::Committed {
+                            st.log.push("picker");
+                            st.picker = false;
+                            return true;
+                        }
+                        false
+                    }),
+            );
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<State>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    let mut rt = Runtime::new(
+        State { rows: 20, ..State::default() },
+        view,
+        (400.0, 600.0),
+        Env::default(),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| s.sheet = true);
+    settle(&mut rt);
+    rt.update(|s, _| s.rows = 2);
+    settle(&mut rt);
+    rt.update(|s, _| s.picker = true);
+    settle(&mut rt);
+
+    let sheet_slot = slot_of(&rt, "sheet");
+    let picker_slot = slot_of(&rt, "picker");
+    assert!(
+        picker_slot < sheet_slot,
+        "expected picker ({picker_slot}) to recycle a lower slot than sheet ({sheet_slot})"
+    );
+    assert_eq!(rt.core().active_modal(), Some(picker_slot));
+
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    settle(&mut rt);
+    assert_eq!(rt.state.log, ["picker"]);
+    assert!(rt.state.sheet && !rt.state.picker);
+
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    settle(&mut rt);
+    assert_eq!(rt.state.log, ["picker", "sheet"]);
+    assert!(!rt.state.sheet);
+}
+
+#[test]
+fn has_back_gesture_handler_tracks_sparse_index_and_matches_fallback() {
+    #[derive(Default)]
+    struct State {
+        rows: usize,
+        page_handler: bool,
+        page_disabled: bool,
+        parent_disabled: bool,
+        modal_trap: bool,
+        modal_handler: bool,
+        extra_handler: bool,
+        escape_surface: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut page = el().key("page").size(100.0, 100.0).disabled(s.page_disabled);
+        if s.page_handler {
+            page = page.on_back_gesture(|_: &mut State, _, _| true);
+        }
+        let mut root = col()
+            .key("root")
+            .size(360.0, 800.0)
+            .child(
+                col()
+                    .key("list")
+                    .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(100.0, 16.0))),
+            )
+            .child(col().key("wrap").disabled(s.parent_disabled).child(page));
+        if s.extra_handler {
+            root = root.child(
+                el().key("extra")
+                    .size(80.0, 40.0)
+                    .on_back_gesture(|_: &mut State, _, _| true),
+            );
+        }
+        if s.escape_surface {
+            root = root.child(
+                el().key("popover")
+                    .size(80.0, 40.0)
+                    .on_escape(|_: &mut State, _| {}),
+            );
+        }
+        if s.modal_trap {
+            let mut dialog = el()
+                .key("trap")
+                .size(200.0, 200.0)
+                .modal_trap()
+                .modal_escape_dismiss(false);
+            if s.modal_handler {
+                dialog = dialog.on_back_gesture(|_: &mut State, _, _| true);
+            }
+            root = root.child(dialog);
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<State>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+    let summary_valid = |rt: &Runtime<State>| {
+        let c = rt.core();
+        c.commit.apply_scratch.prev_summary.matches(
+            c.tree.nodes_gen(),
+            c.tree.present_count(),
+            c.tree.live_len(),
+            c.tree.slot_cap(),
+            c.tree.storage_ptr(),
+        )
+    };
+
+    let mut rt = Runtime::new(
+        State { rows: 16, ..State::default() },
+        view,
+        (360.0, 800.0),
+        Env::default(),
+    );
+    settle(&mut rt);
+    assert!(summary_valid(&rt));
+    assert!(rt.core().commit.apply_scratch.prev_summary.flags.back_gesture_nodes.is_empty());
+    assert!(!rt.core().has_back_gesture_handler(false));
+    assert!(rt.core().has_back_gesture_handler(true));
+
+    // Toggle handler on in-place on the existing keyed node (incremental delta path).
+    rt.update(|s, _| s.page_handler = true);
+    rt.frame(0.016);
+    assert!(summary_valid(&rt));
+    let page_slot = slot_of(&rt, "page");
+    assert_eq!(
+        rt.core().commit.apply_scratch.prev_summary.flags.back_gesture_nodes,
+        vec![page_slot],
+    );
+    assert!(rt.core().has_back_gesture_handler(false));
+
+    // Disabled node and disabled ancestor both suppress interception while staying indexed.
+    rt.update(|s, _| s.page_disabled = true);
+    rt.frame(0.016);
+    assert!(!rt.core().has_back_gesture_handler(false));
+
+    rt.update(|s, _| {
+        s.page_disabled = false;
+        s.parent_disabled = true;
+    });
+    rt.frame(0.016);
+    assert!(!rt.core().has_back_gesture_handler(false));
+
+    // Non-escape-dismissible modal blocks a live handler behind it, but allows one inside it.
+    rt.update(|s, _| {
+        s.parent_disabled = false;
+        s.modal_trap = true;
+    });
+    rt.frame(0.016);
+    assert!(!rt.core().has_back_gesture_handler(false));
+
+    rt.update(|s, _| s.modal_handler = true);
+    rt.frame(0.016);
+    assert!(rt.core().has_back_gesture_handler(false));
+
+    // Close modal first, then shrink rows so a newly mounted handler recycles a lower row slot,
+    // and verify the sparse list stays sorted ascending by slot.
+    rt.update(|s, _| {
+        s.modal_trap = false;
+        s.modal_handler = false;
+    });
+    settle(&mut rt);
+    rt.update(|s, _| s.rows = 1);
+    settle(&mut rt);
+    rt.update(|s, _| s.extra_handler = true);
+    settle(&mut rt);
+    let page_slot = slot_of(&rt, "page");
+    let extra_slot = slot_of(&rt, "extra");
+    assert!(extra_slot < page_slot, "expected extra ({extra_slot}) < page ({page_slot})");
+    assert!(summary_valid(&rt));
+    assert_eq!(
+        rt.core().commit.apply_scratch.prev_summary.flags.back_gesture_nodes,
+        vec![extra_slot, page_slot],
+    );
+    assert!(rt.core().has_back_gesture_handler(false));
+
+    // In-place removal of one handler and unmount of the other clears the sparse index.
+    rt.update(|s, _| {
+        s.page_handler = false;
+        s.extra_handler = false;
+    });
+    settle(&mut rt);
+    assert!(summary_valid(&rt));
+    assert!(rt.core().commit.apply_scratch.prev_summary.flags.back_gesture_nodes.is_empty());
+    assert!(!rt.core().has_back_gesture_handler(false));
+
+    // Fallback scan parity when `prev_summary` and `input_indices` are invalidated.
+    rt.core_mut().commit.apply_scratch.prev_summary.invalidate();
+    rt.core_mut().tree.input_indices.forget();
+    assert!(!rt.core().has_back_gesture_handler(false));
+
+    rt.update(|s, _| s.page_handler = true);
+    rt.frame(0.016);
+    rt.core_mut().commit.apply_scratch.prev_summary.invalidate();
+    assert!(rt.core().has_back_gesture_handler(false));
+
+    rt.update(|s, _| s.modal_trap = true);
+    rt.frame(0.016);
+    rt.core_mut().commit.apply_scratch.prev_summary.invalidate();
+    assert!(!rt.core().has_back_gesture_handler(false));
+
+    rt.update(|s, _| {
+        s.modal_trap = false;
+        s.page_handler = false;
+        s.escape_surface = true;
+    });
+    rt.frame(0.016);
+    assert!(rt.core().has_back_gesture_handler(false));
+    rt.core_mut().tree.input_indices.forget();
+    assert!(rt.core().has_back_gesture_handler(false));
+}

@@ -36,6 +36,7 @@ pub mod runtime {
     mod data_tests;
     mod drop_feedback_tests;
     mod drop_handles_tests;
+    mod drop_offer_tests;
     mod drop_tests;
     mod drop_text_tests;
     mod elements_tests;
@@ -180,6 +181,8 @@ pub mod runtime {
         mod display_features_tests;
         #[path = "cx/edr_headroom_tests.rs"]
         mod edr_headroom_tests;
+        #[path = "cx/input_source_tests.rs"]
+        mod input_source_tests;
         #[path = "cx/network_status_tests.rs"]
         mod network_status_tests;
         #[path = "cx/provided_tests.rs"]
@@ -615,6 +618,8 @@ pub mod runtime {
         mod glyph_trim_tests;
         #[path = "rest/paragraph_trim_tests.rs"]
         mod paragraph_trim_tests;
+        #[path = "rest/release_hidden_tests.rs"]
+        mod release_hidden_tests;
         #[path = "rest/text_release_tests.rs"]
         mod text_release_tests;
         #[path = "rest_tests.rs"]

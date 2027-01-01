@@ -161,8 +161,9 @@ impl ImageAtlas {
         self.layout_gen
     }
 
-    /// Records still `Pixels` referenced by a painted or elided `El::cache` for the current frame
-    /// and refreshes `last_frame` on any resident slots so shelf grace eviction keeps them warm.
+    /// Records still `Pixels` referenced by a painted or elided `El::cache` for the current frame,
+    /// refreshing `last_frame` on resident slots and keeping matching standalone GPU slots touched
+    /// and pinned across elided frames and idle rest.
     #[doc(hidden)]
     #[inline]
     pub fn note_cached_pixels(&mut self, pixels: &[(Pixels, u64)]) {
@@ -177,8 +178,15 @@ impl ImageAtlas {
         let frame = self.frame;
         for (px, generation) in pixels {
             for level in 0..16 {
-                if let Some(slot) = self.slots.get_mut(&(px.id, level)) {
+                let current_page = self.slots.get_mut(&(px.id, level)).and_then(|slot| {
                     slot.last_frame = frame;
+                    (slot.generation == *generation).then_some(slot.page)
+                });
+                if let Some(page) = current_page
+                    && self.pages.get(page).is_some_and(|p| p.is_standalone_image())
+                    && let Some(touched_page) = self.touch_slot_key((px.id, level))
+                {
+                    self.pin_page_gpu_slot(touched_page);
                 }
             }
             if self.touched_cached_index.is_empty() && self.touched_cached.len() < 16 {
@@ -250,16 +258,31 @@ impl ImageAtlas {
             self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
             return false;
         }
-        self.clear_impl()
+        self.clear_impl(true)
+    }
+
+    /// Like [`Self::clear`], deferring GPU-only reload requests until each dropped image is next
+    /// placed so unseen or covered windows do not trigger a reload loop at rest.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_defer_reloads(&mut self) -> bool {
+        if !rune_core::render_used::image_used() {
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+            self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
+            return false;
+        }
+        self.clear_impl(false)
     }
 
     #[cold]
     #[inline(never)]
-    fn clear_impl(&mut self) -> bool {
+    fn clear_impl(&mut self, notify_reloads: bool) -> bool {
         let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
         let mut reloads = Vec::new();
-        for slot in self.slots.values() {
-            Self::collect_gpu_only_reload(slot, &mut reloads);
+        if notify_reloads {
+            for slot in self.slots.values() {
+                Self::collect_gpu_only_reload(slot, &mut reloads);
+            }
         }
         for (_, track) in self.starts.drain() {
             track.trim();
@@ -606,6 +629,7 @@ impl ImageAtlas {
     }
 
     pub(super) fn finish_gpu_pins(&mut self) {
+        self.gpu_pins.reset_sync_reupload();
         if self.gpu_pins.is_empty() {
             return;
         }

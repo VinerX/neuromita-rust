@@ -115,6 +115,31 @@ impl El {
         self.handlers.on_double_press = Some(handler);
         self
     }
+
+    /// Runs when a pointer press of any button lands on this element or a descendant, after that
+    /// press has queued its focus or blur change and before release.
+    ///
+    /// Nested containers run innermost first, and the pressed descendant's own `on_press` still
+    /// runs on release. Presses on overlays drawn over this element (not inside it) and presses
+    /// blocked by an open modal do not trigger it. Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_press_within<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_press_within_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_press_within_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_press_within = Some(handler);
+        self
+    }
+
+    /// Prevents a primary press on this element's own bare surface (not on a control inside it)
+    /// from running [`El::on_press_within`] on its ancestors.
+    #[inline]
+    pub fn keeps_press_from_within(mut self) -> Self {
+        self.handlers.keeps_press_from_within = true;
+        self
+    }
     /// A middle click (a browser's `auxclick` with the wheel button): the middle button went
     /// down on this element, or one inside it that doesn't take the middle button itself, and
     /// came up over it. A tab closes this way, a row opens in the background. A press that leaves
@@ -323,6 +348,24 @@ impl El {
         self.handlers.claims_drag_axis = Some(horizontal);
         self
     }
+    /// Minimum `|major| / |minor|` travel ratio required for [`El::claims_drag_axis`] to claim a
+    /// drag (default `1.0`, meaning the claimed axis must strictly lead).
+    ///
+    /// Values above `1.0` (for example `1.5` so a horizontal drawer only claims when
+    /// `|dx| >= 1.5 * |dy|`) apply on both touch and mouse; flatter diagonal swipes decline the
+    /// claim so a perpendicular scroll viewport under the finger can pan instead. Values below
+    /// `1.0` and `NaN` clamp to `1.0`; positive infinity disables claiming.
+    pub fn claims_drag_axis_ratio(mut self, ratio: f32) -> Self {
+        let ratio = if ratio.is_finite() {
+            ratio.max(1.0)
+        } else if ratio == f32::INFINITY {
+            f32::INFINITY
+        } else {
+            1.0
+        };
+        self.handlers.claims_drag_axis_ratio = Some(ratio);
+        self
+    }
     /// A finger that lands within `width` points of the window's `edge` (measured across
     /// `[0, safe_inset + width]` using [`Runtime::set_safe_area`](crate::Runtime::set_safe_area)
     /// or browser safe-area insets) and first moves mostly away from it, past the 8 pt touch slop,
@@ -367,8 +410,8 @@ impl El {
     }
     /// A menu button: a mouse's primary button runs [`El::on_press`] as it goes down, and that
     /// press's release runs nothing (the web's Kobalte `Menu.Trigger` opens on `pointerdown`).
-    /// A press that's then cancelled or released elsewhere has already run it. A key, a screen
-    /// reader's Invoke and a finger's tap run it on the click, as without this.
+    /// With [`HasPopup::Menu`](crate::HasPopup::Menu), releasing after dragging onto a leaf menu
+    /// item activates it. Keys, Invoke, and finger taps run on the click, as without this.
     pub fn press_on_down(mut self) -> Self {
         self.handlers.press_on_down = true;
         self

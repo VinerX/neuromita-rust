@@ -18,22 +18,38 @@ impl window_requests::HostState {
         crate::runtime::host_hooks::open_url_system(link)
     }
 
-    /// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN`, or records
-    /// it off a live window.
-    #[cfg(all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    ))]
-    #[doc(hidden)] pub fn open_link_with_token(
-        &mut self,
-        link: &crate::open_url::Link,
-        token: Option<&str>,
-    ) -> Result<(), crate::OpenUrlError> {
-        if !self.open_urls_natively {
-            self.push_url_request(link.url.clone());
-            return Ok(());
-        }
-        crate::runtime::host_hooks::open_url_system_with_token(link, token)
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)] pub fn set_open_url_waker(&mut self, wake: rune_core::Waker) {
+        self.open_url_pending.set_waker(wake);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)] pub fn has_open_url_results(&self) -> bool {
+        self.open_url_pending.has_completed()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)] pub fn open_url_pending_mut(&mut self) -> &mut rune_el::open_url::OpenUrlPending {
+        &mut self.open_url_pending
+    }
+
+    #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+    #[inline]
+    #[doc(hidden)] pub fn push_pending_open_paths(&mut self, requests: Vec<crate::open_path::PathRequest>) {
+        self.pending_open_paths.extend(requests);
+    }
+
+    #[cfg(all(feature = "desktop-shell", not(target_arch = "wasm32")))]
+    #[cfg_attr(
+        not(any(any(test, feature = "test-helpers"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))),
+        allow(dead_code)
+    )]
+    #[inline]
+    #[doc(hidden)] pub fn take_pending_open_paths(&mut self) -> Vec<crate::open_path::PathRequest> {
+        std::mem::take(&mut self.pending_open_paths)
     }
 
     /// Handles URL scheme status, claim, register, and restore requests natively in a live window,
@@ -71,7 +87,133 @@ impl RuntimeCore {
             self.host.push_pending_open_urls(links);
             return;
         }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        if self.host.open_urls_natively {
+            for link in links {
+                let _ = self.open_url_with_token(link, None);
+            }
+            return;
+        }
         self.open_urls_with(links, window_requests::HostState::open_link);
+    }
+
+    /// Launches `link` off the UI thread on Unix desktop with an optional Wayland
+    /// `XDG_ACTIVATION_TOKEN`, or records it in headless runs. Returns `true` when a callback was
+    /// queued synchronously (headless or immediate dispatch failure).
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn open_url_with_token(
+        &mut self,
+        link: crate::open_url::Link,
+        token: Option<&str>,
+    ) -> bool {
+        self.dispatch_open_url_async(
+            link,
+            token,
+            crate::runtime::host_hooks::open_url_system_with_token,
+        )
+    }
+
+    /// Launches a local path request off the UI thread on Unix desktop with an optional Wayland
+    /// `xdg_activation_v1` token, or records it in headless runs.
+    #[cfg(all(
+        feature = "desktop-shell",
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn open_path_with_token(
+        &mut self,
+        request: crate::open_path::PathRequest,
+        token: Option<&str>,
+    ) {
+        if !self.host.open_urls_natively {
+            self.host.push_path_request(request);
+            return;
+        }
+        let verb = request.action.verb();
+        let display = request.path.display().to_string();
+        if let Err(e) = crate::runtime::host_hooks::open_path_native_with_token(request, token) {
+            eprintln!("rune: {verb}({display}): {e}");
+        }
+    }
+
+    /// Dispatches an outgoing link through an asynchronous launcher with a drop-safe
+    /// [`OpenUrlReply`](rune_el::open_url::OpenUrlReply). Returns `true` when a callback was
+    /// queued synchronously onto the frame action queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn dispatch_open_url_async(
+        &mut self,
+        link: crate::open_url::Link,
+        token: Option<&str>,
+        launch: impl FnOnce(
+            &crate::open_url::Link,
+            Option<&str>,
+            Option<rune_el::open_url::OpenUrlReply>,
+        ) -> Result<(), crate::OpenUrlError>,
+    ) -> bool {
+        let callback = link.opened.as_ref().and_then(crate::open_url::Opened::take);
+        if !self.host.open_urls_natively {
+            self.host.push_url_request(link.url.clone());
+            if let Some(f) = callback {
+                self.url_opened(f, Ok(()));
+                return true;
+            }
+            return false;
+        }
+        let (id, reply) = match callback {
+            Some(f) => {
+                let (id, reply) = self.host.open_url_pending_mut().register(f);
+                (Some(id), Some(reply))
+            }
+            None => (None, None),
+        };
+        if let Err(e) = launch(&link, token, reply)
+            && let Some(id) = id
+            && let Some(f) = self.host.open_url_pending_mut().cancel(id)
+        {
+            self.url_opened(f, Err(e));
+            return true;
+        }
+        false
+    }
+
+    /// Whether an off-thread `Tx::open_url_then` result awaits draining.
+    #[inline]
+    #[doc(hidden)] pub fn has_open_url_results(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.host.has_open_url_results()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Moves completed off-thread `Tx::open_url_then` outcomes into the frame action queue.
+    #[doc(hidden)] pub fn take_open_url_results(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let queue = &mut self.frame.queue;
+            self.host.open_url_pending_mut().drain_completed(|f, result| {
+                queue.push(crate::runtime::input::action::Action::UrlOpened(f, result));
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// `open_urls` with the opener as a seam, for tests: each `Tx::open_url_then` callback is
@@ -215,6 +357,28 @@ impl RuntimeCore {
         self.animating
             && self.motion.anim_sources() == AnimSource::TEXT_FILL
             && !self.motion.non_text_fill_animating()
+    }
+
+    /// Whether per-frame background work (`fill_text`, `step_retired_text`, and
+    /// `materialize_eager_scroll_culls`) slices against real wall-clock budgets.
+    ///
+    /// Live window, overlay, web, and embed hosts set `wall_start` and keep their interactive
+    /// frame budgets. Headless runtimes (`wall_start.is_none()`) run those passes without
+    /// wall-clock slicing so `Runtime::frame` settles in the same number of frames regardless of
+    /// CPU speed or CI load.
+    #[inline]
+    #[doc(hidden)] pub fn uses_wall_clock_budgets(&self) -> bool {
+        #[cfg(any(test, feature = "test-helpers"))]
+        if self.motion.force_wall_clock_budgets {
+            return true;
+        }
+        self.wall_start.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn set_force_wall_clock_budgets(&mut self, force: bool) {
+        self.motion.force_wall_clock_budgets = force;
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

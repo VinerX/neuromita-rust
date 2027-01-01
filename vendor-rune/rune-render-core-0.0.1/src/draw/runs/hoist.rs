@@ -83,7 +83,8 @@ impl HoistKey {
             RunPipeline::PinnedShadow
             | RunPipeline::PinnedImage
             | RunPipeline::PinnedImageFast
-            | RunPipeline::PinnedTriangle => None,
+            | RunPipeline::PinnedTriangle
+            | RunPipeline::PinnedGradient => None,
         }
     }
 
@@ -193,6 +194,8 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
         | RunKind::Image
         | RunKind::ImageLarge
         | RunKind::Triangle
+        | RunKind::Gradient
+        | RunKind::GradientLarge
         | RunKind::Other
         | RunKind::Unknown => None,
     }
@@ -390,7 +393,15 @@ pub fn build_run_bounds_from(
         _ => first_changed,
     };
     out.truncate(keep);
-    if i < n
+    if out
+        .last()
+        .is_some_and(|prev| prev.start >= prev.end || prev.end as usize > i)
+    {
+        build_run_bounds(kinds, instances, out);
+        return;
+    }
+    if i > 0
+        && i < n
         && let Some(prev) = out.last_mut()
         && prev.end as usize == i
         && let Some(g) = hoist_group(kinds[i])

@@ -1,16 +1,12 @@
 use super::super::{Decoded, MainThreadMarker, Objects, asset, seek_done};
 use crate::video::{Kind, MediaSource, Shared};
 use rune_core::main_queue::on_main;
+use super::looper::{make_video_output, teardown_looper};
 use rune_objc::av_foundation::{
     AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemDidPlayToEndTimeNotification,
-    AVPlayerItemVideoOutput,
+    AVQueuePlayer,
 };
-use rune_objc::cf::{CFBoolean, CFDictionary, CFNumber};
-use rune_objc::core_video::{
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-};
-use rune_objc::foundation::{NSDictionary, NSNotification, NSNotificationCenter, NSString};
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSString};
 use rune_objc::{AnyObject, BOOL, RcBlock, Retained, autoreleasepool, from_objc_bool, lookup_class};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -19,44 +15,47 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) fn create_player(
     source: &MediaSource,
     headers: &[(String, String)],
+    audio: Option<&crate::video::TrackSource>,
     kind: Kind,
     decoded: &Decoded,
     mtm: MainThreadMarker,
 ) -> Result<(Objects, bool), String> {
     let _ = mtm;
-    let is_local = asset::is_local(source, decoded);
-    let mut asset = asset::player_asset(source, headers, decoded)?;
-    // SAFETY: `asset` is a live `AVURLAsset` and `mtm` proves we are on the main thread.
-    let item = unsafe { AVPlayerItem::with_asset(&asset) };
-    // The item retains the asset, but the loader it resolves through holds its delegate weakly.
-    let stream = asset.take_handle();
+    let (item, stream, is_local) = if let Some(audio) = audio {
+        let (composed, handles) = super::super::compose::compose_tracks(
+            source,
+            headers,
+            &audio.source,
+            &audio.headers,
+        )?;
+        // SAFETY: `composed` is a live `AVMutableComposition` (`AVAsset`) on the main thread.
+        let item = unsafe { AVPlayerItem::with_asset(&composed) };
+        let local = asset::is_local(source, decoded)
+            && asset::is_local(&audio.source, &Decoded::default());
+        (item, handles, local)
+    } else {
+        let is_local = asset::is_local(source, decoded);
+        let mut asset = asset::player_asset(source, headers, decoded)?;
+        // SAFETY: `asset` is a live `AVURLAsset` and `mtm` proves we are on the main thread.
+        let item = unsafe { AVPlayerItem::with_asset(&asset) };
+        // The item retains the asset, but the loader it resolves through holds its delegate weakly.
+        let stream: Vec<_> = asset.take_handle().into_iter().collect();
+        (item, stream, is_local)
+    };
     let output = (kind == Kind::Video).then(|| {
-        // SAFETY: empty key/value slices contain no invalid CoreFoundation pointers.
-        let empty = unsafe { CFDictionary::from_pairs(&[], &[]) };
-        let format = CFNumber::from_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
-        let metal = CFBoolean::from_bool(true);
-        // SAFETY: the three `kCVPixelBuffer*` keys are immutable static `CFStringRef` constants and values are live CF objects.
-        let attributes = unsafe {
-            CFDictionary::from_pairs(
-                &[
-                    kCVPixelBufferPixelFormatTypeKey.cast(),
-                    kCVPixelBufferIOSurfacePropertiesKey.cast(),
-                    kCVPixelBufferMetalCompatibilityKey.cast(),
-                ],
-                &[format.as_type_ref(), empty.as_type_ref(), metal.as_type_ref()],
-            )
-        };
-        // SAFETY: `CFDictionary` and `NSDictionary` are toll-free bridged, and the reference does not outlive `attributes`.
-        let attributes = unsafe { &*attributes.as_ptr().cast::<NSDictionary>() };
-        // SAFETY: `attributes` maps valid `kCVPixelBuffer*` keys to matching CF values.
-        let output = unsafe { AVPlayerItemVideoOutput::with_pixel_buffer_attributes(Some(attributes)) };
-        output.set_suppresses_player_rendering(true);
+        let output = make_video_output(true, false);
         item.add_output(&output);
         output
     });
+    // SAFETY: `mtm` proves we are on the main thread.
+    let queue = unsafe { AVQueuePlayer::new() }
+        .ok_or_else(|| "AVQueuePlayer allocation failed".to_owned())?;
     // SAFETY: `item` is a fresh unattached `AVPlayerItem` and `mtm` proves we are on the main thread.
-    let player = unsafe { AVPlayer::with_player_item(Some(&item)) };
-    // SAFETY: `Pause` is valid for a plain `AVPlayer` (unlike `Advance`).
+    unsafe { queue.insert_item(&item, None) };
+    // SAFETY: `AVQueuePlayer` is a subclass of `AVPlayer`.
+    let player: Retained<AVPlayer> = unsafe { queue.clone().cast() };
+    // SAFETY: `Pause` is valid for `AVQueuePlayer`; `AVPlayerLooper` switches it to `Advance` only
+    // while native looping is enabled.
     unsafe { player.set_action_at_item_end(AVPlayerActionAtItemEnd::Pause) };
     if is_local {
         // Local files have no network stream to buffer; disabling AVFoundation's buffering-rate
@@ -66,7 +65,39 @@ pub(super) fn create_player(
     }
     let ended = Arc::new(AtomicBool::new(false));
     let end_observer = observe_end(&item, Arc::clone(&ended));
-    Ok((Objects { player, item, output, end_observer, ended, _stream: stream, pip: None }, is_local))
+    #[cfg(target_os = "ios")]
+    let ios_session = (kind == Kind::Audio)
+        .then(|| crate::audio::ios::acquire_playback_session().ok())
+        .flatten();
+    Ok((
+        Objects {
+            player,
+            queue,
+            item,
+            output,
+            has_alpha: false,
+            looper: None,
+            end_observer,
+            ended,
+            _stream: stream,
+            #[cfg(target_os = "ios")]
+            _ios_session: ios_session,
+            pip: None,
+        },
+        is_local,
+    ))
+}
+
+/// Replaces the `AVPlayerItemDidPlayToEndTimeNotification` observer with one watching `item`.
+/// Main thread only.
+pub(super) fn replace_end_observer(objects: &mut Objects, item: &AVPlayerItem) {
+    if let Some(token) = objects.end_observer.take()
+        && lookup_class(c"NSNotificationCenter").is_some()
+    {
+        NSNotificationCenter::default_center().remove_observer(&token);
+    }
+    objects.ended.store(false, Ordering::Release);
+    objects.end_observer = observe_end(item, Arc::clone(&objects.ended));
 }
 
 fn observe_end(item: &AVPlayerItem, ended: Arc<AtomicBool>) -> Option<Retained<AnyObject>> {
@@ -133,13 +164,19 @@ pub(in super::super) fn release_objects(mut objects: Objects) {
         }
         objects.player.pause();
         objects.player.cancel_pending_prerolls();
+        if let Some(looper) = objects.looper.take() {
+            teardown_looper(looper);
+        }
         objects.item.cancel_pending_seeks();
         if let Some(output) = &objects.output {
             objects.item.remove_output(output);
         }
+        for stream in &objects._stream {
+            stream.cancel();
+        }
         let item_asset = objects.item.asset();
-        // SAFETY: called on the main thread; clearing the current item accepts `None`.
-        unsafe { objects.player.replace_current_item(None) };
+        // SAFETY: called on the main thread; any `AVPlayerLooper` was disabled and dropped above.
+        unsafe { objects.queue.remove_all_items() };
         item_asset.cancel_loading();
         drop(objects);
     });

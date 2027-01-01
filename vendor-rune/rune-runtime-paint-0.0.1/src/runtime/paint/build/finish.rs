@@ -156,7 +156,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, unclamped_r3, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
-            let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)));
+            let (eff_brightness, smart_invert_exempt, eff_color_matrix, eff_font_smoothing) = {
+                let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                let (b, si, cm) = self.node_eff_color_filters(i, pc);
+                let fs = self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.font_smoothing).or(pc.font_smoothing);
+                (b, si, cm, fs)
+            };
             if (eff_brightness - 1.0).abs() > 1e-6 || eff_color_matrix.is_some() {
                 self.apply_node_color_filters_cold(i, first_instance, eff_brightness, eff_color_matrix);
             }
@@ -187,12 +192,41 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     glyphs_clear, r, r_paint_exact, sc, clip, fade, fade_origin, rounded, layer_round, has_fade,
                 );
             }
+            if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() {
+                self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt);
+            }
             if self.paint.spatial.has_open() {
                 if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
                     self.paint.spatial.mark_active_rigid_spilled();
                     self.disable_keep_for_spatial_retry();
                 } else {
-                    self.tag_spatial_node_instances(i, first_instance, in_open_layer || !layers.is_empty() || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || isolate || is_flight || raised);
+                    let layer_blocked = (in_open_layer || !layers.is_empty() || isolate)
+                        && !super::layers::open_layers_spatial_foldable(&self.paint.spatial, &self.instances, layers, self.surfaces.len());
+                    let blocked = layer_blocked || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || is_flight || raised;
+                    #[cfg(debug_assertions)]
+                    if blocked && !self.paint.spatial.needs_retry {
+                        if !is_flight {
+                            let culprit = if layer_blocked && !in_cache && !open_cache && own_turn.is_none() && turn_index == 0 && !raised {
+                                layers.last().map_or(i, |&(o, ..)| o)
+                            } else {
+                                i
+                            };
+                            let n = self.tree.node(culprit);
+                            let reason = if in_cache || open_cache {
+                                "`El::cache`"
+                            } else if own_turn.is_some() || turn_index != 0 {
+                                "a rotation or transform"
+                            } else if raised {
+                                "a raised element"
+                            } else {
+                                spatial::spill_warn::describe_layer_spill(n)
+                            };
+                            let culprit_id = n.id;
+                            self.paint.spatial.mark_active_spilled_for(culprit_id, reason);
+                        }
+                        self.spill_active_spatial();
+                    }
+                    self.tag_spatial_node_instances(i, first_instance, blocked);
                 }
             }
             if self.track_marks {
@@ -229,6 +263,21 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     && eff_color_matrix.is_none();
                 self.finish_direct_fill_slot(i, direct_ok);
             }
+            #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+            if self.paint.fast.get().is_some_and(|f| {
+                f.pending_live_text.is_some()
+                    || (!f.live_text_slots.is_empty()
+                        && self.tree.node(i).text().is_some_and(|t| t.cold.get().is_some_and(|c| c.live.is_some())))
+            }) {
+                let lt_ok = !isolate && !own_faded && !in_open_layer && !in_cache && !skip_paint
+                    && !is_flight && !raised && !opens_snap_layer && snap_layer == 0
+                    && own_turn.is_none() && turn_index == 0 && cover.is_none() && p.mask.is_none()
+                    && !self.paint.node_animated_icon && layer_round.is_none() && faded_slot.is_none()
+                    && (eff_brightness - 1.0).abs() <= 1e-6 && eff_color_matrix.is_none();
+                self.finish_live_text_slot(i, lt_ok, paint_content::live_text::LiveTextPost {
+                    r, r_paint_exact, sc, clip, fade, fade_origin, rounded, mark,
+                });
+            }
             let pre_child_clip = clip;
             let child_round = border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             let outer_fade = (fade, fade_origin);
@@ -259,7 +308,23 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let nested_fade = self.paint.spatial.has_open()
                 && (spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade))
                 && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid());
-            if self.paint.spatial.has_open() && (!layers.is_empty() || (nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled))) { self.spill_active_spatial(); }
+            if self.paint.spatial.has_open()
+                && ((!layers.is_empty() && !super::layers::open_layers_spatial_foldable(&self.paint.spatial, &self.instances, layers, self.surfaces.len()))
+                    || (nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled)))
+            {
+                #[cfg(debug_assertions)]
+                {
+                    let (culprit, reason) = if nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled) {
+                        (i, "a nested soft-edge fade")
+                    } else {
+                        let o = layers.last().map_or(i, |&(o, ..)| o);
+                        (o, spatial::spill_warn::describe_layer_spill(self.tree.node(o)))
+                    };
+                    let culprit_id = self.tree.node(culprit).id;
+                    self.paint.spatial.mark_active_spilled_for(culprit_id, reason);
+                }
+                self.spill_active_spatial();
+            }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
                 Some(self.setup_node_inh_cold(
@@ -310,6 +375,11 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let group_rect = if hover_owner {
                 if !group_hidden { rect_pt } else { intersect(rect_pt, pc_group_rect) }
             } else { pc_group_rect };
+            let target_opacity_hidden = pcold.target_opacity_hidden
+                || ((effective_opacity > 0.001 || hit_opacity > 0.001)
+                    && (n.vis.opacity <= 0.001
+                        || n.vis.cold.get().is_some_and(|vc| vc.layer_opacity <= 0.001))
+                    && tree_has_any_child(&self.tree, &self.scene, i, None));
             let held_moving = pinh.held_moving() || own_scale_moving || cover.is_some();
             let next_screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             let next_snap_parent = snap_rest.filter(|_| {
@@ -346,10 +416,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 && eff_brightness == 1.0
                 && eff_color_matrix.is_none()
                 && !smart_invert_exempt
+                && eff_font_smoothing.is_none()
                 && pressed == 0.0
                 && press_to.is_none()
                 && group_rect == inh::DEFAULT_GROUP_RECT
                 && !group_hidden
+                && !target_opacity_hidden
                 && scale == 1.0
                 && scale_target == 1.0
                 && scale_lands_at_one
@@ -380,10 +452,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 && eff_brightness == pcold.brightness
                 && eff_color_matrix == pcold.color_matrix
                 && smart_invert_exempt == pcold.smart_invert_exempt
+                && eff_font_smoothing == pcold.font_smoothing
                 && pressed == pcold.pressed
                 && press_to == pcold.press_to
                 && group_rect == pc_group_rect
                 && group_hidden == pcold.group_hidden
+                && target_opacity_hidden == pcold.target_opacity_hidden
                 && (scale_motion != ScaleMotion::Still || (scale, anchor, anchor_to) == pcold.still)
                 && (held_moving || (scale, anchor, anchor_to) == pcold.held)
                 && scale_target == pcold.scale_target
@@ -441,11 +515,13 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     eff_brightness,
                     eff_color_matrix,
                     smart_invert_exempt,
+                    eff_font_smoothing,
                     cover_offset,
                     pressed,
                     press_to,
                     group_rect,
                     group_hidden,
+                    target_opacity_hidden,
                     scale,
                     scale_motion,
                     held_moving,
@@ -530,7 +606,30 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                         && !self.paint.pixel_snap.or_init().node_gliding(self.tree.node(i).id)
                         && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.or_init().layer_settled(snap_layer));
-                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
+                let keep_base = !self.paint.node_animated_icon && own_turn.is_none() && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0);
+                // A versioned shape under a turned ancestor's open layer cannot be `keep_copy`'d
+                // (`rec.keep()` stays `false`), yet can still splice in place on an active frame
+                // when `turn_index != 0` is the sole reason `keep_painted` would reject it.
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                let turned_shape_cand = turn_index != 0
+                    && keep_base
+                    && in_open_layer
+                    && self.tree.has_versioned_shapes()
+                    && self.tree.node(i).vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).is_some_and(|sb| sb.is_versioned());
+                #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+                let turned_shape_cand = false;
+                self.keep_painted(i, keep_base && (turn_index == 0 || turned_shape_cand), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding: if snap_layer != 0 && snap_kept { pos_gliding } else { gliding }, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                if turned_shape_cand {
+                    let splice_ok = self.paint.keep.get().is_some_and(|k| k.recording && !k.in_lifted && k.recs.get(i).is_some_and(|r| r.keep()));
+                    if splice_ok {
+                        self.paint.keep.or_insert().recs[i].set_keep(false);
+                        let nid = self.tree.node(i).id;
+                        if let Some(slot) = self.paint.fast.get_mut().and_then(|f| f.shape_slots.get_mut(&nid)) {
+                            slot.turned_splice_ok = true;
+                        }
+                    }
+                }
             }
     }
 

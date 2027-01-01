@@ -188,7 +188,9 @@ pub(super) fn push_span_line_height_modes(
         match mode {
             LineHeightMode::Relative => {
                 arena.push(range.clone(), Prop::LineHeight(LineHeight::Absolute(abs_px)));
-                for rr in resized_ranges {
+                let first = resized_ranges.partition_point(|rr| rr.end <= range.start);
+                for rr in &resized_ranges[first..] {
+                    if rr.start >= range.end { break; }
                     let lo = rr.start.max(range.start);
                     let hi = rr.end.min(range.end);
                     if lo < hi {
@@ -268,17 +270,22 @@ impl TextSystem {
         has_ctrl: bool,
     ) -> bool {
         if has_ctrl { return false; }
-        let mut single: Option<(u64, u32, crate::fonts::blob::FontBlob)> = None;
+        let mut single: Option<(u64, u32, Option<crate::fonts::collection::FamilyId>, crate::fonts::blob::FontBlob)> = None;
         for run in &layout.shaped.runs {
             if run.font_size <= 0.0 || crate::is_hidden_size(run.font_size) { return false; }
             let f = &layout.shaped.faces[run.face_id as usize];
             match &single {
-                Some((id, idx, _)) if *id == f.blob.id() && *idx == f.index => {}
+                Some((id, idx, _, _)) if *id == f.blob.id() && *idx == f.index => {}
                 Some(_) => return false,
-                None => single = Some((f.blob.id(), f.index, f.blob.clone())),
+                None => single = Some((f.blob.id(), f.index, f.family, f.blob.clone())),
             }
         }
-        let Some((_, idx, blob)) = single else { return false };
+        let Some((_, idx, fam_id, blob)) = single else { return false };
+        if !self.font_state.family_size_adjust.is_empty()
+            && self.font_state.face_family_size_adjust(&blob, idx, fam_id).is_some()
+        {
+            return false;
+        }
         #[cfg(any(windows, test))]
         if crate::fonts::optical_scale::scale_for_font(&blob, idx).is_some() {
             return false;
@@ -543,7 +550,7 @@ impl TextSystem {
         for s in &mut scratch.stacks {
             s.clear();
         }
-        scratch.stack_primary_lens = [0; 6];
+        scratch.stack_primary_lens = [0; 8];
         scratch.routed.clear();
         for (range, route) in &scratch.routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -570,7 +577,7 @@ impl TextSystem {
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
-                Route::Emoji => {}
+                Route::Emoji | Route::TextEmoji => {}
                 Route::Keyboard => {
                     if keyboard_families.is_empty() {
                         continue;
@@ -695,10 +702,11 @@ impl TextSystem {
         text: &str,
         family: Family,
         allow_keyboard_route: bool,
+        text_emoji_fallback: fallback::TextEmojiFallback,
         flat_styles: &[crate::SpanStyle],
         scratch: &mut ShapeScratch,
     ) {
-        fallback::routes_into(text, &mut scratch.routes);
+        fallback::routes_into_with(text, text_emoji_fallback, &mut scratch.routes);
         if !scratch.routes.is_empty() {
             scratch.dirty |= crate::layout::shape_styles::DIRTY_ROUTES;
         }
@@ -728,7 +736,7 @@ impl TextSystem {
         if scratch.routes.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
-        let has_emoji = scratch.routes.iter().any(|(_, r)| *r == Route::Emoji);
+        let has_emoji = scratch.routes.iter().any(|(_, r)| matches!(r, Route::Emoji | Route::TextEmoji));
         let preferred_emoji = if has_emoji {
             self.preferred_emoji_family_names()
         } else {

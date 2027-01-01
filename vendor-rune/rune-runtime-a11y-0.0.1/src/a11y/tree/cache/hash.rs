@@ -232,7 +232,8 @@ impl InhState {
     if anc_exiting {
         raw |= InhFlags::ANC_EXITING;
     }
-    if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only()) {
+    let pn_has_line_widgets = pn.text_spec().is_some_and(|t| !t.cold.line_widgets.is_empty());
+    if up.flags.has(InhFlags::ANC_READ_ONLY) || (!pn_has_line_widgets && pn.a11y.more.as_ref().is_some_and(|m| m.read_only())) {
         raw |= InhFlags::ANC_READ_ONLY;
     }
     if anc_secondary_press {
@@ -424,6 +425,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         n.text_cut(view.geom(), view.scale()),
         { let g = view.geom(); g.target_of(n, g.origin(i)) == [0.0; 4] },
         n.hidden(),
+        n.inert(),
         is_tf,
     ])
     .hash(&mut h);

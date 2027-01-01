@@ -24,6 +24,8 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
 mod text_delegate;
+mod text_edit;
+#[doc(hidden)] pub use text_edit::edit_op;
 pub(crate) use text_delegate::{
     delegates_text_edit, emitted_text_hash as emitted_delegated_text_hash,
 };
@@ -284,6 +286,13 @@ const LINE: f64 = 40.0;
             }
             host.queue_a11y(path.to_string(), A11yAct::Step(delta), queued_fence);
         }
+        (Ak::ReplaceSelectedText, None) if has_access && matches!(request.data, Some(ActionData::Edit(_))) => {
+            let Some(ActionData::Edit(op)) = &request.data else {
+                return Err(SemanticActionRejection::Unsupported);
+            };
+            let secure = n.is_secure();
+            return text_edit::queue(host, &path, op, has_access, editable, secure, queued_fence);
+        }
         (Ak::ReplaceSelectedText, None) if editable => match &request.data {
             Some(ActionData::Value(v)) => host.queue_a11y(path.to_string(), A11yAct::Replace(rune_core::zeroize::Zeroizing::new(v.to_string())), queued_fence),
             _ => return Err(SemanticActionRejection::Unsupported),
@@ -469,13 +478,18 @@ fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
 
 #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[doc(hidden)] pub fn queue_delegate(host: &mut SemanticHost<'_>, i: usize, action: Ak) -> bool {
-    let node_id = host.view().node(i).id;
+    let view = host.view();
+    let node_id = view.node(i).id;
+    let proxy = view.node(i).a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()).then_some(node_id);
+    if proxy.is_some() && !explicit_a11y_allowed(view, i, action) {
+        return false;
+    }
     let fence = QueuedActionFence {
         target: element_id(node_id),
         node_id,
         fence: SemanticActionFence::Unfenced,
     };
-    queue_delegate_to(host, i, action, None, fence)
+    queue_delegate_to(host, i, action, proxy, fence)
 }
 
 /// Queues a delegated accessibility action for node `i` if it is enabled, allowed, not
@@ -556,13 +570,14 @@ fn queue_delegate_to(
         }
         A11yAct::SetValue(value) => crate::runtime::hooks::a11y_edit_set_value(host, app, path, value, tx),
         A11yAct::Replace(value) => crate::runtime::hooks::a11y_edit_replace(host, app, path, value, tx),
+        A11yAct::Edit(op) => crate::runtime::hooks::a11y_edit_op(host, app, path, *op, tx),
         A11yAct::Select(a, b) => crate::runtime::hooks::a11y_edit_select(host, app, path, a, b, tx),
         A11yAct::SelectText(sel) => {
             let SelectTextAct { anchor_path, anchor, focus_path, focus } = *sel;
             host.set_caret_browse_selection(app, &path, anchor_path.into_string(), anchor, focus_path.into_string(), focus)
         }
         A11yAct::ScrollIntoView => {
-            tx.scroll_into_view(path);
+            tx.cold_mut().scroll_to.push(rune_el::runtime::ScrollReveal::into_view_all(None, path));
             true
         }
         A11yAct::Scroll { x, y, pages } => {

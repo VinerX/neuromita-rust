@@ -25,15 +25,17 @@ license = "MIT"
 
 [features]
 default = [
+    "dx12-backend",
     "effects-shaders",
     "metal-backend",
     "metal-wgsl-compiler",
     "uber-shaders",
     "wgsl-compiler",
 ]
-direct-dx12 = []
+direct-dx12 = ["dx12-backend"]
 direct-vulkan = []
 direct-webgpu = []
+dx12-backend = []
 effects-shaders = []
 gles = []
 metal-backend = [
@@ -71,8 +73,16 @@ name = "dx12_upload_barriers"
 path = "tests/dx12_upload_barriers.rs"
 
 [[test]]
+name = "empty_pipeline_cache"
+path = "tests/empty_pipeline_cache.rs"
+
+[[test]]
 name = "metal_staging"
 path = "tests/metal_staging.rs"
+
+[[test]]
+name = "metal_subgroups"
+path = "tests/metal_subgroups.rs"
 
 [[test]]
 name = "vulkan_backend"
@@ -99,6 +109,12 @@ default-features = false
 
 [dev-dependencies.rune-wgsl]
 path = '..\rune-wgsl'
+features = [
+    "hlsl",
+    "msl",
+    "spv",
+]
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
@@ -123,6 +139,8 @@ features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.rune-vk-ffi]
 path = '..\rune-vk-ffi'
@@ -143,7 +161,9 @@ path = '..\rune-win32'
 
 [target.'cfg(target_vendor = "apple")'.dependencies.libc]
 version = "0.2.191"
+features = ["std"]
 optional = true
+default-features = false
 
 [target.'cfg(target_vendor = "apple")'.dependencies.rune-objc]
 path = '..\rune-objc'
@@ -187,4 +207,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

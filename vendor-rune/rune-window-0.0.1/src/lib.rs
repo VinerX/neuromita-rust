@@ -26,12 +26,19 @@
 )]
 #![deny(unsafe_code)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 pub mod backend;
 pub mod cursor;
 pub mod dpi;
 pub mod event;
 pub mod event_loop;
 pub mod icon;
+pub mod io_source;
 pub mod keyboard;
 #[cfg(all(target_os = "macos", feature = "macos"))]
 pub(crate) mod macos;

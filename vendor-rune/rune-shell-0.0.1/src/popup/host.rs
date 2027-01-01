@@ -11,33 +11,25 @@ use rune_core::fx::FxHashMap;
 
 use crate::WindowHandle;
 
+#[doc(hidden)] pub mod a11y;
 #[doc(hidden)] pub mod backend;
+mod clipboard;
 #[doc(hidden)] pub mod content;
+mod drop_target;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod motion;
 #[doc(hidden)] pub mod runtime;
+#[doc(hidden)] pub mod shared;
+#[doc(hidden)] pub mod simulated;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[doc(hidden)] pub mod unix;
 #[cfg(not(any(test, feature = "test-hooks", target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))))]
 #[allow(unused_imports)] use backend::BackendOpenRequest;
 use backend::HostBackend;
-#[cfg(target_os = "macos")]
-use backend::MacBackend;
 #[doc(hidden)] pub use backend::PresentOutcome;
-#[cfg(not(any(
-    target_os = "windows",
-    all(unix, not(target_os = "ios"), not(target_os = "android"))
-)))]
-use backend::UnsupportedBackend;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
-use backend::WaylandBackend;
-#[cfg(target_os = "windows")]
-use backend::Win32Backend;
 #[cfg(any(test, feature = "test-hooks", target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
 #[doc(hidden)] pub use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, PopupBackend};
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-use unix::UnixDesktopBackend;
 use content::PopupContent;
 use input::HostPointerFocus;
 use motion::PopupClock;
@@ -111,6 +103,7 @@ struct PopupEntry {
     dismiss_on_escape: bool,
     dismiss_on_parent_deactivate: bool,
     return_focus_on_dismiss: bool,
+    passive: bool,
     subtree_focus: SubtreeFocus,
     scale_authority: ScaleAuthority,
     frame_wait: PendingFrameWait,
@@ -178,10 +171,13 @@ pub struct PopupHost {
     order: Vec<PopupId>,
     notifications: VecDeque<PopupNotification>,
     actions: Option<PopupActionQueue>,
+    clipboard: clipboard::HostClipboard,
+    #[cfg(any(test, feature = "test-hooks"))] a11y: a11y::HostA11y,
     pointer_focus: HostPointerFocus,
     retry: FrameRetryState,
     clock: PopupClock,
     pending_parent_focus_restore: bool,
+    shared: Option<Box<shared::SharedHostState>>,
     backend: HostBackend,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -204,22 +200,17 @@ impl Default for PopupHost {
 
 impl PopupHost {
     /// Creates an unbound [`PopupHost`] (call [`Self::bind_window`] before opening native popups).
+    ///
+    /// Inside a headless runtime (`App::headless_runtime`, `HeadlessStepper`, or `--snap`),
+    /// automatically adopts the simulated backend sized to the headless window's viewport so
+    /// popups can open, place, receive input, and appear in snapshots without a display.
     pub fn new() -> Self {
-        let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
-        let backend = HostBackend::Mac(MacBackend::new(_host_id));
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-        let backend = HostBackend::Unix(UnixDesktopBackend::new(_host_id));
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
-        let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
-        #[cfg(target_os = "windows")]
-        let backend = HostBackend::Win32(Win32Backend::new());
-        #[cfg(not(any(
-            target_os = "windows",
-            all(unix, not(target_os = "ios"), not(target_os = "android"))
-        )))]
-        let backend = HostBackend::Unsupported(UnsupportedBackend);
-        Self::from_backend(backend)
+        let host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((w, h, scale)) = rune_host::app::headless_run::headless_popup_viewport() {
+            return Self::from_simulated_viewport(host_id, (w, h), scale);
+        }
+        Self::from_backend(HostBackend::native(host_id))
     }
 
     /// Creates a [`PopupHost`] bound to `parent`. Serial capture stays lazy until a grabbing popup
@@ -259,10 +250,13 @@ impl PopupHost {
             order: Vec::new(),
             notifications: VecDeque::new(),
             actions: None,
+            clipboard: clipboard::HostClipboard::default(),
+            #[cfg(any(test, feature = "test-hooks"))] a11y: a11y::HostA11y::default(),
             pointer_focus: HostPointerFocus::Outside,
             retry: FrameRetryState::Idle,
             clock: PopupClock::System,
             pending_parent_focus_restore: false,
+            shared: None,
             backend,
             _not_send_sync: PhantomData,
         }
@@ -283,7 +277,28 @@ impl PopupHost {
         if let Some(baseline) = self.backend.as_ref().peek_input_serial(Some(&parent)) {
             self.last_observed_wire_serial = Some(baseline);
         }
+        self.clipboard.set_window(&parent);
         self.parent = Some(parent);
+    }
+
+    /// Binds (or rebinds) this host to a parent [`OverlayHandle`](rune_host::overlay::OverlayHandle)
+    /// (such as a Wayland `zwlr_layer_surface_v1` panel or bar), dismissing any popups belonging to
+    /// an earlier parent surface and invalidating stale input serials.
+    pub fn bind_overlay<T: 'static>(&mut self, parent: &rune_host::overlay::OverlayHandle<T>) {
+        if self.has_live_popups() {
+            self.dismiss_all(PopupDismissReason::ParentClosed);
+        }
+        self.serials.invalidate_all();
+        self.parent = None;
+        self.clipboard.set_overlay(parent);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(snap) = *crate::sync::lock_unpoisoned(&parent.shared.core.wayland_layer_popup) {
+            self.scale_factor = sanitize_scale_factor(snap.scale);
+        }
+        self.backend.as_mut().attach_overlay(std::sync::Arc::clone(&parent.shared.core));
+        if let Some(baseline) = self.backend.as_ref().peek_input_serial(None) {
+            self.last_observed_wire_serial = Some(baseline);
+        }
     }
 
     /// Installs a custom UI-thread wake callback invoked whenever new backend popup events arrive
@@ -461,6 +476,7 @@ impl PopupHost {
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
                 passive: spec.is_passive(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
+                dismiss_on_outside_click: spec.dismisses_on_outside_click(),
                 native_shadow: spec.has_native_shadow(),
                 shadow_insets: spec.get_shadow_insets(),
             },
@@ -498,6 +514,7 @@ impl PopupHost {
                 dismiss_on_escape: spec.dismisses_on_escape(),
                 dismiss_on_parent_deactivate: spec.dismisses_on_parent_deactivate(),
                 return_focus_on_dismiss: spec.restores_parent_focus(),
+                passive: spec.is_passive(),
                 subtree_focus: SubtreeFocus::None,
                 scale_authority: ScaleAuthority::Parent,
                 frame_wait: PendingFrameWait::None,
@@ -645,7 +662,11 @@ impl PopupHost {
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
         let now = self.clock.now();
         let deferred = self.drain_backend_events(now);
+        self.poll_clipboard(now);
+        self.poll_a11y_receive(now);
         self.flush_dirty_popups(&deferred, now);
+        self.sync_drop_targets();
+        self.sync_a11y();
         if !self.has_retryable_frames() {
             self.reset_frame_retry();
         }
@@ -662,7 +683,9 @@ impl PopupHost {
         self.entries.get(&id).map(|e| &e.state)
     }
 
-    /// Latest committed rectangle in immediate-parent content-local logical points for `id`.
+    /// Latest committed rectangle for `id` in immediate-parent logical points (for root popups,
+    /// window points including any Rune-drawn title bar, matching `Tx::read_layout` and
+    /// `Tx::read_presented`; see [`PopupPlacement`](super::PopupPlacement)).
     pub fn configured_rect(&self, id: PopupId) -> Option<PopupAnchorRect> {
         self.entries.get(&id).and_then(|e| e.state.rect())
     }
@@ -751,20 +774,15 @@ impl PopupHost {
         self.apply_effects(id, effects, Some(deferred), now);
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)] pub fn content_motion_state(&self, id: PopupId) -> Option<PopupMotionState> {
-        self.entries
-            .get(&id)?
-            .content
-            .as_deref()
-            .map(PopupContent::motion_state)
-    }
 }
 
 impl Drop for PopupHost {
     fn drop(&mut self) {
         self.dismiss_all(PopupDismissReason::HostShutdown);
         for id in self.order.drain(..).rev() {
+            if let Some(c) = self.entries.get_mut(&id).and_then(|e| e.content.as_deref_mut()) {
+                c.detach_a11y();
+            }
             self.backend.as_mut().destroy(id);
         }
         self.entries.clear();

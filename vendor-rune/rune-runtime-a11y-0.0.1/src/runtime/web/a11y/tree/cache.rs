@@ -27,7 +27,7 @@ use buf::MirrorWalkStats;
 use buf::{
     CachedWebNode, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_INLINE_CANDIDATE, F_MERGED_INTO_PREV,
     F_EVAL_MASK, F_NON_CONTIG, F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp,
-    INH_IN_CONTROL, INH_PAGE_SELECT, NONE, OpenRec, WebInh, covers_all_unchanged, opt_to_u32,
+    INH_IN_CONTROL, INH_IN_TABLIST, INH_PAGE_SELECT, NONE, OpenRec, WebInh, covers_all_unchanged, opt_to_u32,
     push_reused_span, sum_shifts, u32_to_opt,
 };
 use eval::{EvalEnv, stamp_buf_meta};
@@ -75,7 +75,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             zoom_bits: zoom.to_bits(), env_scale_bits: self.env.scale.to_bits(),
             page_offset_bits: self.page_offset().to_bits(), labels_epoch: crate::labels::epoch(),
             root_flow, root_lang, is_page, web_automation: self.host.web_automation,
-            web_focus_default: self.commit.defaults.web_focus, has_portal,
+            web_focus_default: self.commit.defaults.web_focus,
+            labelled_buttons_keep_text: self.commit.defaults.labelled_buttons_keep_text, has_portal,
         };
         let prev_build_id = cache.cur.build_id;
         let prev_has_dup_keys = cache.cur.has_dup_keys;
@@ -446,7 +447,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             );
 
             // Reuse unchanged container head while still walking its dirty descendants.
-            if contiguous && let Some(o) = matched_o {
+            if contiguous && (entering.bits & INH_IN_TABLIST) == 0 && let Some(o) = matched_o {
                 let prev_r = prev_nodes[o];
                 let pp1 = prev_r.flags & F_EVAL_MASK;
                 if prev_r.id == n.id && prev_r.epoch == n.epoch() && (pp1 & F_NON_CONTIG) == 0
@@ -459,7 +460,9 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     && ev.rect_bits == prev_r.rect_bits && ev.scroll_bits == prev_r.scroll_bits
                     && ev.geom_hash == prev_r.geom_hash
                     && prev_r.items_start != NONE && prev_r.own_kind != OWN_NONE
+                    && !(n.role() == "heading" && n.text_spec().is_none())
                     && prev_r.own_items_end > prev_r.items_start && prev_r.inh == entering
+                    && (n.role() != "tablist" || prev_r.own_items_end == prev_r.items_start + 1)
                 {
                     let (old_is, own_len) = (prev_r.items_start as usize, (prev_r.own_items_end - prev_r.items_start) as usize);
                     let (old_outer, new_is) = (u32_to_opt(prev_r.outer_parent), stage.new_items_len);

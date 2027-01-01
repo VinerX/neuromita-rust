@@ -137,7 +137,7 @@ impl TextSystem {
             let flow = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow());
             let shape = spec.shape_key.map(|k| hash::directed(k, flow.base()));
             let single_spans = if effective_proof.is_paint_only() { &[][..] } else { spec.spans };
-            let single = TextInput { spans: single_spans, shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
+            let single = TextInput { spans: single_spans, shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, balance: false, dir: TextDir::Fixed(flow), ..*spec };
             match prev {
                 PrevLayout::Owned(TextLayout::Single(rc)) if !spec.redacted && rc.has_styles_or_lines() => self.layouts.recycle_owned_layout(rc),
                 PrevLayout::Owned(TextLayout::Paragraphs(pl)) => self.retire_paragraph_layout(pl),
@@ -300,7 +300,7 @@ impl TextSystem {
         let style_key = {
             let mut h = hash::KeyHasher::default();
             (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order(), forced).hash(&mut h);
-            hash::mix_language(h.finish(), spec.language)
+            hash::mix_font_extras(hash::mix_wrap_trailing_spaces(hash::mix_word_break(hash::mix_language(h.finish(), spec.language), spec.word_break), spec.wrap_trailing_spaces), spec.word_spacing, spec.font_width, spec.font_synthesis)
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
         // touched: those before it and after it keep their keys (`reuse_keys`), so a keystroke or
@@ -315,7 +315,7 @@ impl TextSystem {
         let keyed_hint = valid_hint.map(|(h, _)| h);
         let rebreak = prev_rc.as_deref().is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
-        let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
+        let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && spec.word_break == crate::WordBreak::Normal && !spec.wrap_trailing_spaces && spec.has_default_font_extras() && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let take_owned_key = match take_prev { TakePrev::EditSplice(k) => Some(k), _ => None };
         let mut reject_two = false;
@@ -377,10 +377,12 @@ impl TextSystem {
         let measuring = source.prev().is_some_and(|p| p.waiting()) && max_width == Some(0.0) && !spec.wrap_anywhere;
         let mut ascii: Option<Option<Rc<AsciiLine>>> = None;
         if can_defer && (measuring || edited > LAZY_MIN && count_newlines(&bytes[at..at + edited]) >= LAZY_MIN) {
-            ascii = Some(
-                self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
-                    .filter(|a| !spec.by_line || a.fixed_pitch),
-            );
+            let probed = self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                .filter(|a| !spec.by_line || a.fixed_pitch);
+            if let Some(m) = probed.as_deref() {
+                self.warm_ascii_span_cells(m, style, scale, spec.wrap_anywhere, spec.element_features, &layout_spans, layout_disjoint);
+            }
+            ascii = Some(probed);
         }
         // Read-only `by_line` blocks keep only the final line eager (for streaming `stream_height_lag`),
         // deferring all earlier eligible ASCII lines until `fill_visible_by_line` shapes visible rows;
@@ -413,7 +415,11 @@ impl TextSystem {
                     source.old_slice().len() - cand_tail_start
                 } else {
                     let tail_ascii = if can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN) {
-                        ascii.get_or_insert_with(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
+                        let m = ascii.get_or_insert_with(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref();
+                        if let Some(m) = m {
+                            self.warm_ascii_span_cells(m, style, scale, spec.wrap_anywhere, spec.element_features, &layout_spans, layout_disjoint);
+                        }
+                        m
                     } else { None };
                     let tail_runs = if let Some(m) = tail_ascii {
                         let fw = fw_cfg(m);

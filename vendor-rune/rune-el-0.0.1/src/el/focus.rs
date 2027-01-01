@@ -56,7 +56,7 @@ use crate::states::downcast;
     /// [`crate::El::landmark_entry`].
     pub landmark_entry: bool,
     /// [`crate::El::tab_always`]: stay in `Tab` order even when Full Keyboard Access is off.
-    pub tab_always: bool,
+    pub tab_always: bool, pub claims_menu_keys: bool,
     pub order: i32,
     pub group: bool,
     /// [`crate::El::focus_group_item`]: opt out of an enclosing roving [`crate::El::focus_group`].
@@ -149,7 +149,7 @@ impl crate::cold::Empty for FocusSpec {
         press_focus: PressFocus::Default,
         autofocus: false,
         landmark_entry: false,
-        tab_always: false,
+        tab_always: false, claims_menu_keys: false,
         order: 0,
         group: false,
         group_opt_out: false,
@@ -211,10 +211,11 @@ impl crate::cold::Empty for FocusSpec {
 #[derive(Clone)]
 #[doc(hidden)] pub struct ModalSpec {
     pub dismiss: Option<PressFn>,
-    pub outside: bool,
-    pub wheel_outside: bool,
+    pub outside: bool, pub escape: bool,
+    pub wheel_outside: bool, pub wheel_through: bool,
+    pub primary_repost: bool,
     pub secondary_repost: Option<bool>,
-    pub scope: Option<String>,
+    pub scope: Option<String>, pub accessories: Vec<String>,
 }
 
 struct OnKey;
@@ -676,8 +677,8 @@ impl El {
         /// callback leaves this layer mounted or opens a new modal, the reposted wheel is dropped.
         [focus_bool(wheel_dismiss)] wheel_dismiss_below(enabled: bool);
         /// The control a [`El::modal`] focuses when it opens, as HTML's `autofocus` attribute in a
-        /// dialog: a Cancel button, say. Without one the modal focuses its first text field, else
-        /// its first Tab stop, or itself under [`Cx::web_focus`](crate::Cx::web_focus).
+        /// dialog: a Cancel button, say. On the modal itself, it focuses the modal (unless a child
+        /// also sets it) on open and lost focus; otherwise the first field or Tab stop takes focus.
         [focus(autofocus)] autofocus() => true;
         /// Preferred initial control when `F6` / `Shift+F6` cycles into this element's enclosing
         /// landmark (`banner`, `navigation`, `main`, `complementary`, `form`, `search`, or a

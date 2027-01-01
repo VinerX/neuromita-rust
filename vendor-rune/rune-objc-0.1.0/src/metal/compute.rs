@@ -10,6 +10,7 @@ use super::objects::{
     MTLBuffer, MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterSampleBuffer,
     MTLSamplerState, MTLTexture,
 };
+use super::enums::MTLResourceUsage;
 use super::types::MTLSize;
 
 impl MTLComputeCommandEncoder {
@@ -73,6 +74,24 @@ impl MTLComputeCommandEncoder {
         }
     }
 
+    /// Declares that `texture` is accessed through an argument buffer during compute dispatches.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must belong to the same `MTLDevice` and remain alive until the command buffer
+    /// completes.
+    #[inline]
+    pub unsafe fn use_texture_resource(&self, texture: &MTLTexture, usage: MTLResourceUsage) {
+        // SAFETY: `self` and `texture` are valid; caller keeps `texture` alive through completion.
+        unsafe {
+            let (): () = msg_send![
+                self.as_objc_ptr(),
+                useResource: texture.as_objc_ptr(),
+                usage: usage,
+            ];
+        }
+    }
+
     /// Binds a sampler state at `index`.
     ///
     /// # Safety
@@ -102,13 +121,20 @@ impl MTLComputeCommandEncoder {
     }
 
     /// Dispatches a grid of threadgroups.
+    ///
+    /// # Safety
+    ///
+    /// A compute pipeline state and all bound resources must be valid for the
+    /// dispatch, `threadgroups_per_grid` and `threads_per_threadgroup` must have
+    /// non-zero dimensions within device and pipeline limits, and encoding must
+    /// still be active.
     #[inline]
-    pub fn dispatch_threadgroups(
+    pub unsafe fn dispatch_threadgroups(
         &self,
         threadgroups_per_grid: MTLSize,
         threads_per_threadgroup: MTLSize,
     ) {
-        // SAFETY: `self` is a valid `MTLComputeCommandEncoder`.
+        // SAFETY: `self` is valid; caller guarantees bound pipeline/resources, valid grid sizes, and active encoding.
         unsafe {
             let (): () = msg_send![
                 self.as_objc_ptr(),

@@ -3,7 +3,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --features direct-dx12 --test dx12_backend`
 
-#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#![cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -954,7 +954,7 @@ fn mapped_range_exclusivity_present_barrier_and_color_space_guards() {
         .create_buffer(&BufferDescriptor {
             label: Some("excl_upload"),
             size: 128,
-            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: true,
         })
         .expect("excl_upload");

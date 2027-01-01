@@ -37,7 +37,10 @@ mod defaults;
 #[cfg(feature = "media")]
 #[doc(hidden)] pub use defaults::{register_media_headless, register_media_headless_bootstrap};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use defaults::{register_share_host, register_share_host_bootstrap};
+#[doc(hidden)] pub use defaults::{
+    register_auth_session_host, register_auth_session_host_bootstrap, register_share_host,
+    register_share_host_bootstrap,
+};
 #[doc(hidden)] pub use defaults::{
     ensure_runtime_tooling_hooks, register_platform, register_platform_bootstrap,
     register_runtime_tooling_bootstrap, register_subtree_cpu, register_subtree_cpu_bootstrap,
@@ -76,6 +79,7 @@ mod defaults;
     #[doc(hidden)] pub button_shapes: fn() -> bool,
     #[doc(hidden)] pub differentiate_without_color: fn() -> bool,
     #[doc(hidden)] pub invert_colors: fn() -> bool,
+    #[doc(hidden)] pub natural_scrolling: fn() -> Option<bool>,
     #[doc(hidden)] pub has_rtl_keyboard_layout: fn() -> bool,
 
     // OS probes & browser history/URL.
@@ -121,12 +125,21 @@ mod defaults;
         unix,
         not(any(target_os = "macos", target_os = "ios", target_os = "android")),
     ))]
-    #[doc(hidden)] pub open_url_system_with_token:
-        fn(&rune_el::open_url::Link, Option<&str>) -> Result<(), crate::OpenUrlError>,
+    #[doc(hidden)] pub open_url_system_with_token: fn(
+        &rune_el::open_url::Link,
+        Option<&str>,
+        Option<rune_el::open_url::OpenUrlReply>,
+    ) -> Result<(), crate::OpenUrlError>,
     #[doc(hidden)] pub url_scheme_dispatch_native: fn(crate::open_url::scheme::Request),
     #[doc(hidden)] pub url_scheme_dispatch_headless: fn(&mut HostState, crate::open_url::scheme::Request),
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)] pub open_path_native: fn(PathRequest) -> Result<(), OpenPathError>,
+    #[cfg(all(
+        feature = "desktop-shell",
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+    ))]
+    #[doc(hidden)] pub open_path_native_with_token: fn(PathRequest, Option<&str>) -> Result<(), OpenPathError>,
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)] pub open_with_path_native: fn(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
     #[cfg(feature = "desktop-shell")]
@@ -168,6 +181,14 @@ mod defaults;
     #[doc(hidden)] pub forget_native: fn(&rune_el::runtime_pods::share::Sharing),
 }
 
+/// Lazy host in-app auth-session callbacks with `&winit::window::Window` erased to `&dyn Any`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub struct AuthSessionHostHooks {
+    #[doc(hidden)] pub show_in_window: fn(&mut RuntimeCore, Option<&dyn Any>, Waker) -> bool,
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub forget_native: fn(&rune_el::runtime_pods::auth_session::AuthSessions),
+}
+
 /// Headless media clock callbacks (`recorder` and `video`) supplied by the host crate when
 /// `feature = "media"` is enabled.
 #[cfg(feature = "media")]
@@ -180,6 +201,8 @@ static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW: OnceLock<WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST: OnceLock<ShareHostHooks> = OnceLock::new();
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+static AUTH_SESSION_HOST: OnceLock<AuthSessionHostHooks> = OnceLock::new();
 static SUBTREE_CPU: OnceLock<SubtreeCpuHooks> = OnceLock::new();
 #[cfg(feature = "media")]
 static MEDIA_HEADLESS: OnceLock<MediaHeadlessHooks> = OnceLock::new();
@@ -209,6 +232,17 @@ pub fn share_host() -> &'static ShareHostHooks {
         return hooks;
     }
     defaults::share_host_cold()
+}
+
+/// Returns the lazy auth-session host callbacks, populating them on first registration.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline]
+#[doc(hidden)]
+pub fn auth_session_host() -> &'static AuthSessionHostHooks {
+    if let Some(hooks) = AUTH_SESSION_HOST.get() {
+        return hooks;
+    }
+    defaults::auth_session_host_cold()
 }
 
 #[inline]
@@ -412,6 +446,13 @@ pub fn text_scale_preset() -> Option<f32> {
 #[cfg(any(feature = "a11y-tree", test, feature = "test-helpers"))]
 #[inline]
 #[doc(hidden)]
+pub fn natural_scrolling() -> Option<bool> {
+    (platform().natural_scrolling)()
+}
+
+#[cfg(any(feature = "a11y-tree", test, feature = "test-helpers"))]
+#[inline]
+#[doc(hidden)]
 pub fn bold_text() -> bool {
     (platform().bold_text)()
 }
@@ -603,8 +644,9 @@ pub fn open_url_system(link: &rune_el::open_url::Link) -> Result<(), crate::Open
 pub fn open_url_system_with_token(
     link: &rune_el::open_url::Link,
     token: Option<&str>,
+    on_done: Option<rune_el::open_url::OpenUrlReply>,
 ) -> Result<(), crate::OpenUrlError> {
-    (platform().open_url_system_with_token)(link, token)
+    (platform().open_url_system_with_token)(link, token, on_done)
 }
 
 #[inline]
@@ -627,6 +669,20 @@ pub fn url_scheme_dispatch_headless(
 #[doc(hidden)]
 pub fn open_path_native(request: PathRequest) -> Result<(), OpenPathError> {
     (platform().open_path_native)(request)
+}
+
+#[cfg(all(
+    feature = "desktop-shell",
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+))]
+#[inline]
+#[doc(hidden)]
+pub fn open_path_native_with_token(
+    request: PathRequest,
+    token: Option<&str>,
+) -> Result<(), OpenPathError> {
+    (platform().open_path_native_with_token)(request, token)
 }
 
 #[cfg(feature = "desktop-shell")]

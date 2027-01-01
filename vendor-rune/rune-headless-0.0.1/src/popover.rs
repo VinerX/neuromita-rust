@@ -181,6 +181,33 @@ macro_rules! delegate_builder_methods {
 }
 pub(crate) use delegate_builder_methods;
 
+/// Resolves the anchor key and returned trigger element for [`Popover`] and [`crate::Menu`].
+///
+/// When `wrap_trigger` is `false` and `trigger` is `Some`, anchoring attaches directly to the
+/// trigger element (preserving its existing non-empty key, or stamping `{key}-trigger`) without an
+/// extra `row()` wrapper.
+pub(crate) fn resolve_trigger_anchor(
+    key: &str,
+    wrap_trigger: bool,
+    trigger: Option<El>,
+) -> (String, El) {
+    match (wrap_trigger, trigger) {
+        (false, Some(t)) => match t.key_ref().filter(|k| !k.is_empty()).map(str::to_owned) {
+            Some(existing) => (existing, t),
+            None => {
+                let k = trigger_key(key);
+                let t = t.key(k.clone());
+                (k, t)
+            }
+        },
+        (_, trigger) => {
+            let k = trigger_key(key);
+            let anchor = row().key(k.clone()).children(trigger);
+            (k, anchor)
+        }
+    }
+}
+
 /// Headless anchored popover builder.
 ///
 /// Renders the trigger in place (wrapped in a keyed anchor with `aria-expanded`, `aria-haspopup`,
@@ -199,7 +226,9 @@ pub struct Popover {
     description: Option<String>,
     modal: bool,
     modal_wheel_outside: bool,
+    modal_wheel_through: bool,
     focus_return: bool,
+    wrap_trigger: bool,
     dismiss: Option<Dismiss>,
     on_close: Option<TxHandler>,
     transition: Option<Transition>,
@@ -228,7 +257,9 @@ impl Popover {
             description: None,
             modal: true,
             modal_wheel_outside: false,
+            modal_wheel_through: false,
             focus_return: true,
+            wrap_trigger: true,
             dismiss: None,
             on_close: None,
             transition: None,
@@ -239,10 +270,37 @@ impl Popover {
     floating_builder_setters!(surface:);
     builder_setters!(
         (set: role => role: &'static str, has_popup => has_popup: Option<HasPopup>)
-        (set(bool): controls, modal, modal_wheel_outside, focus_return)
+        (set(bool): controls, modal, focus_return)
         (nonblank: label)
         (some_into(String): description)
     );
+
+    /// Dismisses the popover on a non-momentum wheel outside it and forwards that wheel beneath.
+    /// Enabling this clears [`Self::modal_wheel_through`].
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.modal_wheel_outside = enabled;
+        if enabled { self.modal_wheel_through = false; }
+        self
+    }
+
+    /// Lets a wheel or trackpad scroll (including momentum) outside the popover scroll what lies
+    /// beneath while keeping the popover open. Enabling this clears [`Self::modal_wheel_outside`].
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        self.modal_wheel_through = enabled;
+        if enabled { self.modal_wheel_outside = false; }
+        self
+    }
+
+    /// Whether [`Self::build`] wraps the trigger in a keyed `row()` anchor (`true` by default).
+    ///
+    /// When `false`, anchoring and ARIA popup attributes attach directly to the caller's trigger
+    /// element so layout modifiers chained onto the returned [`El`] (such as `w_full()`) apply to
+    /// the trigger itself. A non-empty key already on the trigger is preserved and used as the
+    /// anchor; otherwise `{key}-trigger` is stamped onto it.
+    pub fn wrap_trigger(mut self, wrap: bool) -> Self {
+        self.wrap_trigger = wrap;
+        self
+    }
 
     /// Supplies a custom [`Dismiss`] strategy directly.
     pub fn dismiss(mut self, dismiss: Dismiss) -> Self {
@@ -287,7 +345,6 @@ impl Popover {
     /// Returns the keyed trigger wrapper and, when open, pushes the anchored floating surface (and
     /// any dismiss scrim) into `layer`.
     pub fn build(self, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
         let panel_key = content_key(&self.key);
         let open = self.open;
         let has_popup = self.has_popup;
@@ -301,7 +358,7 @@ impl Popover {
             }
             t
         });
-        let anchor = row().key(anchor_key.clone()).children(trigger);
+        let (anchor_key, anchor) = resolve_trigger_anchor(&self.key, self.wrap_trigger, trigger);
         if !open {
             return anchor;
         }
@@ -328,7 +385,9 @@ impl Popover {
             })
         });
         if let Some(mut d) = dismiss {
-            if self.modal_wheel_outside {
+            if self.modal_wheel_through {
+                d = d.modal_wheel_through(true);
+            } else if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
             if let Some(t) = self.transition {

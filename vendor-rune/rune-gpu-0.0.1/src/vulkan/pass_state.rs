@@ -162,6 +162,8 @@ pub(crate) struct PassBindState<L, G: BindGroupRef<Layout = L>> {
     has_index_buffer: bool,
     graphics_clean: bool,
     push_constants_layout: Option<L>,
+    pub(crate) active_view_mask: u32,
+    pub(crate) fragment_density_map: Option<crate::vulkan::vk_ffi::Format>,
 }
 
 pub(crate) type VkPassBindState = PassBindState<Arc<VulkanPipelineLayout>, VulkanBindGroup>;
@@ -183,6 +185,8 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
             has_index_buffer: false,
             graphics_clean: false,
             push_constants_layout: None,
+            active_view_mask: 0,
+            fragment_density_map: None,
         }
     }
 
@@ -197,6 +201,8 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
         self.has_index_buffer = false;
         self.graphics_clean = false;
         self.push_constants_layout = None;
+        self.active_view_mask = 0;
+        self.fragment_density_map = None;
     }
 
     #[inline]

@@ -28,12 +28,15 @@ use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleI
 use rune_wayland::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use rune_wayland::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use rune_wayland::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use rune_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
 use rune_wayland::plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
+#[cfg(feature = "kde-blur")]
 use rune_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+#[cfg(feature = "kde-blur")]
 use rune_wayland::plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 
@@ -119,6 +122,7 @@ impl ReleasedOutputs {
     #[doc(hidden)] pub subcompositor: Option<(u32, WlSubcompositor)>,
     #[doc(hidden)] pub cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
     #[doc(hidden)] pub pointer_gestures: Option<(u32, ZwpPointerGesturesV1)>,
+    #[doc(hidden)] pub tablet_manager: Option<(u32, ZwpTabletManagerV2)>,
     #[doc(hidden)] pub fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
     #[doc(hidden)] pub viewporter: Option<(u32, WpViewporter)>,
     #[doc(hidden)] pub single_pixel_buffer_manager: Option<(u32, WpSinglePixelBufferManagerV1)>,
@@ -133,6 +137,7 @@ impl ReleasedOutputs {
     #[doc(hidden)] pub blur_initialized: bool,
     #[doc(hidden)] pub ext_blur: Option<(u32, ExtBackgroundEffectManagerV1)>,
     #[doc(hidden)] pub ext_blur_capable: bool,
+    #[cfg(feature = "kde-blur")]
     #[doc(hidden)] pub kde_blur: Option<(u32, OrgKdeKwinBlurManager)>,
     #[doc(hidden)] pub kde_appmenu: Option<(u32, OrgKdeKwinAppmenuManager)>,
     #[doc(hidden)] pub blur_capability_gen: u64,
@@ -206,6 +211,10 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     release_pointer_gestures(conn, pg);
                     state.pending_seat_events.push(SeatRegistryEvent::ClearPointerGestures);
                 }
+                if let Some(tm) = take_bound(&mut state.tablet_manager, name) {
+                    tm.destroy();
+                    state.pending_seat_events.push(SeatRegistryEvent::ClearTabletManager);
+                }
                 if let Some(mgr) = take_bound(&mut state.fractional_scale_manager, name) {
                     mgr.destroy();
                 }
@@ -244,6 +253,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                         state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
                     }
                 }
+                #[cfg(feature = "kde-blur")]
                 if let Some(kde) = take_bound(&mut state.kde_blur, name) {
                     conn.backend().destroy_object(&kde.id()).ok();
                     state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
@@ -287,6 +297,10 @@ impl Dispatch<WpCursorShapeManagerV1, ()> for GlobalsState {
 
 impl Dispatch<ZwpPointerGesturesV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ZwpPointerGesturesV1, _: <ZwpPointerGesturesV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwpTabletManagerV2, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ZwpTabletManagerV2, _: <ZwpTabletManagerV2 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WpFractionalScaleManagerV1, ()> for GlobalsState {
@@ -360,10 +374,12 @@ impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ExtBackgroundEffectSurfaceV1, _: <ExtBackgroundEffectSurfaceV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+#[cfg(feature = "kde-blur")]
 impl Dispatch<OrgKdeKwinBlurManager, ()> for GlobalsState {
     fn event(_: &mut Self, _: &OrgKdeKwinBlurManager, _: <OrgKdeKwinBlurManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+#[cfg(feature = "kde-blur")]
 impl Dispatch<OrgKdeKwinBlur, ()> for GlobalsState {
     fn event(_: &mut Self, _: &OrgKdeKwinBlur, _: <OrgKdeKwinBlur as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }

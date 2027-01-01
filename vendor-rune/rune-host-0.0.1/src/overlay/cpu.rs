@@ -303,8 +303,10 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
         let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4])
             .lcd(false)
             .srgb_blend(rt.srgb_blend())
+            .dither(rt.dither())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
+            .layer_render_effects(rt.layer_render_effects())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(false)
             .font_smoothing(rt.font_smoothing());

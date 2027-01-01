@@ -9,10 +9,12 @@ use crate::popup::types::{
 };
 use crate::runtime::Unhandled;
 use crate::time::Instant;
-use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
+use crate::{
+    Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, TouchPhase,
+};
 
 impl PopupHost {
-    fn mapped_geometry(&self, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
+    pub(in super::super) fn mapped_geometry(&self, id: PopupId) -> Option<(PopupAnchorRect, f32)> {
         let entry = self.entries.get(&id)?;
         if !entry.state.is_mapped() {
             return None;
@@ -21,7 +23,7 @@ impl PopupHost {
         Some((rect, entry.effective_scale(self.scale_factor)))
     }
 
-    fn finish_content_input(
+    pub(in super::super) fn finish_content_input(
         &mut self,
         id: PopupId,
         rect: PopupAnchorRect,
@@ -239,6 +241,47 @@ impl PopupHost {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn route_touch(
+        &mut self,
+        id: PopupId,
+        touch_id: u64,
+        seat: u32,
+        serial: u32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        now: Instant,
+    ) {
+        if phase == TouchPhase::Started {
+            let _ = self.serials.record(seat, serial, PopupInputKind::Touch);
+        }
+        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
+            return;
+        }
+        // Tapping an ancestor popup while a child submenu is open unwinds descendants opting into
+        // outside-click dismissal, matching `route_pointer_button`.
+        if phase == TouchPhase::Started {
+            self.dismiss_outside_click_descendants(id);
+        }
+        let Some((rect, scale)) = self.mapped_geometry(id) else {
+            return;
+        };
+        let dark = self.system_dark;
+        let srgb = self.srgb_blend;
+        let delivered = self
+            .entries
+            .get_mut(&id)
+            .and_then(|e| e.content.as_deref_mut())
+            .is_some_and(|content| {
+                content.ensure_laid_out(rect, scale, dark, srgb, now);
+                content.touch(touch_id, phase, x, y)
+            });
+        if delivered {
+            self.finish_content_input(id, rect, scale, now);
+        }
+    }
+
     #[doc(hidden)] pub fn route_keyboard_focus(&mut self, id: PopupId, focused: bool, now: Instant) {
         if !self.entries.contains_key(&id) {
             return;
@@ -250,6 +293,7 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
         {
+            content.sync_idle_clock(now);
             content.window_focus(focused);
         }
         if let Some((rect, scale)) = self.mapped_geometry(id) {

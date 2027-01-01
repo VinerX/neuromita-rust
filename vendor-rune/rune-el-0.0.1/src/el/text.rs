@@ -432,6 +432,155 @@ impl El {
                 t.clear_shape();
             }
         };
+        /// Sets the word-breaking mode for this text element (default
+        /// [`WordBreak::Normal`](crate::text::WordBreak::Normal)).
+        ///
+        /// [`WordBreak::KeepHangul`](crate::text::WordBreak::KeepHangul) keeps Hangul words (and
+        /// particles after closing brackets, closing quotation marks, or Hanja) together
+        /// without changing Chinese or Japanese line breaks. Passing `Normal` avoids allocating
+        /// cold text state on plain text.
+        [fn(e)] word_break / set_word_break(mode: crate::text::WordBreak) => {
+            if let Some(t) = &mut e.text && t.cold.word_break != mode {
+                if mode == crate::text::WordBreak::Normal {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.word_break = mode;
+                    }
+                } else {
+                    t.cold.word_break = mode;
+                }
+                t.clear_shape();
+            }
+        };
+        /// Trims the space above the first line and/or below the last line of this text element or
+        /// [`text_input`] (default [`TextBoxTrim::None`](crate::text::TextBoxTrim::None)), matching
+        /// CSS `text-box-trim`.
+        ///
+        /// Pair with [`El::text_box_edge`] to choose which font metrics define the trimmed edges
+        /// (defaults to `Text` / `Text`, removing only half-leading). Measured height, baseline
+        /// alignment (`items_baseline`), painting, and hit testing follow the trimmed box; glyphs
+        /// extending past it (accents, descenders) stay unclipped. Passing `None` avoids allocating
+        /// cold text state on plain text.
+        [fn(e)] text_box_trim / set_text_box_trim(trim: crate::text::TextBoxTrim) => {
+            if let Some(t) = &mut e.text && t.cold.text_box_trim != trim {
+                if trim == crate::text::TextBoxTrim::None {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.text_box_trim = trim;
+                    }
+                } else {
+                    t.cold.text_box_trim = trim;
+                }
+                t.clear_shape();
+            }
+        };
+        /// Sets the over (top) and under (bottom) font-metric edges used when
+        /// [`El::text_box_trim`] trims the first and/or last line, matching CSS `text-box-edge`.
+        ///
+        /// `over` chooses [`TextBoxOver::Text`](crate::text::TextBoxOver::Text) (ascent),
+        /// [`Cap`](crate::text::TextBoxOver::Cap), [`Ex`](crate::text::TextBoxOver::Ex), or
+        /// [`Content`](crate::text::TextBoxOver::Content) (tallest run/inline box); `under` chooses
+        /// [`TextBoxUnder::Text`](crate::text::TextBoxUnder::Text),
+        /// [`Alphabetic`](crate::text::TextBoxUnder::Alphabetic), or
+        /// [`Content`](crate::text::TextBoxUnder::Content). `(Text, Text)` avoids cold allocation.
+        [fn(e)] text_box_edge / set_text_box_edge(over: crate::text::TextBoxOver, under: crate::text::TextBoxUnder) => {
+            let edge = crate::text::TextBoxEdge::new(over, under);
+            if let Some(t) = &mut e.text && t.cold.text_box_edge != edge {
+                if edge == crate::text::TextBoxEdge::TEXT {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.text_box_edge = edge;
+                    }
+                } else {
+                    t.cold.text_box_edge = edge;
+                }
+                t.clear_shape();
+            }
+        };
+        /// Adds `points` logical points of spacing to each word separator in this text element
+        /// (default `0.0`), matching CSS `word-spacing`.
+        ///
+        /// Non-finite values (`NaN`, `±inf`) are treated as `0.0`, and `-0.0` is normalized to
+        /// `0.0`. Passing `0.0` avoids allocating cold text state on plain text. Override an
+        /// inline range with [`SpanStyle::word_spacing`](crate::SpanStyle::word_spacing).
+        [fn(e)] word_spacing / set_word_spacing(points: f32) => {
+            let v = if points.is_finite() && points != 0.0 { points } else { 0.0 };
+            if let Some(t) = &mut e.text && t.cold.word_spacing.to_bits() != v.to_bits() {
+                if v == 0.0 {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.word_spacing = 0.0;
+                    }
+                } else {
+                    t.cold.word_spacing = v;
+                }
+                t.clear_shape();
+            }
+        };
+        /// Sets the requested font width (stretch) for face matching and the variable `wdth` axis
+        /// on this text element (default [`FontWidth::NORMAL`](crate::text::FontWidth::NORMAL)),
+        /// matching CSS `font-stretch` / `font-width`.
+        ///
+        /// Non-finite or non-positive widths reset to `FontWidth::NORMAL`; valid ratios are
+        /// clamped to `0.01..=100.0`. Passing `FontWidth::NORMAL` avoids allocating cold text
+        /// state on plain text. Override an inline range with
+        /// [`SpanStyle::font_width`](crate::SpanStyle::font_width).
+        [fn(e)] font_width / set_font_width(width: crate::text::FontWidth) => {
+            let w = width.sanitized();
+            if let Some(t) = &mut e.text && t.cold.font_width.ratio().to_bits() != w.ratio().to_bits() {
+                if w == crate::text::FontWidth::NORMAL {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.font_width = w;
+                    }
+                } else {
+                    t.cold.font_width = w;
+                }
+                t.clear_shape();
+            }
+        };
+        /// Controls whether Rune synthesizes faux bold (`weight`) or faux oblique (`style`) when a
+        /// font family has no matching face, inherited by descendants (matching CSS
+        /// `font-synthesis`).
+        ///
+        /// Both default to `true`. Real variable-font axes (`wght`, `ital`, `slnt`, `wdth`) are
+        /// unaffected. Setting `(true, true)` on a descendant re-enables synthesis beneath an
+        /// ancestor that disabled it.
+        [fn(e)] font_synthesis / set_font_synthesis(weight: bool, style: bool) => {
+            e.cold_mut().font_synthesis = Some(crate::text::FontSynthesis::new(weight, style));
+        };
+        /// Opts `text` and `rich` elements in this element or subtree into paint-only vertical
+        /// baseline calibration (default `false`), inherited by descendants.
+        ///
+        /// Each shaped run is shifted at paint time so its font face and script's fixed reference
+        /// glyphs (such as `H` for Latin or `国`/`國`/`永`/`中` for Han, including fallback fonts)
+        /// centre optically on the line box midpoint. Layout, measured size, `items_baseline`, and
+        /// editable `text_input` fields are unchanged, so labels stay steady as their text changes.
+        /// Line decorations follow one shared per-line shift to stay continuous across mixed-script
+        /// runs. Pass `false` on a descendant to opt out beneath an ancestor that enabled it.
+        [fn(e)] calibrate_baseline / set_calibrate_baseline(on: bool) => {
+            e.cold_mut().calibrate_baseline = Some(on);
+        };
         /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
         /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
         /// each other's fills and thin strokes stay crisp.

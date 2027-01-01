@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{Description, EntryKind, Location};
+#[doc(hidden)] pub use super::MAX_SUBMENU_DEPTH;
 #[cfg(target_os = "ios")]
 use super::MenuError;
 use crate::{PhysicalKeyCode, Shortcut};
@@ -363,7 +364,7 @@ impl MenuPlan {
     let key = d.meta.equivalent.as_ref().and_then(UiKeyEquivalent::from_shortcut);
     Some(EntryPlan::Command {
         command_id,
-        title: d.meta.title.clone(),
+        title: crate::popup_menu::format_title_with_badge(&d.meta.title, d.meta.badge.as_deref()).into_owned(),
         key,
         wants_priority_over_system: !d.meta.keys_first,
         validation: ValidationState {
@@ -378,6 +379,16 @@ impl MenuPlan {
 #[doc(hidden)] pub fn plan_sections(
     entries: &[&Description],
     ancestors_enabled: bool,
+    commands: &mut CommandTable,
+) -> Vec<Vec<EntryPlan>> {
+    // Depth 1: root (0) -> top-level menu (1) -> children (2..=MAX_SUBMENU_DEPTH).
+    plan_sections_depth(entries, ancestors_enabled, 1, commands)
+}
+
+fn plan_sections_depth(
+    entries: &[&Description],
+    ancestors_enabled: bool,
+    depth: usize,
     commands: &mut CommandTable,
 ) -> Vec<Vec<EntryPlan>> {
     let ordered = order_entries(entries);
@@ -397,10 +408,14 @@ impl MenuPlan {
             }
             EntryKind::Submenu(children) => {
                 let effective_enabled = ancestors_enabled && d.meta.enabled;
-                let child_refs: Vec<&Description> = children.iter().collect();
-                let child_sections = plan_sections(&child_refs, effective_enabled, commands);
+                let child_sections = if depth < super::MAX_SUBMENU_DEPTH {
+                    let child_refs: Vec<&Description> = children.iter().collect();
+                    plan_sections_depth(&child_refs, effective_enabled, depth + 1, commands)
+                } else {
+                    Vec::new()
+                };
                 current.push(EntryPlan::Submenu {
-                    title: d.meta.title.clone(),
+                    title: crate::popup_menu::format_title_with_badge(&d.meta.title, d.meta.badge.as_deref()).into_owned(),
                     sections: child_sections,
                 });
             }

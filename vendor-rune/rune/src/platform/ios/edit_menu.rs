@@ -17,6 +17,10 @@ use crate::{PopupEntry, PopupMenu};
 use super::context_menu::ItemAttributes;
 use super::edit_actions::EditAction;
 
+/// `UIEditMenuArrowDirectionDown` (`NSInteger` = 2, iOS 16+): points the menu arrow down toward
+/// the selection so UIKit prefers presenting the edit menu above it when space permits.
+pub(crate) const UI_EDIT_MENU_ARROW_DIRECTION_DOWN: isize = 2;
+
 /// Bitmask of enabled standard editing actions for the iOS edit menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditMenuActions(pub(crate) u32);
@@ -179,7 +183,7 @@ fn plan_edit_sections(
                     plan_edit_sections(child_menu, can_select_all, effective_enabled);
                 if !child_sections.is_empty() {
                     current.push(EditMenuNode::Submenu {
-                        title: title.clone(),
+                        title: crate::popup_menu::format_title_with_badge(title, child_menu.badge_text()).into_owned(),
                         enabled: effective_enabled,
                         sections: child_sections,
                     });

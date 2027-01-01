@@ -220,6 +220,82 @@ fn general_heap_capacity_and_device_limits_clamp_requested_views() {
 }
 
 #[test]
+fn device_limits_report_fl11_texture_dimensions_and_allow_16k_textures() {
+    use super::Dx12Instance;
+    use crate::dx12::descriptor_heap::device_limits;
+    use crate::types::{
+        DeviceDescriptor, Extent3d, InstanceFlags, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureUsages,
+    };
+
+    let reported = device_limits(u32::MAX);
+    assert_eq!(reported.max_texture_dimension_1d, 16_384);
+    assert_eq!(reported.max_texture_dimension_2d, 16_384);
+    assert_eq!(reported.max_texture_dimension_3d, 2_048);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance.request_warp_adapter().expect("select WARP adapter");
+    let adapter_limits = adapter.limits();
+    assert_eq!(adapter_limits.max_texture_dimension_1d, 16_384);
+    assert_eq!(adapter_limits.max_texture_dimension_2d, 16_384);
+    assert_eq!(adapter_limits.max_texture_dimension_3d, 2_048);
+
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_16k_texture_limits"),
+            required_limits: adapter_limits,
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    assert_eq!(device.limits().max_texture_dimension_1d, 16_384);
+    assert_eq!(device.limits().max_texture_dimension_2d, 16_384);
+    assert_eq!(device.limits().max_texture_dimension_3d, 2_048);
+
+    let make_desc = |dimension, width, height, usage| TextureDescriptor {
+        label: Some("dx12_16k_probe"),
+        size: Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension,
+        format: TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[][..],
+    };
+    let tex_1d = device.create_texture(&make_desc(
+        TextureDimension::D1,
+        16_384,
+        1,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    ));
+    assert!(tex_1d.is_ok(), "16384 1D texture should succeed: {:?}", tex_1d.err());
+
+    let usage_2d = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
+    for (width, height) in [(16_384, 4), (4, 16_384)] {
+        let tex = device.create_texture(&make_desc(TextureDimension::D2, width, height, usage_2d));
+        assert!(tex.is_ok(), "{width}x{height} 2D texture should succeed: {:?}", tex.err());
+    }
+    let over_1d = device.create_texture(&make_desc(
+        TextureDimension::D1,
+        16_385,
+        1,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    ));
+    assert!(matches!(over_1d, Err(Dx12Error::InvalidArgument(_))), "16385 1D texture should fail validation");
+    for (width, height) in [(16_385, 4), (4, 16_385)] {
+        let tex = device.create_texture(&make_desc(TextureDimension::D2, width, height, usage_2d));
+        assert!(
+            matches!(tex, Err(Dx12Error::InvalidArgument(_))),
+            "{width}x{height} 2D texture should fail validation",
+        );
+    }
+    let over_3d = device.create_texture(&TextureDescriptor {
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2_049 },
+        ..make_desc(TextureDimension::D3, 4, 4, TextureUsages::TEXTURE_BINDING)
+    });
+    assert!(matches!(over_3d, Err(Dx12Error::InvalidArgument(_))), "2049 3D texture should fail validation");
+}
+
+#[test]
 fn resource_binding_tier_predicate_and_error_display() {
     use super::adapter::supports_d3d12_resource_binding_tier;
     use crate::win_com::d3d12::{
@@ -798,4 +874,115 @@ fn cpu_pool_alloc_batch_free_batch_recycling_and_rollback() {
         unsafe { pool.free_batch(slice) };
     });
     assert_eq!(pool.heap_count(), 1);
+}
+
+#[test]
+fn pipeline_library_driver_gate_disables_pre_31_intel_only() {
+    use super::adapter::supports_d3d12_pipeline_library_driver;
+    use crate::present_policy::INTEL_VENDOR_ID;
+
+    for blocked in [
+        [1, 0, 0, 0],
+        [21, 20, 16, 4534],
+        [22, 20, 16, 4771],
+        [26, 20, 100, 7325],
+        [30, 0, 101, 1934],
+        [30, 99, 99, 9999],
+    ] {
+        assert!(
+            !supports_d3d12_pipeline_library_driver(INTEL_VENDOR_ID, Some(blocked)),
+            "expected Intel driver {blocked:?} to disable ID3D12PipelineLibrary"
+        );
+    }
+
+    for allowed in [
+        None,
+        Some([0, 0, 0, 0]),
+        Some([31, 0, 0, 0]),
+        Some([31, 0, 101, 5590]),
+        Some([32, 0, 101, 6078]),
+    ] {
+        assert!(
+            supports_d3d12_pipeline_library_driver(INTEL_VENDOR_ID, allowed),
+            "expected Intel driver {allowed:?} to allow ID3D12PipelineLibrary"
+        );
+    }
+
+    // Non-Intel vendors are unaffected regardless of driver major version.
+    for vendor in [0x10DE, 0x1002] {
+        assert!(supports_d3d12_pipeline_library_driver(vendor, Some([21, 20, 16, 4534])));
+        assert!(supports_d3d12_pipeline_library_driver(vendor, None));
+    }
+}
+
+#[test]
+fn parallel_dxil_pso_gate_blocks_software_and_pre_31_intel() {
+    use super::adapter::supports_parallel_dxil_pso;
+    use crate::present_policy::INTEL_VENDOR_ID;
+
+    for vendor in [0x1414, 0x10DE, 0x1002, INTEL_VENDOR_ID] {
+        assert!(!supports_parallel_dxil_pso(true, vendor, Some([32, 0, 101, 8860])));
+        assert!(!supports_parallel_dxil_pso(true, vendor, None));
+    }
+    for blocked in [[1, 0, 0, 0], [21, 20, 16, 4534], [30, 0, 101, 1934]] {
+        assert!(!supports_parallel_dxil_pso(false, INTEL_VENDOR_ID, Some(blocked)));
+    }
+    for allowed in [None, Some([0, 0, 0, 0]), Some([31, 0, 0, 0]), Some([32, 0, 101, 8860])] {
+        assert!(supports_parallel_dxil_pso(false, INTEL_VENDOR_ID, allowed));
+    }
+    for vendor in [0x10DE, 0x1002] {
+        assert!(supports_parallel_dxil_pso(false, vendor, Some([21, 20, 16, 4534])));
+        assert!(supports_parallel_dxil_pso(false, vendor, None));
+    }
+}
+
+#[test]
+fn adapter_and_device_report_16bit_norm_and_create_views() {
+    use super::Dx12Instance;
+    use crate::dx12::{map_texture_format, map_texture_format_srv};
+    use crate::types::{
+        DeviceDescriptor, Extent3d, Features, InstanceFlags, TextureAspect, TextureDescriptor,
+        TextureDimension, TextureFormat as Tf, TextureFormatFeatureFlags, TextureUsages,
+        TextureViewDescriptor,
+    };
+    use crate::win_com::dxgi::{
+        DXGI_FORMAT_R16_SNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_SNORM,
+        DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_UNORM,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    for adapter in instance.enumerate_adapters() {
+        assert!(adapter.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+        assert!(adapter.precreated.lock().unwrap().is_none(), "features() must stay zero-device");
+    }
+
+    let warp = instance.request_warp_adapter().expect("select WARP adapter");
+    assert!(warp.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+    let (default_dev, _q1) = warp.request_device(&DeviceDescriptor::default()).expect("default dev");
+    assert!(default_dev.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+    let explicit_desc = DeviceDescriptor { required_features: Features::TEXTURE_FORMAT_16BIT_NORM, ..Default::default() };
+    let (explicit_dev, _q2) = warp.request_device(&explicit_desc).expect("explicit 16-bit norm dev");
+    assert!(explicit_dev.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+
+    let formats = [
+        (Tf::R16Unorm, DXGI_FORMAT_R16_UNORM), (Tf::R16Snorm, DXGI_FORMAT_R16_SNORM),
+        (Tf::Rg16Unorm, DXGI_FORMAT_R16G16_UNORM), (Tf::Rg16Snorm, DXGI_FORMAT_R16G16_SNORM),
+        (Tf::Rgba16Unorm, DXGI_FORMAT_R16G16B16A16_UNORM), (Tf::Rgba16Snorm, DXGI_FORMAT_R16G16B16A16_SNORM),
+    ];
+    let basic = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+    for (format, expected_dxgi) in formats {
+        assert_eq!(map_texture_format(format), expected_dxgi);
+        let caps = warp.get_texture_format_features(format);
+        assert!(caps.allowed_usages.contains(basic), "{format:?} missing basic usages: {caps:?}");
+        assert!(caps.flags.contains(TextureFormatFeatureFlags::FILTERABLE), "{format:?} unfilterable");
+        let desc = TextureDescriptor {
+            label: Some("dx12_16bit_norm"), size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+            format, usage: basic, view_formats: &[][..],
+        };
+        let tex = default_dev.create_texture(&desc).expect("create 16-bit norm texture");
+        tex.create_view(&TextureViewDescriptor::default()).expect("create 16-bit norm view");
+    }
+    assert_eq!(map_texture_format_srv(Tf::P010, TextureAspect::Plane0), DXGI_FORMAT_R16_UNORM);
+    assert_eq!(map_texture_format_srv(Tf::P010, TextureAspect::Plane1), DXGI_FORMAT_R16G16_UNORM);
 }

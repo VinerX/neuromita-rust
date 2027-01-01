@@ -28,7 +28,8 @@ use super::suggested::{
     append_menu_elements, collect_writing_tools_actions, find_suggested_paste_command,
 };
 use super::{
-    EditMenuActions, EditMenuContent, EditMenuNode, standard_menu_allows_writing_tools,
+    EditMenuActions, EditMenuContent, EditMenuNode, UI_EDIT_MENU_ARROW_DIRECTION_DOWN,
+    standard_menu_allows_writing_tools,
 };
 
 const DELEGATE_STATE_IVAR: &CStr = c"_runeEditMenuState";
@@ -265,7 +266,7 @@ unsafe fn build_standard_menu(
                 }
             }));
             if caught.is_err() {
-                eprintln!("rune: RuneEditMenuDelegate standard UIAction handler panicked");
+                rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate standard UIAction handler panicked");
             }
         });
         // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
@@ -324,7 +325,7 @@ unsafe fn build_popup_node(
                     }
                 }));
                 if caught.is_err() {
-                    eprintln!("rune: RuneEditMenuDelegate popup UIAction handler panicked");
+                    rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate popup UIAction handler panicked");
                 }
             });
             // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
@@ -514,7 +515,7 @@ extern "C-unwind" fn em_menu_for_config(
     match caught {
         Ok(menu) => menu,
         Err(_) => {
-            eprintln!("rune: RuneEditMenuDelegate menuForConfiguration panicked");
+            rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate menuForConfiguration panicked");
             ptr::null_mut()
         }
     }
@@ -568,7 +569,7 @@ extern "C-unwind" fn em_target_rect_for_config(
         to_cg_rect(rect)
     }));
     caught.unwrap_or_else(|_| {
-        eprintln!("rune: RuneEditMenuDelegate targetRectForConfiguration panicked");
+        rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate targetRectForConfiguration panicked");
         to_cg_rect([0.0, 0.0, 2.0, 18.0])
     })
 }
@@ -597,7 +598,7 @@ extern "C-unwind" fn em_will_dismiss(
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneEditMenuDelegate willDismissMenuForConfiguration panicked");
+        rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate willDismissMenuForConfiguration panicked");
     }
 }
 
@@ -617,7 +618,7 @@ extern "C-unwind" fn em_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneEditMenuDelegate dealloc panicked");
+        rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate dealloc panicked");
     }
 }
 
@@ -709,6 +710,11 @@ impl EditMenuHost {
                     Retained::retain_raw(raw)
                 };
                 if let Some(cfg) = cfg {
+                    // SAFETY: `cfg` is a live `UIEditMenuConfiguration` (iOS 16+);
+                    // `preferredArrowDirection` is a public `NSInteger` property on it.
+                    let _: () = unsafe {
+                        msg_send![&*cfg, setPreferredArrowDirection: UI_EDIT_MENU_ARROW_DIRECTION_DOWN]
+                    };
                     // SAFETY: `interaction` is live and `cfg` is a live `UIEditMenuConfiguration`.
                     let _: () = unsafe {
                         msg_send![&**interaction, presentEditMenuWithConfiguration: cfg.as_ptr()]

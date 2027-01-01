@@ -3,7 +3,12 @@ use std::num::NonZeroU64;
 use std::sync::{Mutex, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[doc(hidden)] pub mod inspect;
+#[doc(hidden)] pub mod menu_target;
 #[doc(hidden)] pub mod shared;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub use inspect::DrainRuntime;
+#[doc(hidden)] pub use inspect::{Inspect, QueuedUpdate, run_inspect};
 #[doc(hidden)] pub use shared::Shared;
 
 #[doc(hidden)] pub use rune_core::rest_hooks::window_request_order;
@@ -95,6 +100,8 @@ fn replace_handle_quit_consent(
 #[doc(hidden)] pub struct WindowRequests {
     last_cancel: Option<NonZeroU64>,
     pub window: Option<WindowRequest>,
+    /// `AppHandle::release_first_present`: releases a deferred initial presentation hold.
+    pub release_first_present: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dock: Option<bool>,
     /// `AppHandle::hide_app` / `AppHandle::unhide_app`: monotonic order and action; last-wins.
@@ -785,35 +792,5 @@ impl<S: 'static> AppHandle<S> {
             let _ = build;
             crate::overlay::OverlayHandle::disconnected()
         }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)] pub trait DrainRuntime<S: 'static> {
-    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>);
-    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
-    #[inline]
-    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
-        self.update_if_ordered(f)
-    }
-    #[inline]
-    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
-        self.core_mut()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<S: 'static> DrainRuntime<S> for crate::app::shared_runtime::HostRuntime<S> {
-    #[inline]
-    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
-        self.update_if_ordered(f)
-    }
-    #[inline]
-    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
-        self.core_mut()
     }
 }

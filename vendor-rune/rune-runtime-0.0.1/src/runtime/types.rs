@@ -229,6 +229,7 @@ impl GlideTo {
     #[doc(hidden)] pub chrome_watch: super::scroll_watch::ChromeWatch,
     /// The spring `Tx::scroll_to_with` gave the running glide, on both axes; `GLIDE` when none.
     #[doc(hidden)] pub spring: Option<rune_motion::Spring>,
+    #[doc(hidden)] pub tween: [Option<scroll_offset::GlideTween>; 2],
     /// An app's instant scroll (`Tx::scroll_to_instant` and the like) landed less than
     /// `scroll_nudge::NUDGE_HOLD` ago, so content moved under a still pointer and hover waits
     /// for it to pass while the app steps its own glide frame by frame
@@ -275,6 +276,8 @@ impl GlideTo {
     #[doc(hidden)] pub paint_exact_y: f64,
     /// Tree node index of this viewport during the current paint walk (`None` when concealed/unpainted).
     #[doc(hidden)] pub paint_scroll_idx: Option<usize>,
+    /// Defer upper-bound clamping on `[x, y]` until the next layout commit (`Tx::shift_scroll_ends` under `live_only`).
+    #[doc(hidden)] pub defer_upper_clamp: [bool; 2],
 }
 
 impl ScrollState {

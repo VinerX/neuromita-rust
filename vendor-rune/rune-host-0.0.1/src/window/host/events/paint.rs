@@ -113,6 +113,8 @@ impl Host {
                 rt.sync_windows_languages_if_changed();
                 rt.sync_windows_hour_cycle_if_changed();
             }
+            #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+            crate::platform::caret_blink::sync_if_overridden(rt);
             #[cfg(target_os = "linux")]
             {
                 rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
@@ -128,7 +130,11 @@ impl Host {
         if windows_tablet_changed && crate::platform::win32::touch_input::system_tablet_mode() {
             self.note_windows_tablet_mode();
         }
-        if self.app.rt().text.needs_subpixel_detection() {
+        #[cfg(target_os = "windows")]
+        let font_smoothing_gen_changed = self.app.rt_mut().sync_system_font_smoothing_if_changed();
+        #[cfg(not(target_os = "windows"))]
+        let font_smoothing_gen_changed = false;
+        if font_smoothing_gen_changed || self.app.rt().text.needs_subpixel_detection() {
             self.sync_subpixel_order();
         }
         #[cfg(target_os = "linux")]
@@ -147,7 +153,7 @@ impl Host {
             l.native.demote_expose.clear();
         }
         #[cfg(target_os = "macos")]
-        if (satisfied || demote_skip) && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
+        if (satisfied || demote_skip) && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission() && !l.native.momentum_pace.has_pending()) {
             let rt = self.app.rt();
             if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
                 return;

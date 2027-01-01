@@ -169,10 +169,11 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && pcold.brightness == 1.0
         && pcold.color_matrix.is_none()
         && !pcold.smart_invert_exempt
+        && pcold.font_smoothing.is_none()
         && pcold.cover == [0.0; 2]
         && pcold.pressed == 0.0
         && pcold.press_to.is_none()
-        && !pcold.group_hidden
+        && !pcold.group_hidden && !pcold.target_opacity_hidden
         && pcold.still == (1.0, [0.0; 2], [0.0; 2])
         && pcold.held == (1.0, [0.0; 2], [0.0; 2])
         && pcold.scale_target == 1.0
@@ -318,7 +319,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || ((d == 0 || any_inline_parent) && crate::runtime::commit::inline::is_elided_inline_child_tree(tree, geom, j))
                 || extra.is_some_and(|ex| {
                     ex.cold.get().is_some_and(|c| c.elided.is_some() || c.scroll.is_some() || c.rare.get().is_some_and(|r|
-                        r.growth.is_some() || r.above.is_some() || r.sticky.is_some() || r.retired_size_frac != 0 || r.portal.is_some()
+                        r.growth.is_some() || r.above.is_some() || r.sticky.is_some() || super::super::scan::invalidation::has_size_frac(r) || r.portal.is_some()
                     )) || ex.text.as_ref().is_some_and(|nt| {
                         let Some(te) = nt.spec.cold.get().and_then(|tc| tc.rare.get()).and_then(|r| r.extra.get()) else { return false; };
                         if !te.line_layouts.is_empty() || nt.spec.paint_bleed_pt() != 0.0 { return true; }
@@ -332,7 +333,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             { bail!(d); }
             let (parent, plain_geom, mut box_sz) = (n.parent(), n.geom_flags.0 == 0 && !n.deferred_offscreen(), None);
             let (p_rect, snapped_edges) = if d == 0 {
-                let op_ok = if is_plain_icon && n.vis.opacity <= 0.0 { p0.opacity == 0.0 } else { p0.opacity == 1.0 };
+                let op_ok = if is_plain_icon && n.vis.opacity <= 0.0 { p0.opacity == 0.0 } else { p0.opacity == 1.0 && n.vis.opacity > 0.001 };
                 if raw_blur != 0.0 || !op_ok || !p0.mask.is_none() || p0.transform.rotate != 0.0 || p0.transform.scale.x != 1.0 || p0.phase != rune_motion::Phase::Present { bail!(d); }
                 if p0.opacity == 0.0 { zero_op_count += 1; }
                 if push && !origins.top_is(i) { origins.warm_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), i, n.id, parent, saved_len); }
@@ -354,7 +355,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 zero_op_count += 1;
                 (sp.rect, [sp.rect.x, sp.rect.y, f32::NAN, f32::NAN])
             } else {
-                let Some(e) = origins.get_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), j, n.id, parent, push, saved_len) else { bail!(d); };
+                if n.vis.opacity <= 0.001 { bail!(d); } let Some(e) = origins.get_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), j, n.id, parent, push, saved_len) else { bail!(d); };
                 (rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e)
             };
             if (row_h >= 0.0 && row_h.to_bits() != p_rect.h.to_bits())
@@ -473,8 +474,11 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     ) -> Option<usize> {
         let parent = node_parent?;
         let n_nodes = self.tree.slot_cap();
+        let spatial_open = self.paint.spatial.has_open();
+        let cur_sid = if spatial_open { self.paint.spatial.cur_sid() } else { 0 };
         let k = self.paint.keep.or_init();
         if tree_order || self.paint.spatial.active_rigid_sid().is_some() || !k.recording || !k.on || k.in_lifted
+            || (k.swapped_from_bank && (spatial_open || self.paint.spatial.prev_had_spatial))
             || !k.last_same_topo || !k.both_dense_preorder() || !k.stepped_virtual_origins.is_empty() || parent >= n_nodes
             || k.prev.len() != n_nodes || k.prev_shift.len() != n_nodes || k.inh.len() != n_nodes || k.scan_flags.len() != n_nodes || k.drawn.len() != n_nodes
             || (!k.drawn_scale.is_empty() && k.drawn_scale.len() != n_nodes) || self.paint.drawn.len() != n_nodes
@@ -511,10 +515,29 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         { return None; }
         let has_sticky = self.tree.has_sticky;
         let expected_slot = 0;
-        let vis_clip = pinh_clips.1;
-        let active_vp = vp;
-        let eff_clip = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
-        if !eff_clip.iter().all(|v| v.is_finite()) { return None; }
+        let spatial_cull = if spatial_open {
+            if cur_sid == 0 { return None; }
+            let (pc, cc) = if self.paint.spatial.can_reuse_keep_node(i, i) {
+                let e = self.paint.spatial.entries.get(usize::from(cur_sid))?;
+                if !e.is_scroll() { return None; }
+                (e.cull_local_rect, e.cull_local_rect)
+            } else {
+                self.paint.spatial.keep_cull_shifted_rects(i, i)?
+            };
+            if !pc.iter().all(|v| v.is_finite()) || !cc.iter().all(|v| v.is_finite()) { return None; }
+            Some((pc, cc))
+        } else {
+            None
+        };
+        let eff_clip = if let Some((_, cc)) = spatial_cull {
+            cc
+        } else {
+            let vis_clip = pinh_clips.1;
+            let active_vp = vp;
+            let c = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
+            if !c.iter().all(|v| v.is_finite()) { return None; }
+            c
+        };
         let origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let origin_bits = origin.map(f32::to_bits);
         let (inh_i, inh_base_i) = {
@@ -537,6 +560,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let prev_list_rec_inh = k.prev[run_start].inh;
         let prev_list_inh_base = k.prev_shift[run_start].inh_base;
         let same_parent_inh = prev_list_rec_inh == inh_i && prev_list_inh_base == inh_base_i;
+        if spatial_open && !same_parent_inh {
+            return None;
+        }
         let prev_parent_inh = k.inh[parent];
         if !same_parent_inh
             && (prev_list_inh_base != inh_base_i
@@ -564,7 +590,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 valid_end = j;
             }
             if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
-                || (self.paint.spatial.prev_had_spatial && self.paint.spatial.prev_sid_of(j) != 0)
+                || ((self.paint.spatial.prev_had_spatial || spatial_open) && self.paint.spatial.prev_sid_of(j) != cur_sid)
+                || (spatial_open && self.paint.spatial.is_owner_of_top(j))
                 || (has_sticky
                     && (tree.node(j).sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
             {
@@ -607,7 +634,31 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 }
                 last_origin_id = ps.origin_id;
             }
-            if !(ps.cull[3] < eff_clip[1] - 4.0 || ps.cull[1] > eff_clip[3] + 4.0) {
+            if let Some((prev_cull, cur_cull)) = spatial_cull {
+                const SPATIAL_BLOCKED: u16 = shift::ANY_SEEN
+                    | shift::HAS_HIT
+                    | shift::CLIP_HIT
+                    | shift::HAS_LAYER
+                    | shift::HAS_UNBOXED_SHAPE
+                    | shift::HAS_NON_UNIFORM_SCROLL_CHILD
+                    | shift::HAS_ATLAS_GLYPH
+                    | shift::HAS_OUTLINE_GLYPH;
+                const SPATIAL_BLOCKED_EXTRA: u8 = shift::HAS_CLIPPED_SHADOW | shift::HAS_TRUE_OUTLINE;
+                let b = ps.bounds;
+                let y_out = |c: [f32; 4]| {
+                    (b[3] < c[1] - 4.0 || b[1] > c[3] + 4.0)
+                        && (ps.cull[3] < c[1] - 4.0 || ps.cull[1] > c[3] + 4.0)
+                };
+                if (ps.flags & SPATIAL_BLOCKED) != 0
+                    || (ps.extra_flags & SPATIAL_BLOCKED_EXTRA) != 0
+                    || !b.iter().all(|v| v.is_finite())
+                    || !y_out(prev_cull)
+                    || !y_out(cur_cull)
+                {
+                    failed = true;
+                    break;
+                }
+            } else if !(ps.cull[3] < eff_clip[1] - 4.0 || ps.cull[1] > eff_clip[3] + 4.0) {
                 failed = true;
                 break;
             }
@@ -695,30 +746,30 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 
 #[cfg(any(test, feature = "test-helpers"))]
 rune_core::tls::thread_local! {
-    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_deferred_cull_skip_range(start: usize, end: usize) {
-    DEFERRED_CULL_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+    DEFERRED_CULL_SKIP_RANGES.with(|r| { if let Some(v) = r.borrow_mut().as_mut() { v.push((start, end)); } });
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_offscreen_subtree_skip_range(start: usize, end: usize) {
-    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| { if let Some(v) = r.borrow_mut().as_mut() { v.push((start, end)); } });
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_deferred_cull_skip_ranges() -> Vec<(usize, usize)> {
-    DEFERRED_CULL_SKIP_RANGES.with(std::cell::RefCell::take)
+    DEFERRED_CULL_SKIP_RANGES.with(|r| r.replace(Some(Vec::new())).unwrap_or_default())
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_offscreen_subtree_skip_ranges() -> Vec<(usize, usize)> {
-    OFFSCREEN_SUBTREE_SKIP_RANGES.with(std::cell::RefCell::take)
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.replace(Some(Vec::new())).unwrap_or_default())
 }
 
 /// Patches cached `k.drawn[o][2]` (plus `k.prev_shift[o].cull[2]` / `bounds[2]`) in place for

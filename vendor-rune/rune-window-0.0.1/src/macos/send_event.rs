@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::mem;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -71,7 +72,34 @@ fn load_device_events_mode() -> DeviceEvents {
     load_device_events_in(&DEVICE_EVENTS_MODE)
 }
 
+thread_local! {
+    /// Whether the innermost active `-[NSApplication sendEvent:]` call on this thread is
+    /// dispatching an `NSEventType::ScrollWheel` event. Unlike `NSApp.currentEvent`, this resets
+    /// as soon as `sendEvent:` returns (or unwinds), so between-event cursor and tracking-area
+    /// hit-tests never see a stale scroll event.
+    static DISPATCHING_SCROLL_WHEEL: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ScrollDispatchGuard(bool);
+
+impl Drop for ScrollDispatchGuard {
+    fn drop(&mut self) {
+        DISPATCHING_SCROLL_WHEEL.set(self.0);
+    }
+}
+
+#[inline]
+fn enter_scroll_dispatch(is_scroll_wheel: bool) -> ScrollDispatchGuard {
+    ScrollDispatchGuard(DISPATCHING_SCROLL_WHEEL.replace(is_scroll_wheel))
+}
+
+#[inline]
+pub(crate) fn is_dispatching_scroll_wheel() -> bool {
+    DISPATCHING_SCROLL_WHEEL.get()
+}
+
 unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev_ptr: *mut NSEvent) {
+    let mut _dispatch_guard = None;
     if !app_ptr.is_null()
         && !ev_ptr.is_null()
         && let Some(mtm) = MainThreadMarker::new()
@@ -79,11 +107,12 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
         // SAFETY: Both `app_ptr` and `ev_ptr` are non-null live AppKit instances passed by `objc_msgSend`.
         let (app, event) = unsafe { (&*app_ptr, &*ev_ptr) };
         let event_type = event.event_type();
+        _dispatch_guard = Some(enter_scroll_dispatch(event_type == NSEventType::ScrollWheel));
 
         // Track Fn (Globe) key transitions at app dispatch so hosted native first responders
         // cannot swallow `flagsChanged:` before `RuneView` sees it.
         if event_type == NSEventType::FlagsChanged
-            && event.key_code() == 0x3f
+            && event.key_code() == Some(0x3f)
             && let Some(target_window) = event.window().or_else(|| app.key_window())
             && let Some(content_view) = target_window.content_view()
             && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
@@ -218,7 +247,7 @@ pub(super) fn match_window_ctrl_key_target(
     {
         return None;
     }
-    let key_code = event.key_code();
+    let key_code = event.key_code()?;
     let chars = (!matches!(key_code, VK_TAB | VK_ESCAPE))
         .then(|| event.characters_ignoring_modifiers().map(|s| s.to_string_utf8()))
         .flatten();
@@ -307,13 +336,13 @@ fn maybe_dispatch_device_event(
         }
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
             delegate.maybe_queue_device_event(DeviceEvent::Button {
-                button: event.button_number() as u32,
+                button: event.button_number().unwrap_or(0) as u32,
                 state: ElementState::Pressed,
             });
         }
         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
             delegate.maybe_queue_device_event(DeviceEvent::Button {
-                button: event.button_number() as u32,
+                button: event.button_number().unwrap_or(0) as u32,
                 state: ElementState::Released,
             });
         }

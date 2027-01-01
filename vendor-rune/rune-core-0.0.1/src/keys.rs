@@ -379,6 +379,10 @@ pub enum Key {
     /// `"BrowserForward"`). Text fields ignore it; apps can bind it in `on_key`, `El::on_key`,
     /// `El::on_key_preview`, `El::on_key_up`, and `Chord`.
     BrowserForward,
+    /// A dead key, by the accent character it starts (for example `'´'` for Option+E on a US
+    /// layout). Text fields ignore it; `Chord::matches_tx` matches it by the character the key
+    /// types without modifiers.
+    Dead(char),
 }
 
 /// A hardware media transport key carried by [`Key::Media`].
@@ -503,9 +507,10 @@ impl KeyEvent {
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
     /// `Key::Command(c)` with the primary modifier alone, ⌘ on macOS and Ctrl elsewhere, or
-    /// Shift too for ⇧⌘Z, plus `Shift+Insert` for paste and `Ctrl+Insert` for copy off macOS.
-    /// Another modifier (Ctrl+Alt+V, ⌃⌘C, Ctrl+Shift+V, Ctrl+Shift+Insert) makes it an app's
-    /// chord, which reaches `on_key` instead.
+    /// Shift too for ⇧⌘Z, plus `Shift+Insert` for paste, `Ctrl+Insert` for copy, and
+    /// `Shift+Delete` for cut off macOS. Another modifier (Ctrl+Alt+V, ⌃⌘C, Ctrl+Shift+V,
+    /// Ctrl+Shift+Insert, Ctrl+Shift+Delete) makes it an app's chord, which reaches `on_key`
+    /// instead.
     #[doc(hidden)]
     pub fn edit_command(&self) -> Option<char> {
         self.edit_command_on(KeyPlatform::current())
@@ -531,6 +536,7 @@ impl KeyEvent {
                 PRIMARY => Some('c'),
                 _ => None,
             },
+            Key::Delete if !platform.mac() && held(self.mods, platform) == SHIFT => Some('x'),
             _ => None,
         }
     }

@@ -66,7 +66,7 @@ impl Tx {
     /// empty, hidden, or already-closed keys are ignored as a no-op. When called more than once in
     /// the same turn, the last call wins.
     ///
-    /// Has no effect on single-canvas `wasm32` hosts.
+    /// On `wasm32`, focuses the matching primary, in-canvas, or open shared popup window.
     pub fn focus_window(&mut self, key: impl Into<String>) {
         self.cold_mut().focus_window = Some((crate::app::window_request_order(), key.into()));
     }
@@ -332,15 +332,16 @@ impl Tx {
     }
 
     /// Open `url` in the system's default handler once this handler's frame is done: a browser
-    /// for `http:` and `https:`, the mail app for `mailto:`. Other schemes (`file:`, an app's
+    /// for `http:` and `https:`, the mail app for `mailto:`, the dialer for `tel:`, and the
+    /// messages app for `sms:`. Other schemes (`file:`, an app's
     /// own) and malformed links are refused here with the reason and nothing opens. Headless
     /// runs and tests open nothing; read the requests with `Runtime::take_url_requests`.
     /// [`Tx::open_url_then`] also says whether the open worked; failure logs strip userinfo,
-    /// non-root paths, queries, fragments, and `mailto:` recipients, and
+    /// non-root paths, queries, fragments, and `mailto:`/`tel:`/`sms:` recipients, and
     /// [`Tx::open_url_redacted`] / [`Tx::open_url_redacted_then`] omit the URL completely.
     pub fn open_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, redact_logs: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, in_app: false, redact_logs: false, opened: None });
         Ok(())
     }
 
@@ -353,7 +354,7 @@ impl Tx {
     /// the URL completely from failure logs.
     pub fn open_url_same_tab(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check_same_tab(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, redact_logs: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, in_app: false, redact_logs: false, opened: None });
         Ok(())
     }
 
@@ -648,11 +649,11 @@ impl Tx {
     }
 
     /// Cached OS screen-reader state (VoiceOver on macOS, `SPI_GETSCREENREADER` on Windows,
-    /// AT-SPI `ScreenReaderEnabled` on Linux). Unlike [`Self::assistive_technology`], Switch
-    /// Control, `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools, `wasm32`, and
-    /// `Tx::default()` return `false`. Use `Runtime::set_system_screen_reader` in headless tests,
-    /// and see [`Cx::system_screen_reader`](crate::Cx::system_screen_reader) for the view signal
-    /// and reader-mode pattern.
+    /// AT-SPI `ScreenReaderEnabled` on Linux, `isTouchExplorationEnabled` on Android). Unlike
+    /// [`Self::assistive_technology`], Switch Control, `AXEnhancedUserInterface` /
+    /// `AXManualAccessibility`-only tools, `wasm32`, iOS, and `Tx::default()` return `false`. Use
+    /// `Runtime::set_system_screen_reader` in headless tests, and see
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader) for the view signal.
     #[inline]
     pub fn system_screen_reader(&self) -> bool {
         self.system_screen_reader
@@ -789,7 +790,7 @@ impl Tx {
     /// only that window without dropping `S` or closing the primary window, so the same key can
     /// be opened again later. Its key must differ from every currently open window's key.
     ///
-    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    /// On `wasm32`, opens a same-origin popup via `window.open` (`on_open_failed` if blocked).
     pub fn open_shared_window<W: SharedWindowOpen>(&mut self, spec: W) -> W::Handle {
         let (handle, request) = spec.into_shared_window_open();
         if let Some(request) = request {

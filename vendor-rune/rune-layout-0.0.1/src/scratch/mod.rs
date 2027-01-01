@@ -323,6 +323,9 @@ impl GridItemState {
 /// Stack-indexed scratch arenas shared across iterative layout passes.
 pub(crate) struct SolverScratch {
     pub(crate) frames: FrameStacks,
+    /// Nesting depth of baseline probes running inside a `RunMode::ComputeSize` query.
+    /// While non-zero, temporary `PerformLayout` passes must not publish boxes or final cache entries.
+    pub(crate) baseline_probe_depth: u32,
     pub(crate) hidden_stack: Vec<u32>,
     pub(crate) flex_items: Vec<FlexItem>,
     pub(crate) flex_lines: Vec<FlexLineRange>,
@@ -358,6 +361,10 @@ pub(crate) struct SolverScratch {
     pub(crate) grid_baselines: Vec<f32>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_frozen: Vec<u8>,
+    /// LIFO stack of `(sort_key, item_idx)` pairs grouping intrinsic grid items by span, also
+    /// reused transiently by `find_fr_size` during non-yielding track finalization.
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) grid_span_order: Vec<(u64, u32)>,
     pub(crate) oof_list: Vec<OofCandidate>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) uniform_contribs: Vec<(u32, Rect<f32>)>,
@@ -385,6 +392,8 @@ pub(crate) struct SolverScratch {
     pub(crate) peak_grid_defs: usize,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) peak_grid_cursors: usize,
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) peak_grid_span_order: usize,
     peak_oof: usize,
     #[cfg(any(feature = "block-layout", test))]
     peak_block_deferred_align: usize,
@@ -476,6 +485,7 @@ impl SolverScratch {
     pub(crate) const fn new() -> Self {
         Self {
             frames: FrameStacks::new(),
+            baseline_probe_depth: 0,
             hidden_stack: Vec::new(),
             flex_items: Vec::new(),
             flex_lines: Vec::new(),
@@ -501,6 +511,8 @@ impl SolverScratch {
             grid_baselines: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_frozen: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
+            grid_span_order: Vec::new(),
             oof_list: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             uniform_contribs: Vec::new(),
@@ -528,6 +540,8 @@ impl SolverScratch {
             peak_grid_defs: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cursors: 0,
+            #[cfg(any(feature = "css-grid", test))]
+            peak_grid_span_order: 0,
             peak_oof: 0,
             #[cfg(any(feature = "block-layout", test))]
             peak_block_deferred_align: 0,
@@ -539,6 +553,7 @@ impl SolverScratch {
     #[inline]
     pub(crate) fn clear_transient(&mut self) {
         self.frames.clear();
+        self.baseline_probe_depth = 0;
         self.hidden_stack.clear();
         self.flex_items.clear();
         self.flex_lines.clear();
@@ -557,6 +572,7 @@ impl SolverScratch {
             self.grid_cursors.clear();
             self.grid_baselines.clear();
             self.grid_frozen.clear();
+            self.grid_span_order.clear();
             self.uniform_contribs.clear();
             self.uniform_dirty_indices.clear();
         }
@@ -590,6 +606,7 @@ impl SolverScratch {
         self.peak_grid_occ = self.peak_grid_occ.max(self.grid_occ.len());
         self.peak_grid_defs = self.peak_grid_defs.max(self.grid_defs.len());
         self.peak_grid_cursors = self.peak_grid_cursors.max(self.grid_cursors.len());
+        self.peak_grid_span_order = self.peak_grid_span_order.max(self.grid_span_order.len());
         self.peak_order_keys = self.peak_order_keys.max(self.order_keys.len());
     }
 
@@ -618,6 +635,7 @@ impl SolverScratch {
             + self.grid_cursors.capacity() * size_of::<usize>()
             + self.grid_baselines.capacity() * size_of::<f32>()
             + self.grid_frozen.capacity() * size_of::<u8>()
+            + self.grid_span_order.capacity() * size_of::<(u64, u32)>()
             + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>()
             + self.uniform_dirty_indices.capacity() * size_of::<u32>();
         #[cfg(not(any(feature = "css-grid", test)))]
@@ -687,6 +705,7 @@ impl SolverScratch {
                 shrink_scratch_vec(&mut self.grid_occ, &mut self.peak_grid_occ, 16);
                 shrink_scratch_vec(&mut self.grid_defs, &mut self.peak_grid_defs, 64);
                 shrink_scratch_vec(&mut self.grid_cursors, &mut self.peak_grid_cursors, 32);
+                shrink_scratch_vec(&mut self.grid_span_order, &mut self.peak_grid_span_order, 32);
                 self.grid_baselines.clear();
                 if self.grid_baselines.capacity() > 32 {
                     self.grid_baselines.shrink_to(32);

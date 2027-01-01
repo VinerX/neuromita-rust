@@ -414,6 +414,13 @@ impl Landing {
         if exact { Self::at(target) } else { Self::keyframe() }
     }
 
+    /// Landing state for a seamless loop wrap back to `0.0`: keeps pictures at or after `0.0`
+    /// while remaining `landed()` so `next_read` refills active audio before decoding and waiting
+    /// on the next pass's first picture.
+    pub(super) fn for_loop() -> Self {
+        Self::Landed { skip_before: Some(0.0) }
+    }
+
     /// Current exact-seek cutoff, or `None` for a keyframe seek.
     #[cfg(test)]
     pub(super) fn skip_before(&self) -> Option<f64> {
@@ -568,9 +575,25 @@ pub(super) fn clip_done(video: StreamTrack, audio: StreamTrack, output_open: boo
     !video.is_open() && (!audio.is_open() || (video.is_present() && !output_open))
 }
 
-/// Next loop's unwrapped start: at least `epoch + duration`, and past any trailing audio.
+/// Maximum decoded-audio overrun past `epoch + duration` treated as untrimmed lossy-codec
+/// priming and final-frame padding (for example, AAC-LC/HE-AAC encoder delay plus a padded final
+/// frame, ~29–130 ms) rather than genuinely trailing audio.
+pub(super) const LOOP_AUDIO_OVERRUN: f64 = 0.15;
+
+/// Next loop's unwrapped start: `epoch + duration`, extended past `audio_end` only when active
+/// audio genuinely trails the clip beyond [`LOOP_AUDIO_OVERRUN`]. Small overruns from untrimmed
+/// codec priming/padding stay anchored to `epoch + duration` so video pictures do not hold extra
+/// time at the loop seam and `rem_euclid(duration)` clip times do not drift across loops.
 pub(super) fn next_loop_epoch(epoch: f64, duration: f64, audio_end: Option<f64>) -> f64 {
-    audio_end.map_or(epoch + duration, |end| (epoch + duration).max(end))
+    let next = epoch + duration;
+    audio_end.filter(|end| end.is_finite() && *end > next + LOOP_AUDIO_OVERRUN).unwrap_or(next)
+}
+
+/// Unwrapped cutoff for the next loop's decoded audio: at least `epoch`, and past any
+/// already-queued tail from the previous pass so wholly overlapped priming chunks are dropped on
+/// push instead of sitting in the playout queue.
+pub(super) fn loop_audio_skip(epoch: f64, audio_end: Option<f64>) -> f64 {
+    audio_end.filter(|end| end.is_finite()).map_or(epoch, |end| epoch.max(end))
 }
 
 /// Unwrapped time when trailing audio or an audio-only clip finishes draining.
@@ -584,6 +607,28 @@ pub(super) fn drain_end(epoch: f64, duration: f64, video_end: Option<f64>, audio
 /// presented (None: not yet): after `LAYER_STARVED` it shows the picture anyway.
 pub(super) fn superseded(pos: f64, pts: f64, frame: f64, since: Option<Duration>) -> bool {
     pos >= pts + frame && since.is_some_and(|since| since < LAYER_STARVED)
+}
+
+/// Margin before a known clip end where seeking may legitimately return immediate EOS with no
+/// decoded audio sample (for example, within the final compressed AAC frame).
+const EMPTY_AUDIO_EOS_MARGIN: f64 = 0.1;
+
+/// Whether an audio stream reaching `MF_SOURCE_READERF_ENDOFSTREAM` should fail playback instead
+/// of ending silently. Media Foundation returns immediate EOS with zero samples on fragmented MP4
+/// audio clips that carry a non-zero `elst` edit list without an `mfra` trailer; reporting an
+/// error on audio-only clips lets callers detect the failure and fall back.
+pub(super) fn empty_audio_eos(audio_only: bool, saw_sample: bool, start: f64, duration: f64) -> bool {
+    if !audio_only || saw_sample {
+        return false;
+    }
+    let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
+    if start <= 0.0 || !duration.is_finite() {
+        return true;
+    }
+    if duration <= 0.0 {
+        return false;
+    }
+    start + EMPTY_AUDIO_EOS_MARGIN < duration
 }
 
 #[cfg(test)]

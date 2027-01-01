@@ -473,6 +473,7 @@ impl TextSpec {
         out.spans = &[];
         out.no_wrap_ranges = &[];
         out.span_styles = &[];
+        out.span_boxes = &[];
         out.style = style;
         out
     }
@@ -492,6 +493,7 @@ impl TextSpec {
             shape_key,
             wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
+            balance: !input && self.balance(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
             by_line: self.by_line,
@@ -515,6 +517,9 @@ impl TextSpec {
                     out.line_widgets = &extra.line_widgets;
                     out.element_features = &extra.font_features;
                     out.line_height_mode = extra.line_height_mode;
+                    out.word_break = extra.word_break; out.wrap_trailing_spaces = extra.wrap_trailing_spaces;
+                    out.text_box_trim = extra.text_box_trim;
+                    out.text_box_edge = extra.text_box_edge; out.word_spacing = extra.word_spacing; out.font_width = extra.font_width; out.font_synthesis = extra.font_synthesis;
                     out.hanging_indent = extra.hanging_indent;
                     out.line_layouts = &extra.line_layouts;
                 }
@@ -608,9 +613,49 @@ impl TextSpec {
         Some(key)
     }
 
-    /// Whether its lines break as Chromium's `text-wrap-style: pretty` does ([`crate::text::set_pretty_wrap`]).
+    /// Explicit or inherited [`TextWrap`](crate::text::TextWrap), or `None` to follow the global
+    /// [`crate::text::set_pretty_wrap`] default.
+    #[inline]
+    #[doc(hidden)] pub fn explicit_text_wrap(&self) -> Option<crate::text::TextWrap> {
+        if self.flags.has(TextFlags::GREEDY) {
+            return Some(crate::text::TextWrap::Greedy);
+        }
+        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()).and_then(|e| e.text_wrap)
+    }
+
+    /// Sets this text's explicit [`TextWrap`](crate::text::TextWrap) mode without allocating cold
+    /// storage for [`TextWrap::Greedy`](crate::text::TextWrap::Greedy).
+    #[doc(hidden)] pub fn set_text_wrap_mode(&mut self, mode: crate::text::TextWrap) {
+        match mode {
+            crate::text::TextWrap::Greedy => {
+                self.flags.set(TextFlags::GREEDY, true);
+                if let Some(extra) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) {
+                    extra.text_wrap = None;
+                }
+            }
+            crate::text::TextWrap::Pretty | crate::text::TextWrap::Balance => {
+                self.flags.set(TextFlags::GREEDY, false);
+                self.cold.text_wrap = Some(mode);
+            }
+        }
+    }
+
+    /// Resolved [`TextWrap`](crate::text::TextWrap), falling back to [`crate::text::pretty_wrap`].
+    #[inline]
+    #[doc(hidden)] pub fn resolved_text_wrap(&self) -> crate::text::TextWrap {
+        self.explicit_text_wrap().unwrap_or_else(|| {
+            if crate::text::pretty_wrap() { crate::text::TextWrap::Pretty } else { crate::text::TextWrap::Greedy }
+        })
+    }
+
+    /// Whether its lines break as Chromium's `text-wrap-style: pretty` does.
     #[doc(hidden)] pub fn pretty(&self) -> bool {
-        crate::text::pretty_wrap() && !self.flags.has(TextFlags::GREEDY) && !self.redacted && !self.justify
+        !self.redacted && !self.justify && self.resolved_text_wrap() == crate::text::TextWrap::Pretty
+    }
+
+    /// Whether its lines break as CSS `text-wrap: balance` does.
+    #[doc(hidden)] pub fn balance(&self) -> bool {
+        !self.redacted && !self.justify && self.resolved_text_wrap() == crate::text::TextWrap::Balance
     }
 
     /// Whether its justified lines break total-fit ([`El::justify_total_fit`](crate::El::justify_total_fit)).
@@ -658,6 +703,8 @@ impl TextSpec {
             if let Some(e) = extra && !e.font_features.is_empty() { key = crate::text::mix_element_features(key, &e.font_features); }
             if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS { key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns); }
             if let Some(e) = extra && e.line_height_mode != crate::text::LineHeightMode::Relative { key = crate::text::mix_line_height_mode(key, e.line_height_mode); }
+            if let Some(e) = extra { if e.word_break != crate::text::WordBreak::Normal { key = crate::text::mix_word_break(key, e.word_break); } if e.wrap_trailing_spaces { key = crate::text::mix_wrap_trailing_spaces(key, true); } }
+            if let Some(e) = extra { if e.text_box_trim != crate::text::TextBoxTrim::None { key = crate::text::mix_text_box_trim(key, e.text_box_trim, e.text_box_edge); } key = crate::text::mix_font_extras(key, e.word_spacing, e.font_width, e.font_synthesis); }
             if cold.lang.is_some() { key = crate::text::mix_language(key, cold.lang); }
         }
         if self.total_fit() { key ^= 0x7475_7466_6974_0001; }
@@ -694,6 +741,8 @@ impl TextSpec {
             Some(e) => {
                 e.live.is_none() && e.advance_in.is_none() && e.text_path.is_none()
                     && e.inline_boxes.is_empty() && !e.text_columns.is_active()
+                    && e.text_box_trim == crate::text::TextBoxTrim::None
+                    && (input || e.text_wrap != Some(crate::text::TextWrap::Balance))
                     && (self.by_line
                         || (input && (!e.line_widgets.is_empty() || !e.line_layouts.is_empty()))
                         || matches!(self.dir(), TextDir::Plaintext(_))
@@ -953,6 +1002,8 @@ mod tests {
         rich.cold.font_features.push((*b"liga", 0));
         rich.cold.mono_tab_columns = std::num::NonZeroU8::new(8).unwrap();
         rich.cold.line_height_mode = crate::text::LineHeightMode::Absolute;
+        rich.cold.word_break = crate::text::WordBreak::KeepHangul;
+        rich.cold.wrap_trailing_spaces = true;
         rich.cold.lang = Some(crate::text::Language::parse("ja").unwrap());
         rich.cold.inline_boxes.push(crate::text::InlineBoxRun {
             at: 5,
@@ -963,5 +1014,31 @@ mod tests {
             rich.fresh_shape_key_for("hello world", 2.0),
             rich.as_text_input(2.0, false).fresh_shape_key(2.0),
         );
+    }
+
+    #[test]
+    fn wrap_trailing_spaces_is_zero_alloc_when_off_and_cleared_by_nowrap_and_single_line() {
+        assert_eq!(std::mem::size_of::<TextSpec>(), 112);
+        let plain = crate::text("hello   ").nowrap();
+        let ps = plain.text.as_ref().unwrap();
+        assert!(ps.cold.get().is_none(), "nowrap must not allocate cold storage");
+        assert!(!ps.cold.wrap_trailing_spaces);
+
+        let wrapped = crate::text("hello   ").wrap_trailing_spaces();
+        let ws = wrapped.text.as_ref().unwrap();
+        assert!(ws.wrap && ws.cold.wrap_trailing_spaces);
+        assert_ne!(ws.fresh_shape_key_for("hello   ", 1.0), ps.fresh_shape_key_for("hello   ", 1.0));
+
+        let cleared = wrapped.nowrap();
+        let cs = cleared.text.as_ref().unwrap();
+        assert!(!cs.wrap && !cs.cold.wrap_trailing_spaces);
+        assert_eq!(cs.fresh_shape_key_for("hello   ", 1.0), ps.fresh_shape_key_for("hello   ", 1.0));
+
+        let edit = crate::edit::TextEdit::new("hello   ");
+        let style = crate::tok::TextStyle::new(14.0, 400.0);
+        let sl_before = crate::text_input(&edit, style).single_line().wrap_trailing_spaces();
+        assert!(!sl_before.text.as_ref().unwrap().cold.wrap_trailing_spaces);
+        let sl_after = crate::text_input(&edit, style).wrap_trailing_spaces().single_line();
+        assert!(!sl_after.text.as_ref().unwrap().cold.wrap_trailing_spaces);
     }
 }

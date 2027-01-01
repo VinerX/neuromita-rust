@@ -2,12 +2,25 @@
 //! directly by `dlopen("libwayland-client.so.0")`.
 //!
 //! Enabling `wayland-core` compiles the client runtime and the 8 core desktop protocols (38
-//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 22 extended
-//! protocols (55 interfaces, for 30 protocols / 93 interfaces total).
+//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 24 extended
+//! protocols (72 interfaces, for 32 protocols / 110 interfaces total).
 //!
 //! Replaces `wayland-client`, `wayland-backend`, `wayland-scanner`, `wayland-protocols*`,
 //! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
 //! `libwayland-client` `wl_display*` and `wl_surface*` C pointers for Vulkan WSI.
+//!
+//! Downstream crates can generate bindings for additional Wayland protocol XML files that share
+//! this crate's [`Connection`], [`EventQueue`], and built-in interfaces (such as `wl_surface`,
+//! `wl_output`, and `wl_seat`) without adding them to Rune:
+//!
+//! ```text
+//! node tools/gen-wayland-protocols.mjs --external --out src/my_proto.rs path/to/protocol.xml
+//! ```
+//!
+//! Pass `--crate-path <path>` when `rune-wayland` is renamed or re-exported, and repeatable
+//! `--import <mod-path>` flags to reference interfaces generated in another module. Generated
+//! code targets the hidden `__bindings` module, which carries no stability promise beyond matching
+//! the generator from the same `rune-wayland` revision.
 //!
 //! On non-desktop-Unix targets (Windows, Apple platforms, Android, Redox, and WebAssembly) — or
 //! when neither `wayland-core` nor `wayland` is enabled — this crate compiles to an empty
@@ -57,6 +70,64 @@ pub use types::{
     ConnectError, Dispatch, DispatchError, InvalidId, ObjectId, ObjectInfo, ProtocolError, Proxy,
     WEnum, WaylandError,
 };
+
+/// Loads `libwayland-client.so.0` and resolves its required symbols ahead of the first
+/// [`Connection`], returning `true` if the library is available.
+///
+/// Safe to call from any thread, including concurrently with other `preload` calls or
+/// [`Connection`] creation. The result is cached for the lifetime of the process, so later calls
+/// and connections reuse the loaded handle without repeating `dlopen` or `dlsym`.
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
+pub fn preload() -> bool {
+    ffi::WaylandLib::preload()
+}
+
+/// Support items consumed by protocol bindings generated with `tools/gen-wayland-protocols.mjs`.
+///
+/// Not a stable public API: items here are only guaranteed to match the generator from the same
+/// `rune-wayland` revision. Only populate [`ffi::SyncSlice`], [`ffi::WlInterface`],
+/// [`ffi::WlMessage`], [`Interface`], and [`MessageDesc`] with valid, immutable `'static`
+/// Wayland protocol descriptors as emitted by the generator.
+#[doc(hidden)]
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
+pub mod __bindings {
+    pub use crate::queue::{Connection, QueueHandle};
+    pub use crate::types::{
+        Arg, ArgType, Dispatch, DispatchError, Interface, MessageDesc, ObjectData, ObjectId, Proxy,
+        ProxyInner, RawArgs, RawArgsIntoIter, RawMessage, SendArg, WEnum, bad_message,
+        same_interface, sender_proxy, take_opt_proxy, take_proxy, to_cstring,
+    };
+    pub use crate::{
+        __wl_bits as wl_bits, __wl_enum as wl_enum, __wl_proxy_struct as wl_proxy_struct,
+    };
+
+    /// C ABI descriptor types and shared empty type table for generated `wl_interface` statics.
+    pub mod ffi {
+        pub use crate::ffi::{SyncSlice, TYPES_NULL, WlInterface, WlMessage};
+    }
+
+    /// Flat re-export of every protocol interface module enabled in this `rune-wayland` build.
+    pub mod all {
+        pub use crate::proto::all::*;
+    }
+
+    /// Returns `inner` unchanged when its interface matches `interface`, or an inert
+    /// [`ProxyInner`] for `interface` on the same backend otherwise.
+    #[inline]
+    pub fn check_proxy_inner(inner: ProxyInner, interface: &'static Interface) -> ProxyInner {
+        if same_interface(inner.id.interface(), interface) {
+            inner
+        } else {
+            ProxyInner::inert(inner.backend, interface)
+        }
+    }
+
+    /// Borrows the [`ObjectId`] backing `proxy` without cloning its liveness handle.
+    #[inline]
+    pub fn object_id<P: Proxy>(proxy: &P) -> &ObjectId {
+        &proxy.inner().id
+    }
+}
 
 /// Re-exports matching `wayland_client::backend` / `wayland_backend::client`.
 /// Core Wayland protocol (`wayland.xml`, excluding legacy `wl_shell*`).
@@ -137,9 +208,22 @@ pub mod xdg {
 }
 
 /// `wp` / `zwp` protocol family (3 protocols in `wayland-core`: `viewporter`, `cursor-shape`,
-/// `fractional-scale`; 11 extended protocols behind `wayland`).
+/// `fractional-scale`; 13 extended protocols behind `wayland`).
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
 pub mod wp {
+    #[cfg(feature = "wayland")]
+    pub mod color_management {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::proto::all::{
+                    wp_color_management_output_v1, wp_color_management_surface_feedback_v1,
+                    wp_color_management_surface_v1, wp_color_manager_v1,
+                    wp_image_description_creator_icc_v1, wp_image_description_creator_params_v1,
+                    wp_image_description_info_v1, wp_image_description_v1,
+                };
+            }
+        }
+    }
     pub mod viewporter {
         pub mod client {
             pub use crate::proto::all::{wp_viewport, wp_viewporter};
@@ -258,6 +342,18 @@ pub mod wp {
         }
     }
     #[cfg(feature = "wayland")]
+    pub mod tablet {
+        pub mod zv2 {
+            pub mod client {
+                pub use crate::proto::all::{
+                    zwp_tablet_manager_v2, zwp_tablet_pad_dial_v2, zwp_tablet_pad_group_v2,
+                    zwp_tablet_pad_ring_v2, zwp_tablet_pad_strip_v2, zwp_tablet_pad_v2,
+                    zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
+                };
+            }
+        }
+    }
+    #[cfg(feature = "wayland")]
     pub mod text_input {
         pub mod zv3 {
             pub mod client {
@@ -335,7 +431,7 @@ pub mod wlr {
     }
 }
 
-/// KDE Plasma protocol family (2 protocols; requires `wayland`).
+/// KDE Plasma protocol family (`appmenu` requires `wayland`; `blur` requires `kde-blur`).
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), feature = "wayland"))]
 pub mod plasma {
     pub mod appmenu {
@@ -345,6 +441,7 @@ pub mod plasma {
             };
         }
     }
+    #[cfg(feature = "kde-blur")]
     pub mod blur {
         pub mod client {
             pub use crate::proto::all::{

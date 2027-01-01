@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt};
+use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt, HeadlessSharedPriv};
 use crate::app::{QuitCleanupHook, QuitKeyHook, QuitRequestHook};
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
@@ -268,6 +268,7 @@ trait LifecycleOps {
     fn close_shared_window_queue(&self);
     fn quit_cleanup_pair(&mut self) -> Option<(&mut HeadlessQuitCleanup, &mut Option<QuitReason>)>;
     fn take_on_ready_if_open(&mut self) -> Option<crate::app::OnWindow>;
+    fn bind_primary_handle(&self, handle: &crate::WindowHandle);
     fn report_update_panic(&mut self, payload: Box<dyn std::any::Any + Send>);
     fn complete_main_close(&mut self);
     fn close_all_secondary(&mut self);
@@ -340,6 +341,15 @@ impl<S: 'static> LifecycleOps for Runtime<S> {
         let lifecycle = self.lifecycle_mut()?;
         let ready = lifecycle.on_ready.take()?;
         (!lifecycle.closed && lifecycle.quit_reason.is_none()).then_some(ready)
+    }
+
+    fn bind_primary_handle(&self, handle: &crate::WindowHandle) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(host) = super::headless::HeadlessSharedPriv::headless_host(self) {
+            handle.bind_update_sink(host.shared.core.id(), &host.shared);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = handle;
     }
 
     fn report_update_panic(&mut self, payload: Box<dyn std::any::Any + Send>) {
@@ -548,6 +558,7 @@ fn run_headless_on_ready_cold_dyn(ops: &mut dyn LifecycleOps) {
         return;
     };
     let handle = crate::WindowHandle::new(ops.primary_core().window_key().unwrap_or("main"));
+    ops.bind_primary_handle(&handle);
     if ops.primary_core().panic_recovery_enabled() {
         let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
             ops.primary_core().panic_location_capture_enabled(),
@@ -695,16 +706,23 @@ impl<S: 'static> HeadlessLifecyclePriv<S> for Runtime<S> {
             lifecycle.on_ready = None;
             lifecycle.on_close
         };
-        self.close_headless_shared_window_queue();
+        if self.quitted() || !self.has_live_peer_window() {
+            self.close_headless_shared_window_queue();
+        }
         if let Some(f) = on_close {
             self.update(f);
+        }
+        if !self.quitted() && self.has_live_peer_window() {
+            self.set_window_key(None);
         }
         self.in_turn_scope(|rt| {
             rt.keys_lost();
             rt.cancel_popups();
             rt.cancel_file_dialogs();
             rt.cancel_shares();
+            rt.cancel_auth_sessions();
             rt.cancel_user_presence();
+            rt.cancel_payments();
             rt.cancel_pointer();
             rt.set_live_visible(false);
         });

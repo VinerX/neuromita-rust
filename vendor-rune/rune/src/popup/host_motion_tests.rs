@@ -365,3 +365,311 @@ fn animating_popup_in_acquire_miss_backoff_respects_backoff_and_stops_when_exhau
     assert_eq!(host.frame_retry_state(), FrameRetryState::Idle);
     assert_eq!(host.next_motion_delay(), Some(0.008));
 }
+
+fn open_scrollable_popup(host: &mut PopupHost, shared: &Rc<RefCell<MockShared>>, rows: usize) -> PopupId {
+    let popup = host
+        .open_with(&PopupSpec::new(sample_placement()), move |rect, _| {
+            let mut list = crate::col().w_full();
+            for i in 0..rows {
+                list = list.child(el().key(format!("row-{i}")).size(rect.width(), 24.0));
+            }
+            crate::col()
+                .key("menu-scroll")
+                .size(rect.width(), rect.height())
+                .scroll(crate::ScrollSpec::default())
+                .child(list)
+        })
+        .into_handle()
+        .expect("open_with");
+    map_popup(
+        host,
+        shared,
+        popup.id(),
+        PopupAnchorRect::new(0.0, 0.0, 180.0, 120.0),
+        1,
+    );
+    popup.id()
+}
+
+#[test]
+fn popup_discrete_wheel_glides_smoothly_and_uses_native_momentum_defaults() {
+    use crate::platform::layer_shell_machine::pointer::{self as ls_pointer, Axis, AxisSource};
+
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let id = open_scrollable_popup(&mut host, &shared, 30);
+
+    {
+        let core = host.content_core_mut(id).expect("popup runtime");
+        assert!(core.wheel_glide(), "popups must keep smooth wheel glide enabled by default");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(
+            core.trackpad_momentum(),
+            crate::runtime::NATIVE_TRACKPAD_MOMENTUM,
+            "popups must match the native trackpad momentum default"
+        );
+        assert_eq!(core.host_trackpad_momentum(), cfg!(target_os = "macos"));
+        core.set_system_reduced_motion(false);
+    }
+
+    let mut axis = ls_pointer::State::default();
+    let _ = ls_pointer::step(&mut axis, ls_pointer::Event::AxisSource(AxisSource::Wheel));
+    let _ = ls_pointer::step(
+        &mut axis,
+        ls_pointer::Event::AxisValue120 { axis: Axis::Vertical, value120: 120 },
+    );
+    let ls_pointer::Effect::Wheel(notch) = ls_pointer::step(
+        &mut axis,
+        ls_pointer::Event::Frame { mods: crate::Mods::default(), framed: true },
+    )
+    .into_iter()
+    .next()
+    .expect("wheel effect");
+
+    {
+        let mut s = shared.borrow_mut();
+        s.pending_events.push_back(BackendEvent::PointerEnter { id, x: 60.0, y: 60.0 });
+        s.pending_events.push_back(BackendEvent::PointerWheel { id, x: 60.0, y: 60.0, wheel: notch });
+    }
+    let _ = host.poll_events();
+    let first = host.content_scroll_offset_f64(id, "menu-scroll").expect("offset").1;
+    assert!(
+        matches!(host.content_motion_state(id), Some(PopupMotionState::Running { .. })),
+        "discrete wheel notch must start a glide animation"
+    );
+    assert!(first < 120.0, "discrete wheel notch must not jump 120 pt in one frame (got {first})");
+
+    advance(&clock, Duration::from_millis(16));
+    let _ = host.poll_events();
+    let mid = host.content_scroll_offset_f64(id, "menu-scroll").expect("offset").1;
+    assert!(mid > first && mid < 120.0, "expected intermediate glide offset, got {first} -> {mid}");
+
+    let mut ticks = 1;
+    while matches!(host.content_motion_state(id), Some(PopupMotionState::Running { .. })) && ticks < 40 {
+        advance(&clock, Duration::from_millis(16));
+        let _ = host.poll_events();
+        ticks += 1;
+    }
+    let settled = host.content_scroll_offset_f64(id, "menu-scroll").expect("offset").1;
+    assert!(ticks > 2 && ticks < 40, "wheel glide must span multiple frames and settle (ticks={ticks})");
+    assert!((settled - 120.0).abs() < 1.0, "wheel glide must land near 120 pt, got {settled}");
+    // Drain any post-scroll settle timer (e.g. 100 ms hover-hold/scroll-idle wake) to Idle.
+    for _ in 0..10 {
+        let Some(delay) = host.next_motion_delay() else { break };
+        advance(&clock, Duration::from_secs_f64(delay) + Duration::from_millis(1));
+        let _ = host.poll_events();
+    }
+    assert_eq!(host.content_motion_state(id), Some(PopupMotionState::Idle));
+    assert_eq!(host.next_motion_delay(), None);
+}
+
+#[test]
+fn popup_trackpad_fling_coasts_after_finger_lift() {
+    use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
+
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let id = open_scrollable_popup(&mut host, &shared, 60);
+
+    {
+        let core = host.content_core_mut(id).expect("popup runtime");
+        core.set_system_reduced_motion(false);
+        // Exercise the synthesized momentum path (enabled by default on Linux/BSD) on every host.
+        core.set_trackpad_momentum(true);
+        core.set_host_trackpad_momentum(false);
+    }
+
+    let phase_wheel = |phase: crate::GesturePhase, dy: f32| WheelInput {
+        dx: 0.0,
+        dy,
+        ticks: CompactOptF32::NONE,
+        ticks_x: CompactOptF32::NONE,
+        unrouted_dy: None,
+        page: false,
+        mods: crate::Mods::default(),
+        phase,
+        cancelled: false,
+        precise: true,
+        notch: false,
+        pinch: false,
+        source: WheelSourceKind::Unknown,
+    };
+
+    shared.borrow_mut().pending_events.push_back(BackendEvent::PointerEnter { id, x: 60.0, y: 60.0 });
+    let _ = host.poll_events();
+
+    for (phase, dy) in [
+        (crate::GesturePhase::Began, -40.0),
+        (crate::GesturePhase::Moved, -40.0),
+        (crate::GesturePhase::Moved, -40.0),
+        (crate::GesturePhase::Ended, 0.0),
+    ] {
+        advance(&clock, Duration::from_millis(16));
+        shared.borrow_mut().pending_events.push_back(BackendEvent::PointerWheel {
+            id,
+            x: 60.0,
+            y: 60.0,
+            wheel: phase_wheel(phase, dy),
+        });
+        let _ = host.poll_events();
+    }
+
+    let at_lift = host.content_scroll_offset_f64(id, "menu-scroll").expect("offset").1;
+    assert!(at_lift > 0.0, "trackpad pan must scroll before lift, got {at_lift}");
+    assert!(
+        matches!(host.content_motion_state(id), Some(PopupMotionState::Running { .. })),
+        "trackpad fling must keep animating after fingers lift"
+    );
+
+    let mut ticks = 0;
+    while matches!(host.content_motion_state(id), Some(PopupMotionState::Running { .. })) && ticks < 240 {
+        advance(&clock, Duration::from_millis(16));
+        let _ = host.poll_events();
+        ticks += 1;
+    }
+    let after_coast = host.content_scroll_offset_f64(id, "menu-scroll").expect("offset").1;
+    assert!(ticks > 2 && ticks < 240, "fling must coast across frames and settle (ticks={ticks})");
+    assert!(
+        after_coast > at_lift + 20.0,
+        "fling must coast past lift offset {at_lift}, got {after_coast}"
+    );
+    for _ in 0..10 {
+        let Some(delay) = host.next_motion_delay() else { break };
+        advance(&clock, Duration::from_secs_f64(delay) + Duration::from_millis(1));
+        let _ = host.poll_events();
+    }
+    assert_eq!(host.content_motion_state(id), Some(PopupMotionState::Idle));
+    assert_eq!(host.next_motion_delay(), None);
+}
+
+fn push_primary_click(shared: &Rc<RefCell<MockShared>>, id: PopupId, serial: u32, x: f32, y: f32) {
+    let mut s = shared.borrow_mut();
+    for (offset, pressed) in [(0, true), (1, false)] {
+        s.pending_events.push_back(BackendEvent::PointerButton {
+            id,
+            seat: 1,
+            serial: serial + offset,
+            button: crate::PointerButton::Primary,
+            pressed,
+            x,
+            y,
+        });
+    }
+}
+
+#[test]
+fn popup_slow_clicks_reset_click_count_for_stateful_popup() {
+    struct ClickState {
+        clicks: Rc<RefCell<Vec<u32>>>,
+    }
+    fn view(_: &ClickState, _: &mut Cx<ClickState>) -> El {
+        el().key("btn")
+            .role("button")
+            .size(120.0, 60.0)
+            .on_press(|s: &mut ClickState, tx: &mut crate::Tx| {
+                s.clicks.borrow_mut().push(tx.press_clicks());
+            })
+    }
+
+    let (mut host, shared, clock) = host_with_mock_and_clock();
+    let clicks: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let recorded = Rc::clone(&clicks);
+    let popup = host
+        .open_stateful(
+            &PopupSpec::new(sample_placement()),
+            move |_| ClickState { clicks: recorded },
+            view,
+        )
+        .into_handle()
+        .expect("open_stateful");
+    let id = popup.id();
+    map_popup(&mut host, &shared, id, PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0), 1);
+
+    // First click, then a second click 2 s later while idle.
+    push_primary_click(&shared, id, 10, 40.0, 20.0);
+    let _ = host.poll_events();
+    advance(&clock, Duration::from_secs(2));
+    push_primary_click(&shared, id, 12, 40.0, 20.0);
+    let _ = host.poll_events();
+
+    // Another 2 s pause with a 1 px pointer move before the press (must not swallow idle time).
+    advance(&clock, Duration::from_secs(2));
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerMotion { id, x: 41.0, y: 20.0 });
+    let _ = host.poll_events();
+    push_primary_click(&shared, id, 14, 41.0, 20.0);
+    let _ = host.poll_events();
+
+    // Another 2 s pause with an intervening redraw before the press.
+    advance(&clock, Duration::from_secs(2));
+    assert!(host.request_redraw(id));
+    let _ = host.poll_events();
+    push_primary_click(&shared, id, 16, 41.0, 20.0);
+    let _ = host.poll_events();
+
+    // Fast follow-up click (100 ms) still counts as a double click.
+    advance(&clock, Duration::from_millis(100));
+    push_primary_click(&shared, id, 18, 41.0, 20.0);
+    let _ = host.poll_events();
+
+    assert_eq!(*clicks.borrow(), vec![1, 1, 1, 1, 2]);
+}
+
+#[test]
+fn popup_slow_clicks_reset_click_count_for_shared_popup() {
+    struct State {
+        host: PopupHost,
+        clicks: Vec<u32>,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("btn")
+            .role("button")
+            .size(120.0, 60.0)
+            .on_press(|s: &mut State, tx: &mut crate::Tx| {
+                s.clicks.push(tx.press_clicks());
+            })
+    }
+
+    let (host, shared, clock) = host_with_mock_and_clock();
+    let mut state = State { host, clicks: Vec::new() };
+    let popup = state
+        .host
+        .open_shared(&PopupSpec::new(sample_placement()), view)
+        .into_handle()
+        .expect("open_shared");
+    let id = popup.id();
+    shared.borrow_mut().pending_events.push_back(BackendEvent::Configured {
+        id,
+        serial: 1,
+        rect: PopupAnchorRect::new(0.0, 0.0, 120.0, 60.0),
+    });
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    push_primary_click(&shared, id, 10, 40.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_secs(2));
+    push_primary_click(&shared, id, 12, 40.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_secs(2));
+    shared
+        .borrow_mut()
+        .pending_events
+        .push_back(BackendEvent::PointerMotion { id, x: 41.0, y: 20.0 });
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+    push_primary_click(&shared, id, 14, 41.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_secs(2));
+    assert!(state.host.request_redraw(id));
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+    push_primary_click(&shared, id, 16, 41.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    advance(&clock, Duration::from_millis(100));
+    push_primary_click(&shared, id, 18, 41.0, 20.0);
+    let _ = PopupHost::poll_shared(&mut state, |s| &mut s.host);
+
+    assert_eq!(state.clicks, vec![1, 1, 1, 1, 2]);
+}

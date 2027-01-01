@@ -32,6 +32,36 @@ fn has_unsupported_hvgl(font: &FontRef<'_>) -> bool {
 }
 const MAC_STYLE_BOLD: u16 = 1 << 0;
 const MAC_STYLE_ITALIC: u16 = 1 << 1;
+const MAX_TTC_FACES: u32 = 1024;
+const MAX_FVAR_AXES: usize = 256;
+const MAX_FAMILY_NAME_BYTES: usize = 256;
+
+/// Iterates over face indices in `data` up to `MAX_TTC_FACES`, skipping duplicate `.ttc`
+/// `tableDirectoryOffset` entries so crafted collections cannot amplify one embedded face.
+pub(crate) fn unique_face_indices(data: &[u8], count: u32) -> impl Iterator<Item = u32> + '_ {
+    let is_ttc = data.starts_with(b"ttcf");
+    let capped = count.min(MAX_TTC_FACES);
+    let mut seen: Vec<u32> = Vec::new();
+    (0..capped).filter(move |&i| {
+        if !is_ttc {
+            return i == 0;
+        }
+        let Some(off) = 12usize
+            .checked_add((i as usize) * 4)
+            .and_then(|pos| data.get(pos..pos + 4))
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        else {
+            return false;
+        };
+        match seen.binary_search(&off) {
+            Ok(_) => false,
+            Err(pos) => {
+                seen.insert(pos, off);
+                true
+            }
+        }
+    })
+}
 
 /// Precomputed `cmap` subtable offset and encoding flags for fast codepoint-to-glyph lookups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +86,9 @@ impl CharmapIndex {
 
     /// Borrows a [`Charmap`] view into `font_data` at this subtable's precomputed offset.
     pub fn charmap<'a>(self, font_data: &'a [u8]) -> Option<Charmap<'a>> {
+        if crate::fonts::WEB_PLATFORM_TEXT {
+            return Some(Charmap { subtable: &[], is_symbol: false, is_mac_roman: false });
+        }
         let subtable = font_data.get(self.subtable_offset as usize..)?;
         let format = u16::from_be_bytes([*subtable.first()?, *subtable.get(1)?]);
         let (declared_len, min_len) = match format {
@@ -89,6 +122,9 @@ impl Charmap<'_> {
     /// Maps a Unicode codepoint (or `char`) to its nominal glyph ID (`Some(0)` is `.notdef`).
     pub fn map(&self, codepoint: impl Into<u32>) -> Option<u32> {
         let mut c = codepoint.into();
+        if crate::fonts::WEB_PLATFORM_TEXT {
+            return crate::fonts::web_fallback::platform_covers_codepoint(c).then_some(1);
+        }
         if self.is_mac_roman {
             c = u32::from(unicode_to_mac_roman(c)?);
         }
@@ -162,10 +198,13 @@ fn pick_english_or_first(names: &Name<'_>, id: u16) -> NameLookup {
     let Some(record) = best_record else {
         return NameLookup::Absent;
     };
+    if record.length as usize > MAX_FAMILY_NAME_BYTES * 2 {
+        return NameLookup::EmptyOrInvalid;
+    }
     let Some(s) = names.decode_record(&record) else {
         return NameLookup::EmptyOrInvalid;
     };
-    if s.is_empty() {
+    if s.is_empty() || s.len() > MAX_FAMILY_NAME_BYTES {
         NameLookup::EmptyOrInvalid
     } else {
         NameLookup::Found(s)
@@ -230,6 +269,7 @@ fn read_axes(font: &FontRef<'_>) -> Option<Arc<[AxisInfo]>> {
     }
     let out: Vec<AxisInfo> = fvar
         .axes()
+        .take(MAX_FVAR_AXES)
         .map(|a| AxisInfo {
             tag: a.tag.to_bytes(),
             min: (a.min_value.to_raw() as f64 / 65536.0) as f32,
@@ -266,16 +306,45 @@ fn public_pingfang_family(name: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
-    let resolved = match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
-        NameLookup::Found(s) => s,
-        NameLookup::EmptyOrInvalid => return None,
+fn raw_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
+    match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
+        NameLookup::Found(s) => Some(s),
+        NameLookup::EmptyOrInvalid => None,
         NameLookup::Absent => match pick_english_or_first(name_table, name_id::FAMILY) {
-            NameLookup::Found(s) => s,
-            NameLookup::Absent | NameLookup::EmptyOrInvalid => return None,
+            NameLookup::Found(s) => Some(s),
+            NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
         },
-    };
+    }
+}
+
+fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
+    let resolved = raw_family_name_from_table(name_table)?;
     Some(public_pingfang_family(&resolved).map_or(resolved, str::to_owned))
+}
+
+/// Returns the first non-hidden (not `.`-prefixed) raw family name across the unique SFNT faces in
+/// `data` without expanding variable-font named instances.
+///
+/// Returns `None` when `data` cannot be parsed as a non-empty SFNT/TTC (so callers can fall back
+/// to the platform font manager), and `Some(None)` when every readable face is hidden or nameless.
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn first_public_family_name(data: &[u8]) -> Option<Option<String>> {
+    let count = face_count(data).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let mut saw_face = false;
+    for index in unique_face_indices(data, count) {
+        let font = FontRef::from_index(data, index).ok()?;
+        saw_face = true;
+        if let Ok(name_table) = font.name()
+            && let Some(name) = raw_family_name_from_table(&name_table)
+            && !name.starts_with('.')
+        {
+            return Some(Some(name));
+        }
+    }
+    saw_face.then_some(None)
 }
 
 fn resolve_family_name(font: &FontRef<'_>, override_name: Option<&str>) -> Option<String> {
@@ -341,12 +410,39 @@ pub fn scan_blob(
     source_id: SourceId,
     override_info: Option<&FontInfoOverride>,
 ) -> Vec<ScannedFace> {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        if !crate::fonts::platform_face::is_blob(blob.id()) {
+            return Vec::new();
+        }
+        let axes: Arc<[AxisInfo]> = Arc::from([AxisInfo {
+            tag: *b"wght",
+            min: 100.0,
+            default: 400.0,
+            max: 900.0,
+        }]);
+        let face = FaceInfo::new(
+            blob.clone(),
+            0,
+            source_id,
+            FontWidth::NORMAL,
+            FontStyle::Normal,
+            FontWeight::NORMAL,
+            Some(axes),
+            CharmapIndex { subtable_offset: 0, is_symbol: false, is_mac_roman: false },
+            false,
+        );
+        return vec![ScannedFace {
+            family_name: crate::fonts::web_fallback::PLATFORM_FAMILY_NAME.to_owned(),
+            face,
+        }];
+    }
     let data = blob.data();
     let Ok(count) = face_count(data) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         if let Ok(font) = FontRef::from_index(data, i)
             && let Some(scanned) = scan_single_face(&font, blob, i, source_id, override_info)
         {
@@ -358,9 +454,12 @@ pub fn scan_blob(
 
 /// Probes `(family_name, width, style, native_weight)` for every registerable face in `data`.
 pub fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle, FontWeight)>> {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return None;
+    }
     let count = face_count(data).ok()?;
     let mut out = Vec::new();
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
@@ -383,9 +482,12 @@ pub fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle
 /// Returns `None` if zero valid faces exist, `Some(Some((family, weight)))` for a single valid
 /// face, or `Some(None)` for multi-face collections.
 pub fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)>> {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return None;
+    }
     let count = face_count(data).ok()?;
     let mut first: Option<(String, FontWeight)> = None;
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
@@ -414,12 +516,15 @@ pub fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)
 /// `fvar`, outlines (`glyf`/`CFF`), or layout tables (`GSUB`/`GPOS`), and never hashes `data`.
 /// Returns an empty list for non-SFNT bytes (such as WOFF2) or faces without a valid `name` table.
 pub fn peek_family_names(data: &[u8]) -> Vec<String> {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return Vec::new();
+    }
     let Ok(count) = face_count(data) else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
     let mut scratch = String::new();
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
@@ -438,6 +543,9 @@ pub fn peek_family_names(data: &[u8]) -> Vec<String> {
             &canonical_lower,
             &mut scratch,
             |alias| {
+                if alias.len() > MAX_FAMILY_NAME_BYTES {
+                    return;
+                }
                 crate::fonts::aliases::with_lowercase(alias, |lower| {
                     if !out.iter().any(|existing| existing.as_str() == lower) {
                         out.push(lower.to_owned());
@@ -451,3 +559,7 @@ pub fn peek_family_names(data: &[u8]) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;

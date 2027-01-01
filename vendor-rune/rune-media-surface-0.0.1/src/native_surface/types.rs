@@ -14,6 +14,23 @@ use super::windows;
 pub use rune_image::{ColorInfo, Matrix, Transfer};
 use std::sync::Arc;
 
+/// GPU import path used for a [`NativeSurface`](super::NativeSurface)'s most recently imported
+/// frame.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceImportPath {
+    /// Sampled directly in place from the producer's GPU buffer with no intermediate copy or blit.
+    Direct,
+    /// Copied on the GPU into a Rune-owned pooled texture.
+    Copy,
+    /// Converted or blitted on the GPU into a Rune-owned pooled RGB texture (for example an
+    /// Android `VkSamplerYcbcrConversion` fullscreen blit fallback).
+    Blit,
+    /// Uploaded from CPU memory ([`ByteFrame`] / [`MappedByteFrame`](super::MappedByteFrame)).
+    CpuUpload,
+}
+
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Bgra,
@@ -30,12 +47,30 @@ pub enum Format {
     P010Video,
     /// 10-bit 4:2:0 biplanar full range (CoreVideo `'xf20'`, P010 left-aligned in `u16` high 10 bits).
     P010Full,
+    /// 8-bit 4:4:4 packed YCbCr video range (`[V, U, Y, A]` bytes in memory / `0xAAYYUUVV` LE,
+    /// `DXGI_FORMAT_AYUV`, `DRM_FORMAT_XYUV8888`). Alpha is ignored and rendered opaque.
+    AyuvVideo,
+    /// 8-bit 4:4:4 packed YCbCr full range (`[V, U, Y, A]` bytes in memory / `0xAAYYUUVV` LE,
+    /// `DXGI_FORMAT_AYUV`, `DRM_FORMAT_XYUV8888`). Alpha is ignored and rendered opaque.
+    AyuvFull,
+    /// 10-bit 4:4:4 packed YCbCr video range (little-endian `u32`: bits `0..10` U/Cb, `10..20` Y,
+    /// `20..30` V/Cr, `30..32` A; `DXGI_FORMAT_Y410`, `DRM_FORMAT_XVYU2101010`). Alpha is ignored.
+    Y410Video,
+    /// 10-bit 4:4:4 packed YCbCr full range (little-endian `u32`: bits `0..10` U/Cb, `10..20` Y,
+    /// `20..30` V/Cr, `30..32` A; `DXGI_FORMAT_Y410`, `DRM_FORMAT_XVYU2101010`). Alpha is ignored.
+    Y410Full,
 }
 
 impl Format {
     pub(crate) const fn packed_bpp(self) -> Option<usize> {
         match self {
-            Self::Bgra | Self::Rgbx | Self::Bgrx => Some(4),
+            Self::Bgra
+            | Self::Rgbx
+            | Self::Bgrx
+            | Self::AyuvVideo
+            | Self::AyuvFull
+            | Self::Y410Video
+            | Self::Y410Full => Some(4),
             Self::Rgba16Float => Some(8),
             Self::Nv12Video | Self::Nv12Full | Self::P010Video | Self::P010Full => None,
         }
@@ -45,9 +80,31 @@ impl Format {
     /// `None` for single-plane packed formats.
     pub(crate) const fn biplanar_bpc(self) -> Option<usize> {
         match self {
-            Self::Bgra | Self::Rgbx | Self::Bgrx | Self::Rgba16Float => None,
+            Self::Bgra
+            | Self::Rgbx
+            | Self::Bgrx
+            | Self::Rgba16Float
+            | Self::AyuvVideo
+            | Self::AyuvFull
+            | Self::Y410Video
+            | Self::Y410Full => None,
             Self::Nv12Video | Self::Nv12Full => Some(1),
             Self::P010Video | Self::P010Full => Some(2),
+        }
+    }
+
+    /// Format selector encoded into `video.wgsl`'s `u.color.x` uniform.
+    pub(crate) const fn shader_code(self) -> u32 {
+        match self {
+            Self::Bgra | Self::Rgbx | Self::Bgrx | Self::Rgba16Float => 0,
+            Self::Nv12Video => 1,
+            Self::Nv12Full => 2,
+            Self::P010Video => 3,
+            Self::P010Full => 4,
+            Self::AyuvVideo => 5,
+            Self::AyuvFull => 6,
+            Self::Y410Video => 7,
+            Self::Y410Full => 8,
         }
     }
 
@@ -55,7 +112,13 @@ impl Format {
     /// single-plane packed formats, `width * bpc` for 4:2:0 biplanar luma), or `None` on overflow.
     pub(crate) const fn plane0_row_bytes(self, width: u32) -> Option<usize> {
         let elem = match self {
-            Self::Bgra | Self::Rgbx | Self::Bgrx => 4,
+            Self::Bgra
+            | Self::Rgbx
+            | Self::Bgrx
+            | Self::AyuvVideo
+            | Self::AyuvFull
+            | Self::Y410Video
+            | Self::Y410Full => 4,
             Self::Rgba16Float => 8,
             Self::Nv12Video | Self::Nv12Full => 1,
             Self::P010Video | Self::P010Full => 2,
@@ -348,6 +411,7 @@ impl WebVideoFrame {
 
 pub(crate) enum Source {
     Bytes(ByteFrame),
+    MappedBytes(super::mapped::MappedByteFrame),
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     PixelBuffer(macos::PixelBuffer),
     #[cfg(target_os = "windows")]
@@ -392,6 +456,8 @@ pub struct Frame {
     pub format: Format,
     pub color: ColorInfo,
     pub(crate) hdr_peak_nits: Option<f32>,
+    /// True when RGB channels are already premultiplied by alpha in their encoded transfer space.
+    pub(crate) premultiplied_alpha: bool,
     pub orient: Orient,
     pub(crate) meta: crate::frame::FrameMeta,
     pub(crate) release: Option<Arc<release::ReleaseGuard>>,
@@ -402,6 +468,28 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Returns `true` when this frame wraps CPU-readable bytes (`Source::Bytes` or
+    /// `Source::MappedBytes`).
+    #[inline]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
+    pub(crate) fn is_byte_source(&self) -> bool {
+        matches!(self.source, Source::Bytes(_) | Source::MappedBytes(_))
+    }
+
+    /// Borrows plane slices and per-plane row strides for CPU-backed frames.
+    #[inline]
+    pub(crate) fn byte_planes(&self) -> Option<super::mapped::BytePlanesRef<'_>> {
+        match &self.source {
+            Source::Bytes(b) => Some(super::mapped::BytePlanesRef::from_byte_frame(
+                b,
+                self.plane0_stride_bytes(),
+            )),
+            Source::MappedBytes(m) => Some(m.as_planes_ref()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// Returns the explicit plane 0 row stride in bytes, or `None` for tightly packed frames.
     #[inline]
     pub(crate) fn plane0_stride_bytes(&self) -> Option<usize> {
@@ -578,6 +666,19 @@ impl Frame {
     pub fn bytes(&self) -> Option<&ByteFrame> {
         #[allow(irrefutable_let_patterns)]
         if let Source::Bytes(bytes) = &self.source { Some(bytes) } else { None }
+    }
+
+    /// Returns the CoreVideo pixel buffer when this frame wraps [`Source::PixelBuffer`].
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[doc(hidden)]
+    pub fn pixel_buffer(&self) -> Option<&macos::PixelBuffer> {
+        if let Source::PixelBuffer(buffer) = &self.source { Some(buffer) } else { None }
+    }
+
+    /// Returns whether this frame's RGB channels are premultiplied by alpha.
+    #[doc(hidden)]
+    pub fn is_premultiplied_alpha(&self) -> bool {
+        self.premultiplied_alpha
     }
 }
 

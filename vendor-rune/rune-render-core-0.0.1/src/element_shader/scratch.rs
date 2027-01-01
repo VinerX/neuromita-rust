@@ -146,6 +146,39 @@ impl Cache {
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
+
+    /// Returns `true` when `hash` has a compiled, cached pipeline matching `format`.
+    #[inline]
+    pub fn has_working_pipeline(&self, hash: u64, format: rune_gpu::TextureFormat) -> bool {
+        self.format == format
+            && self
+                .entries
+                .iter()
+                .any(|e| e.hash == hash && matches!(e.state, CompileState::Working(_)))
+    }
+
+    /// Returns `true` when `scratch` references a compiled, cached pipeline matching `format`.
+    #[inline]
+    pub fn can_draw_in_place(&self, scratch: &Scratch, format: rune_gpu::TextureFormat) -> bool {
+        scratch
+            .pipeline_hash
+            .is_some_and(|hash| self.has_working_pipeline(hash, format))
+    }
+
+    /// Draws the compiled fragment shader across the full viewport of an already-open render pass,
+    /// using the pipeline's `Blend::SourceOver` state (see [`super::abi::IN_PLACE_ENABLED`]).
+    pub fn draw_in_place(&self, pass: &mut rune_gpu::RenderPass<'_>, scratch: &Scratch) {
+        let Some(hash) = scratch.pipeline_hash else { return };
+        let Some(CompileState::Working(pipeline)) =
+            self.entries.iter().find(|e| e.hash == hash).map(|e| &e.state)
+        else {
+            return;
+        };
+        let bind_group = scratch.tex_bind_group.as_ref().unwrap_or(&scratch.base_bind_group);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 /// Per-target input texture, uniform buffer, and auxiliary image bindings for an active element

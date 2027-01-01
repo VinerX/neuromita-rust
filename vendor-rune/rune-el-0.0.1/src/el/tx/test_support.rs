@@ -98,8 +98,12 @@ pub struct RevealRequest<'a> {
 pub enum FocusKind {
     /// [`Tx::focus`].
     Focus,
+    /// [`Tx::focus_and_reveal`].
+    FocusAndReveal,
     /// [`Tx::focus_when_shown`].
     WhenShown,
+    /// [`Tx::focus_when_shown_and_reveal`].
+    WhenShownAndReveal,
     /// [`Tx::return_focus`].
     Return,
     /// [`Tx::focus_next_in`].
@@ -238,7 +242,9 @@ impl<'a> Requested<'a> {
             ring: *ring,
             kind: match ask {
                 FocusAsk::Focus | FocusAsk::FocusPath => FocusKind::Focus,
+                FocusAsk::FocusReveal => FocusKind::FocusAndReveal,
                 FocusAsk::WhenShown => FocusKind::WhenShown,
+                FocusAsk::WhenShownReveal => FocusKind::WhenShownAndReveal,
                 FocusAsk::Return => FocusKind::Return,
                 FocusAsk::NextIn => FocusKind::NextIn,
                 FocusAsk::PreviousIn => FocusKind::PreviousIn,

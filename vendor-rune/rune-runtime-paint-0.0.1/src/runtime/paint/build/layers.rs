@@ -8,6 +8,7 @@ use super::*;
 #[doc(hidden)] pub mod drop_shadow;
 #[doc(hidden)] pub mod motion_blur;
 #[doc(hidden)] pub mod presence_blur;
+#[doc(hidden)] pub mod render_effect;
 #[doc(hidden)] pub mod scroll_fade_blur;
 pub(super) use presence_blur::record_presence_blur_cohort_tree;
 #[doc(hidden)] pub use scroll_fade_blur::maybe_isolate_flight_fade_stops;
@@ -122,8 +123,8 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
 
     #[inline]
     fn close_all_layers(&mut self, sink: &mut LayerSink<'_>) {
-        while let Some((_, start, surface_start)) = sink.layers.pop() {
-            self.close_one_layer(sink, start, surface_start);
+        while let Some((owner, start, surface_start)) = sink.layers.pop() {
+            self.close_one_layer(sink, owner, start, surface_start);
         }
     }
 
@@ -131,7 +132,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
         while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
             if node_parent.is_some_and(|p| sink.tree.contains_descendant(ancestor, p)) { break; }
-            self.close_one_layer(sink, start, surface_start);
+            self.close_one_layer(sink, ancestor, start, surface_start);
             sink.layers.pop();
         }
     }
@@ -139,7 +140,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     /// Ends the layer opened at instance `start`: rasterized into its `El::cache` when it is the
     /// open cache's, else closed in the stream.
     #[inline(always)]
-    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, owner: usize, start: usize, surface_start: usize) {
         if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
             let before = sink.instances.len();
             let ac = sink.active_cache.take().unwrap();
@@ -152,9 +153,75 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
             }
         } else if self.end_paint_layer(sink.tree, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
             if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
+        } else if self.spatial.has_open() {
+            #[cfg(debug_assertions)]
+            {
+                let n = sink.tree.node(owner);
+                let reason = spatial::spill_warn::describe_layer_spill(n);
+                self.spatial.mark_active_spilled_for(n.id, reason);
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = owner;
+                self.spatial.mark_active_spilled();
+            }
+            #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+            if self.spatial.needs_retry { self.keep.or_insert().recording = false; }
         }
     }
 
+}
+
+/// Maximum direct leaf primitives `render::end_layer` folds inline when pairwise disjoint.
+const MAX_SPATIAL_FOLD_PRIMITIVES: usize = 8;
+
+/// Returns `true` when every currently open paint layer is a plain `SourceOver` opacity or
+/// hard-clip scope that `render::end_layer` can still fold away on close (empty, single primitive,
+/// or up to 8 pairwise-disjoint non-LCD leaf primitives).
+///
+/// Deferring the spatial spill until close keeps scroll chunks alive for translucent wrappers whose
+/// layer disappears; if a layer does not fold on close, `close_one_layer` / `keep_close` spills the
+/// enclosing spatial scope and retries the frame on the flat (`sid = 0`) path.
+#[inline]
+pub(super) fn open_layers_spatial_foldable(
+    spatial: &spatial::SpatialTree,
+    instances: &[Instance],
+    layers: &[(usize, usize, usize)],
+    surfaces_len: usize,
+) -> bool {
+    if layers.is_empty() || spatial.needs_retry || !spatial.has_open() {
+        return false;
+    }
+    let snap_all = spatial.active_stack.iter().all(|&(_, sid)| {
+        spatial.entries.get(usize::from(sid)).is_some_and(|e| e.snap_int == [true, true])
+    });
+    let len = instances.len();
+    let depth = layers.len();
+    for (idx, &(_, start, surface_start)) in layers.iter().enumerate() {
+        if surfaces_len != surface_start {
+            return false;
+        }
+        let Some(scope) = instances.get(start) else {
+            return false;
+        };
+        if scope.kind() != Some(crate::render::Kind::Layer)
+            || scope.params[0] != 0.0
+            || scope.params[2] != 0.0
+            || scope.params[3] != 0.0
+            || scope.border[1] != 0.0
+            || scope.radii != [0.0; 4]
+            || scope.fade != [0; 4]
+            || (scope.clip != NO_CLIP && !(snap_all && scope.clip.iter().all(|v| v.is_finite())))
+        {
+            return false;
+        }
+        // Inner open markers sit inside `start + 1..len` and disappear if they fold.
+        let inner_markers = depth - 1 - idx;
+        if len.saturating_sub(start + 1) > MAX_SPATIAL_FOLD_PRIMITIVES + inner_markers {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -162,7 +229,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     fn needs_tree_order(&self) -> bool;
     fn close_all_layers(&mut self, sink: &mut LayerSink<'_>);
     fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>);
-    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize);
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, owner: usize, start: usize, surface_start: usize);
 }
 
 impl PaintBuildLayersCoreExt for RuntimeCore {
@@ -271,6 +338,11 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         }
         let has_own_shader = n.vis.cold.rare_extra_get().is_some_and(|e| e.shader.is_some());
         if wants_cache && self.paint.spatial.has_open() {
+            #[cfg(debug_assertions)]
+            {
+                let id = self.tree.node(i).id;
+                self.paint.spatial.mark_active_spilled_for(id, "`El::cache`");
+            }
             self.spill_active_spatial();
         }
         let mut open_cache = if wants_cache && !self.paint.spatial.needs_retry {
@@ -353,7 +425,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                         !vc.clip_in_scroll && !vc.has_surface() && vc.rare.get().is_none_or(|vr| {
                             vr.alpha_cast == 0 && vr.extra.get().is_none_or(|ve| {
                                 ve.backdrop_blur <= 0.0 && ve.effect.is_none() && ve.cutouts.is_empty()
-                                    && ve.mask.is_none() && ve.motion_blur.is_none()
+                                    && ve.mask.is_none() && ve.motion_blur.is_none() && ve.render_effect.is_none()
                             })
                         })
                     })
@@ -376,6 +448,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 );
             }
         }
+        let _render_effect_layer_idx = self.maybe_open_render_effect_layer(i, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pinh, pcold_buf, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = self.tree.node(i);
         let had_outer_round = rounded.is_some();
@@ -404,20 +477,26 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             (false, false)
         };
         let n = self.tree.node(i);
-        let (own_blend_mode, iso_layer_filter, iso_layer_mips) = match n.vis.cold.rare_extra_get() {
-            Some(e) if turned_layer_idx.is_none() => (e.blend_mode, e.layer_filter, e.layer_mips),
-            Some(e) => (e.blend_mode, crate::render::LayerFilter::Linear, false),
-            None => (crate::render::BlendMode::Normal, crate::render::LayerFilter::Linear, false),
+        let (own_blend_mode, own_layer_isolated, iso_layer_filter, iso_layer_mips) = match n.vis.cold.rare_extra_get() {
+            Some(e) if turned_layer_idx.is_none() => (e.blend_mode, e.layer_isolated, e.layer_filter, e.layer_mips),
+            Some(e) => (e.blend_mode, e.layer_isolated, crate::render::LayerFilter::Linear, false),
+            None => (crate::render::BlendMode::Normal, false, crate::render::LayerFilter::Linear, false),
         };
-        let outer_node_layer = (!skip_paint && paint_visible_alpha && !own_blend_mode.is_normal())
+        let outer_node_layer = (!skip_paint && paint_visible_alpha && (!own_blend_mode.is_normal() || own_layer_isolated))
             .then(|| layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx))
             .flatten();
         if let Some(outer_idx) = outer_node_layer {
-            self.instances[outer_idx] = self.instances[outer_idx].with_blend_mode(own_blend_mode);
+            if !own_blend_mode.is_normal() {
+                self.instances[outer_idx] = self.instances[outer_idx].with_blend_mode(own_blend_mode);
+            }
+            if own_layer_isolated {
+                self.instances[outer_idx] = self.instances[outer_idx].with_isolated(true);
+            }
         }
         let blend_mode_isolate = !own_blend_mode.is_normal() && outer_node_layer.is_none();
+        let explicit_isolate = own_layer_isolated && outer_node_layer.is_none();
         let shader_isolate = has_own_shader && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
-        *isolate |= open_cache || rounded_isolate || shader_isolate || blend_mode_isolate;
+        *isolate |= open_cache || rounded_isolate || shader_isolate || blend_mode_isolate || explicit_isolate;
         let (soft_fade_isolate, text_fade_isolate) = if visible && effective_opacity > 0.001 {
             if spatial::has_nonzero_fade(*fade) {
                 self.check_soft_fade_isolate_cold(i, r, r_exact, w, h, sc, pmod.group, next, *clip, *fade, *fade_origin)
@@ -432,7 +511,14 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     let (sf, tf) = self.check_soft_fade_isolate_cold(
                         i, wr, wr_exact, w, h, sc, pmod.group, next, wclip, sp_fade, sp_origin,
                     );
-                    if sf || tf { self.spill_active_spatial(); }
+                    if sf || tf {
+                        #[cfg(debug_assertions)]
+                        {
+                            let id = self.tree.node(i).id;
+                            self.paint.spatial.mark_active_spilled_for(id, "a soft-edge fade layer");
+                        }
+                        self.spill_active_spatial();
+                    }
                 }
                 (false, false)
             } else {
@@ -442,7 +528,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             (false, false)
         };
         *isolate |= soft_fade_isolate || text_fade_isolate;
-        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
+        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate || explicit_isolate;
         let mut effect_emitted = false;
         let n = self.tree.node(i);
         if !own_layer_is_non_opacity
@@ -459,7 +545,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
         let mut o = if *isolate { 1.0 } else { (paint_own * pmod.paint_opacity).clamp(0.0, 1.0) };
-        let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
+        let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate || explicit_isolate;
         let folded_turn = presence_blur::try_fold_turn_layer(
             &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
             paint_own * pmod.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
@@ -472,7 +558,14 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             *isolate = true;
             o = 1.0;
         }
+        if folded_turn && gpu_presence_k.is_some() && p.blur == 0.0 && layers.len() == 1
+            && (p.flags & rune_motion::flags::ANIMATED) != 0
+            && let Some(t_idx) = turned_layer_idx
+        {
+            presence_blur::maybe_record_motion_layer(self, i, t_idx, p, (paint_own * pmod.paint_opacity).clamp(0.0, 1.0), r, true, own_turn);
+        }
         if !folded_turn && !skip_paint && if ds_absorbs_opacity { p.blur > 0.0 || non_opacity_except_blur } else { *isolate } {
+            let iso_start = self.instances.len();
             self.open_isolating_layer_cold(
                 cold::IsolatingLayerArgs {
                     i, s, now, p, pinh, pmod, pcold_buf, r, r_exact, radii, w, h, sc, m,
@@ -482,11 +575,19 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     had_outer_round, own_round, hit_clip, rounded_isolate, soft_fade_isolate,
                     text_fade_isolate, shader_isolate, blend_mode_isolate, own_blend_mode,
                     own_layer_filter: iso_layer_filter, own_layer_mips: iso_layer_mips,
+                    own_layer_isolated: explicit_isolate,
                     ds_absorbs_opacity, open_cache,
                 },
                 clip, fade, fade_origin, rounded, &mut layer_round, &mut in_cache, &mut skip_paint,
                 layers, active_cache,
             );
+            if layers.len() == 1 && (p.flags & rune_motion::flags::ANIMATED) != 0
+                && !open_cache && !in_cache && !dissolve && !additive_parent
+                && !shader_isolate && !blend_mode_isolate && !ds_absorbs_opacity
+                && p.blur == 0.0 && own_turn.is_none() && node_turn.is_none()
+            {
+                presence_blur::maybe_record_motion_layer(self, i, iso_start, p, (paint_own * pmod.paint_opacity).clamp(0.0, 1.0), r, false, None);
+            }
         } else if !folded_turn && !skip_paint && (!iso_layer_filter.is_linear() || iso_layer_mips)
             && let Some(outer_idx) = layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx)
         {

@@ -10,7 +10,7 @@ use rune_objc::metal::{
     MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCompareFunction,
     MTLComputePipelineDescriptor, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
     MTLPipelineOption, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
-    MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode, MTLVertexDescriptor,
+    MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLTexture, MTLTriangleFillMode, MTLVertexDescriptor,
     MTLVertexStepFunction, MTLWinding,
 };
 
@@ -23,8 +23,12 @@ use super::super::layout::{
     BufferBind, COMPUTE, Counts, GroupRaw, LayoutRaw, PipelineLayout as RawPipelineLayout,
     STAGES, track_view, try_target,
 };
-use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline, vertex_slot};
-use super::super::resource::Live;
+use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline};
+use super::super::pipeline_check::{MAX_COLOR_ATTACHMENTS, validate_render_pipeline_bounds};
+use super::super::Obj;
+use super::super::external_texture::view_matches_device;
+use super::super::resource::{BufferRaw, Live};
+use super::super::store::Store;
 use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct};
 use super::command::{
     BindGroupDescriptor, BindingResource, ComputePipelineDescriptor, RenderPipelineDescriptor,
@@ -35,6 +39,7 @@ use super::resources::{BindGroup, BindGroupLayout, ComputePipeline, RenderPipeli
 fn invalid_bind_group(mut group: GroupRaw) -> BindGroup {
     group.invalid = true;
     group.bound_buffers = Default::default();
+    group.dynamic_bindings = Default::default();
     BindGroup { raw: Some(Arc::new(group)) }
 }
 
@@ -49,6 +54,18 @@ pub(super) fn create_bind_group_direct(
     if !layout.valid {
         return invalid_bind_group(group);
     }
+    group.layout_entries = Arc::clone(&layout.entries);
+    if desc.entries.len() != layout.entries.len() {
+        shared.report(
+            crate::types::ErrorFilter::Validation,
+            format!(
+                "{label}: bind group expects {} entries, got {}",
+                layout.entries.len(),
+                desc.entries.len(),
+            ),
+        );
+        return invalid_bind_group(group);
+    }
     let mut counts = [Counts::default(); 3];
     let mut dynamic = 0usize;
     for entry in layout.entries.iter() {
@@ -59,10 +76,62 @@ pub(super) fn create_bind_group_direct(
             );
             return invalid_bind_group(group);
         };
-        let dyn_idx = match entry.ty {
-            crate::types::BindingType::Buffer { has_dynamic_offset: true, .. } => {
-                dynamic += 1;
-                Some(dynamic - 1)
+        let mut validated_bound_size = 0u64;
+        let dyn_idx = match (&entry.ty, &given.resource) {
+            (
+                crate::types::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size },
+                BindingResource::Buffer(b),
+            ) if entry.count.is_none() => {
+                if !b.buffer.raw.store.is_valid() {
+                    return invalid_bind_group(group);
+                }
+                if b.buffer.raw.shared.device_id() != shared.device_id() {
+                    shared.report(
+                        crate::types::ErrorFilter::Validation,
+                        format!("{label}: binding {} buffer belongs to a different device", entry.binding),
+                    );
+                    return invalid_bind_group(group);
+                }
+                let bound_size = match crate::bind_check::validate_buffer_binding(
+                    label,
+                    entry.binding,
+                    *ty,
+                    *min_binding_size,
+                    b.buffer.usage(),
+                    b.offset,
+                    b.size,
+                    b.buffer.size(),
+                    shared.min_uniform_buffer_offset_alignment,
+                    shared.min_storage_buffer_offset_alignment,
+                ) {
+                    Ok(sz) => sz,
+                    Err(msg) => {
+                        shared.report(crate::types::ErrorFilter::Validation, msg);
+                        return invalid_bind_group(group);
+                    }
+                };
+                validated_bound_size = bound_size;
+                if *has_dynamic_offset {
+                    let is_storage = matches!(ty, crate::types::BufferBindingType::Storage { .. });
+                    group.dynamic_bindings.push(crate::bind_check::DynamicBufferCheck {
+                        base_offset: b.offset,
+                        bound_size,
+                        min_binding_size: min_binding_size.map_or(0, |s| s.get()),
+                        buffer_size: b.buffer.size(),
+                        is_storage,
+                    });
+                    dynamic += 1;
+                    Some(dynamic - 1)
+                } else {
+                    None
+                }
+            }
+            (crate::types::BindingType::Buffer { .. }, _) if entry.count.is_none() => {
+                shared.report(
+                    crate::types::ErrorFilter::Validation,
+                    format!("{label}: binding {} expects a buffer resource", entry.binding),
+                );
+                return invalid_bind_group(group);
             }
             _ => None,
         };
@@ -73,19 +142,54 @@ pub(super) fn create_bind_group_direct(
         }
         if let (
             crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },
-            BindingResource::Buffer(b),
+            BindingResource::Buffer(_),
         ) = (&entry.ty, &given.resource)
         {
-            let size = b
-                .size
-                .map_or_else(|| b.buffer.size().saturating_sub(b.offset), |s| s.get());
             group
                 .sizes
-                .push((entry.binding, 0, u32::try_from(size).unwrap_or(u32::MAX)));
+                .push((entry.binding, 0, u32::try_from(validated_bound_size).unwrap_or(u32::MAX)));
         }
+        let mut tex_array_arg: Option<(Arc<Store>, u64, Vec<Obj<MTLTexture>>)> = None;
         match &given.resource {
             BindingResource::TextureView(v) if v.raw.raw.raw.is_some() => {
                 track_view(&mut group, &v.raw.raw);
+            }
+            BindingResource::TextureViewArray(views) => {
+                let Some(expected) = entry.count else {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} TextureViewArray supplied for non-array binding", entry.binding));
+                    return invalid_bind_group(group);
+                };
+                if !matches!(entry.ty, crate::types::BindingType::Texture { .. }) {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} TextureViewArray requires a sampled texture layout entry", entry.binding));
+                    return invalid_bind_group(group);
+                }
+                if views.len() != expected.get() as usize {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} expects {} texture views, got {}", entry.binding, expected.get(), views.len()));
+                    return invalid_bind_group(group);
+                }
+                let mut bytes = Vec::with_capacity(views.len() * 8);
+                let mut raw_textures = Vec::with_capacity(views.len());
+                for (i, v) in views.iter().enumerate() {
+                    if !view_matches_device(shared, &v.raw.raw) {
+                        shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} texture view [{i}] belongs to a different device", entry.binding));
+                        return invalid_bind_group(group);
+                    }
+                    if !v.raw.raw.usage.contains(crate::types::TextureUsages::TEXTURE_BINDING) {
+                        shared.report(crate::types::ErrorFilter::Validation, format!("{label}: binding {} texture view [{i}] is missing TextureUsages::TEXTURE_BINDING", entry.binding));
+                        return invalid_bind_group(group);
+                    }
+                    let Some(raw_tex) = v.raw.raw.raw.clone() else {
+                        return invalid_bind_group(group);
+                    };
+                    track_view(&mut group, &v.raw.raw);
+                    bytes.extend_from_slice(&raw_tex.gpu_resource_id()._impl.to_ne_bytes());
+                    raw_textures.push(raw_tex);
+                }
+                let Some(buf) = BufferRaw::with_bytes(shared, &bytes, Some("rune metal texture binding array")) else {
+                    shared.report(crate::types::ErrorFilter::OutOfMemory, format!("{label}: failed to allocate argument buffer for binding {}", entry.binding));
+                    return invalid_bind_group(group);
+                };
+                tex_array_arg = Some((Arc::new(Store::new(buf)), bytes.len() as u64, raw_textures));
             }
             BindingResource::ExternalTexture(ext) => {
                 // P1-4: retain foreign owners (e.g. IOSurface / CVPixelBuffer), shared-texture
@@ -120,6 +224,7 @@ pub(super) fn create_bind_group_direct(
                         slot: at,
                         store: b.buffer.raw.store.clone(),
                         offset: b.offset,
+                        bound_size: validated_bound_size,
                         dynamic: dyn_idx,
                     });
                 }
@@ -139,6 +244,7 @@ pub(super) fn create_bind_group_direct(
                             slot: ext_slot.params,
                             store: params_store,
                             offset: 0,
+                            bound_size: crate::external_texture::PARAMS_BYTES as u64,
                             dynamic: None,
                         });
                     } else {
@@ -150,6 +256,19 @@ pub(super) fn create_bind_group_direct(
                         };
                         binds.textures.push((at, raw_tex));
                     }
+                }
+                BindingResource::TextureViewArray(_) => {
+                    let (Some(at), Some((store, len, raw_textures))) = (slot.buffer, tex_array_arg.as_ref()) else {
+                        return invalid_bind_group(group);
+                    };
+                    binds.buffers.push(BufferBind {
+                        slot: at,
+                        store: Arc::clone(store),
+                        offset: 0,
+                        bound_size: *len,
+                        dynamic: None,
+                    });
+                    binds.used_textures.extend(raw_textures.iter().cloned());
                 }
                 BindingResource::Sampler(smp) => {
                     let Some(BindSamplerTarget::Resource(at)) = slot.sampler else {
@@ -179,6 +298,7 @@ pub(super) fn create_bind_group_direct(
                         slot: ext_slot.params,
                         store: params_store,
                         offset: 0,
+                        bound_size: crate::external_texture::PARAMS_BYTES as u64,
                         dynamic: None,
                     });
                 }
@@ -202,23 +322,28 @@ pub(super) fn create_compute_pipeline_direct(
     layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
-    let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
-        Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => {
-            return ComputePipeline {
-                layouts,
-                raw: Some(Arc::new(RawComputePipeline {
-                    shared: Arc::clone(shared),
-                    raw: Arc::new(ComputeRaw {
-                        state: None,
-                        layout: RawPipelineLayout::empty(),
-                        sized: Vec::new(),
-                        workgroup_memory: Box::default(),
-                        workgroup: MTLSize { width: 1, height: 1, depth: 1 },
-                    }),
-                })),
-            };
-        }
+    let device_id = shared.device_id();
+    let layout: Arc<LayoutRaw> = match desc.layout {
+        Some(pl) => match pl.raw.as_ref() {
+            Some(raw) if !raw.raw.invalid => Arc::clone(&raw.raw),
+            _ => {
+                return ComputePipeline {
+                    device_id,
+                    layouts,
+                    raw: Some(Arc::new(RawComputePipeline {
+                        shared: Arc::clone(shared),
+                        raw: Arc::new(ComputeRaw {
+                            device_id,
+                            state: None,
+                            layout: RawPipelineLayout::empty(),
+                            sized: Vec::new(),
+                            workgroup_memory: Box::default(),
+                            workgroup: MTLSize { width: 1, height: 1, depth: 1 },
+                        }),
+                    })),
+                };
+            }
+        },
         None => RawPipelineLayout::empty(),
     };
     let point = Point {
@@ -230,11 +355,19 @@ pub(super) fn create_compute_pipeline_direct(
         Ok(cs) => {
             let d = MTLComputePipelineDescriptor::new();
             d.set_compute_function(Some(&cs.function));
-            match shared.device.new_compute_pipeline_state(
-                &d,
-                MTLPipelineOption::empty(),
-                None,
-            ) {
+            let make = |options| shared.device.new_compute_pipeline_state(&d, options, None);
+            let compiled = match desc.cache {
+                Some(cache) => cache.raw.make(
+                    |archives| {
+                        // SAFETY: `archives` holds a live `MTLBinaryArchive` element.
+                        unsafe { d.set_binary_archives(Some(archives)) };
+                    },
+                    |a| a.add_compute_pipeline_functions(&d).is_ok(),
+                    make,
+                ),
+                None => make(MTLPipelineOption::empty()),
+            };
+            match compiled {
                 Ok(state) => {
                     let [x, y, z] = cs.workgroup.map(|n| n as usize);
                     let workgroup_memory = cs
@@ -243,10 +376,12 @@ pub(super) fn create_compute_pipeline_direct(
                         .map(|sz| sz.next_multiple_of(16))
                         .collect();
                     ComputePipeline {
+                        device_id,
                         layouts,
                         raw: Some(Arc::new(RawComputePipeline {
                             shared: Arc::clone(shared),
                             raw: Arc::new(ComputeRaw {
+                                device_id,
                                 state: Some(state),
                                 layout,
                                 sized: cs.sized,
@@ -258,13 +393,13 @@ pub(super) fn create_compute_pipeline_direct(
                 }
                 Err(err) => {
                     shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
-                    ComputePipeline { raw: None, layouts }
+                    ComputePipeline { device_id, raw: None, layouts }
                 }
             }
         }
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            ComputePipeline { raw: None, layouts }
+            ComputePipeline { device_id, raw: None, layouts }
         }
     }
 }
@@ -301,21 +436,7 @@ fn map_blend_op(op: types::BlendOperation) -> MTLBlendOperation {
     }
 }
 
-/// Whether `format` is a WebGPU color-renderable target format under `features`.
-///
-/// Metal natively accepts several non-renderable WebGPU formats (such as `Rgba8Snorm`) as render
-/// target pixel formats, so validate against `TextureFormat::guaranteed_format_features` before
-/// configuring `MTLRenderPipelineDescriptor`.
-pub(super) fn is_color_renderable(format: types::TextureFormat, features: types::Features) -> bool {
-    format.has_color_aspect()
-        && !format.is_depth_stencil_format()
-        && !format.is_compressed()
-        && !format.is_multi_planar_format()
-        && format
-            .guaranteed_format_features(features)
-            .allowed_usages
-            .contains(types::TextureUsages::RENDER_ATTACHMENT)
-}
+pub(super) use crate::render_pass_check::is_color_renderable;
 
 pub(super) fn create_render_pipeline_direct(
     shared: &Arc<Shared>,
@@ -323,11 +444,24 @@ pub(super) fn create_render_pipeline_direct(
     layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> RenderPipeline {
     let label = desc.label.unwrap_or("render pipeline");
-    let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
-        Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => return RenderPipeline::new(None, layouts),
+    let device_id = shared.device_id();
+    let layout: Arc<LayoutRaw> = match desc.layout {
+        Some(pl) => match pl.raw.as_ref() {
+            Some(raw) if !raw.raw.invalid => Arc::clone(&raw.raw),
+            _ => return RenderPipeline::new(device_id, None, layouts),
+        },
         None => RawPipelineLayout::empty(),
     };
+    let color_target_count = desc.fragment.as_ref().map_or(0, |f| f.targets.len());
+    if let Err(msg) = validate_render_pipeline_bounds(
+        label,
+        color_target_count,
+        shared.max_color_attachments,
+        desc.vertex.buffers,
+    ) {
+        shared.report(crate::types::ErrorFilter::Validation, msg);
+        return RenderPipeline::new(device_id, None, layouts);
+    }
     let (class, primitive) = match desc.primitive.topology {
         types::PrimitiveTopology::PointList => (MTLPrimitiveTopologyClass::Point, MTLPrimitiveType::Point),
         types::PrimitiveTopology::LineList => (MTLPrimitiveTopologyClass::Line, MTLPrimitiveType::Line),
@@ -351,13 +485,13 @@ pub(super) fn create_render_pipeline_direct(
         Ok(c) => c,
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            return RenderPipeline::new(None, layouts);
+            return RenderPipeline::new(device_id, None, layouts);
         }
     };
     let d = MTLRenderPipelineDescriptor::new();
     d.set_vertex_function(Some(&vs.function));
     let mut sized = [vs.sized, Vec::new()];
-    let mut color_buf = [None; super::super::pass::MAX_COLOR_ATTACHMENTS];
+    let mut color_buf = [None; MAX_COLOR_ATTACHMENTS];
     let mut color_len = 0usize;
     if let Some(frag) = &desc.fragment {
         match compile_direct(
@@ -378,28 +512,29 @@ pub(super) fn create_render_pipeline_direct(
             }
             Err(err) => {
                 super::super::pipeline::report_pipeline_error(shared, label, err);
-                return RenderPipeline::new(None, layouts);
+                return RenderPipeline::new(device_id, None, layouts);
             }
         }
-        color_len = frag.targets.len().min(super::super::pass::MAX_COLOR_ATTACHMENTS);
+        color_len = frag.targets.len();
         for (i, slot) in frag.targets.iter().enumerate() {
             let Some(target) = slot else { continue };
             let wf = target.format;
-            if i < color_buf.len() {
-                color_buf[i] = Some(wf);
+            if let Some(out) = color_buf.get_mut(i) {
+                *out = Some(wf);
             }
             if !is_color_renderable(wf, shared.device_features) {
                 shared.report(
                     crate::types::ErrorFilter::Validation,
                     format!("{label}: color target {i} format {wf:?} is not color-renderable"),
                 );
-                return RenderPipeline::new(None, layouts);
+                return RenderPipeline::new(device_id, None, layouts);
             }
             let Some(mtl_fmt) = try_pixel_format(wf) else {
                 shared.report(crate::types::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
-                return RenderPipeline::new(None, layouts);
+                return RenderPipeline::new(device_id, None, layouts);
             };
-            // SAFETY: `i < frag.targets.len() <= 8`.
+            // SAFETY: `validate_render_pipeline_bounds` verified
+            // `i < frag.targets.len() <= shared.max_color_attachments.min(MAX_COLOR_ATTACHMENTS) <= 8`.
             let att = unsafe { d.color_attachments().object_at_indexed_subscript(i) };
             att.set_pixel_format(mtl_fmt);
             let mut mask = MTLColorWriteMask::None;
@@ -421,32 +556,39 @@ pub(super) fn create_render_pipeline_direct(
     }
     let mut required_vertex_slots = 0u32;
     if !desc.vertex.buffers.is_empty() {
+        let vertex_stage_buffers = layout.stage_counts()[0].buffers;
         let vd = MTLVertexDescriptor::new();
         for (i, slot) in desc.vertex.buffers.iter().enumerate() {
             let Some(vb) = slot.as_ref() else { continue; };
-            if i < 32 {
-                required_vertex_slots |= 1u32 << i;
-            }
-            let slot = vertex_slot(i as u32);
-            // SAFETY: valid Metal vertex slot and attribute indices.
+            let metal_slot = match crate::bind_check::check_vertex_buffer_slot(vertex_stage_buffers, i) {
+                Ok(s) => s,
+                Err(msg) => {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: {msg}"));
+                    return RenderPipeline::new(device_id, None, layouts);
+                }
+            };
+            required_vertex_slots |= 1u32 << i;
+            // SAFETY: `check_vertex_buffer_slot` verified `metal_slot < 31` and clear of
+            // vertex-stage buffers, and `validate_render_pipeline_bounds` verified every
+            // `a.shader_location < 31`.
             unsafe {
-                let vl = vd.layouts().object_at_indexed_subscript(slot);
+                let vl = vd.layouts().object_at_indexed_subscript(metal_slot);
                 vl.set_stride(vb.array_stride as usize);
                 vl.set_step_function(match vb.step_mode {
                     types::VertexStepMode::Vertex => MTLVertexStepFunction::PerVertex,
                     types::VertexStepMode::Instance => MTLVertexStepFunction::PerInstance,
                 });
                 for a in vb.attributes {
-                    let Some(fmt) = Some(a.format).and_then(try_vertex_format) else {
+                    let Some(fmt) = try_vertex_format(a.format) else {
                         shared.report(
                             crate::types::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
                         );
-                        return RenderPipeline::new(None, layouts);
+                        return RenderPipeline::new(device_id, None, layouts);
                     };
                     let attr = vd.attributes().object_at_indexed_subscript(a.shader_location as usize);
                     attr.set_format(fmt);
-                    attr.set_buffer_index(slot);
+                    attr.set_buffer_index(metal_slot);
                     attr.set_offset(a.offset as usize);
                 }
             }
@@ -463,7 +605,7 @@ pub(super) fn create_render_pipeline_direct(
                 crate::types::ErrorFilter::Validation,
                 format!("{label}: unsupported depth/stencil format {:?}", ds.format),
             );
-            return RenderPipeline::new(None, layouts);
+            return RenderPipeline::new(device_id, None, layouts);
         };
         if ds.format.has_depth_aspect() {
             d.set_depth_attachment_pixel_format(mtl_ds_fmt);
@@ -477,20 +619,20 @@ pub(super) fn create_render_pipeline_direct(
         ));
         let depth_write = ds.depth_write_enabled.unwrap_or(false);
         ds_desc.set_depth_write_enabled(depth_write);
-        writes_depth = depth_write;
+        writes_depth = ds.format.has_depth_aspect() && !ds.is_depth_read_only();
         if ds.stencil.is_enabled() {
             let front = build_stencil_desc(&ds.stencil.front, ds.stencil.read_mask, ds.stencil.write_mask);
             let back = build_stencil_desc(&ds.stencil.back, ds.stencil.read_mask, ds.stencil.write_mask);
             ds_desc.set_front_face_stencil(Some(&front));
             ds_desc.set_back_face_stencil(Some(&back));
-            writes_stencil = ds.stencil.write_mask != 0;
         }
+        writes_stencil = ds.format.has_stencil_aspect() && !ds.is_stencil_read_only(desc.primitive.cull_mode);
         let Some(mtl_ds) = shared.device.new_depth_stencil_state(&ds_desc) else {
             shared.report(
                 crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not create depth stencil state"),
             );
-            return RenderPipeline::new(None, layouts);
+            return RenderPipeline::new(device_id, None, layouts);
         };
         let bias = crate::types::DepthBiasState {
             constant: ds.bias.constant,
@@ -502,15 +644,23 @@ pub(super) fn create_render_pipeline_direct(
     d.set_input_primitive_topology(class);
     d.set_raster_sample_count(desc.multisample.count.max(1) as usize);
     d.set_alpha_to_coverage_enabled(desc.multisample.alpha_to_coverage_enabled);
-    let state = match shared.device.new_render_pipeline_state(
-        &d,
-        MTLPipelineOption::empty(),
-        None,
-    ) {
+    let make = |options| shared.device.new_render_pipeline_state(&d, options, None);
+    let compiled = match desc.cache {
+        Some(cache) => cache.raw.make(
+            |archives| {
+                // SAFETY: `archives` holds a live `MTLBinaryArchive` element.
+                unsafe { d.set_binary_archives(Some(archives)) };
+            },
+            |a| a.add_render_pipeline_functions(&d).is_ok(),
+            make,
+        ),
+        None => make(MTLPipelineOption::empty()),
+    };
+    let state = match compiled {
         Ok(s) => s,
         Err(err) => {
             shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
-            return RenderPipeline::new(None, layouts);
+            return RenderPipeline::new(device_id, None, layouts);
         }
     };
     let cull = match desc.primitive.cull_mode {
@@ -539,9 +689,10 @@ pub(super) fn create_render_pipeline_direct(
         !writes_depth,
         !writes_stencil,
     );
-    RenderPipeline::new(Some(Arc::new(RawRenderPipeline {
+    RenderPipeline::new(device_id, Some(Arc::new(RawRenderPipeline {
             shared: Arc::clone(shared),
             raw: Arc::new(PipelineRaw {
+                device_id,
                 state: Some(state),
                 xr: None,
                 depth_stencil: depth_stencil_state,

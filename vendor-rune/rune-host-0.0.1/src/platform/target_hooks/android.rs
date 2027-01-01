@@ -94,12 +94,14 @@ impl<S: 'static> AndroidDrawTarget for TypedAndroidDrawTarget<'_, S> {
     fn core_mut(&mut self) -> Option<&mut RuntimeCore>;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn has_compositor(&self) -> bool;
+    fn compositor_features(&self) -> rune_gpu::Features;
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool;
     #[cfg(target_os = "android")]
     fn release_compositor_gpu(&mut self);
     fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool;
     fn has_back_gesture_handler(&self) -> bool;
+    fn device_signal_mask(&self) -> i32;
     fn connect_shared(&mut self, wake: Waker);
     fn set_shared_visible(&self, visible: bool);
     fn has_shared_updates(&self) -> bool;
@@ -171,31 +173,15 @@ struct TypedAndroidPageState<S: 'static> {
 }
 
 impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
-    fn is_started(&self) -> bool {
-        self.rt.is_some()
-    }
-
-    fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    fn core(&self) -> Option<&RuntimeCore> {
-        self.rt.as_ref().map(HostRuntime::core)
-    }
-
-    fn core_mut(&mut self) -> Option<&mut RuntimeCore> {
-        self.rt.as_mut().map(HostRuntime::core_mut)
-    }
-
+    fn is_started(&self) -> bool { self.rt.is_some() }
+    fn has_pending(&self) -> bool { self.pending.is_some() }
+    fn core(&self) -> Option<&RuntimeCore> { self.rt.as_ref().map(HostRuntime::core) }
+    fn core_mut(&mut self) -> Option<&mut RuntimeCore> { self.rt.as_mut().map(HostRuntime::core_mut) }
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        if let Some(rt) = &mut self.rt {
-            rt.with_driver(f);
-        }
+        if let Some(rt) = &mut self.rt { rt.with_driver(f); }
     }
-
-    fn has_compositor(&self) -> bool {
-        self.compositor.is_some()
-    }
+    fn has_compositor(&self) -> bool { self.compositor.is_some() }
+    fn compositor_features(&self) -> rune_gpu::Features { self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features()) }
 
     #[cfg(target_os = "android")]
     fn compositor_animating(&self) -> bool {
@@ -223,6 +209,14 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
             ) => runtime_config.on_back_gesture.is_some(),
             Some(PendingPage::SharedSecondary { spec, .. }) => spec.on_back_gesture.is_some(),
             None => false,
+        }
+    }
+    fn device_signal_mask(&self) -> i32 {
+        if let Some(rt) = &self.rt { return rt.device_signal_mask(); }
+        match &self.pending {
+            Some(PendingPage::Owned { runtime_config: c, .. } | PendingPage::PrimaryShared { runtime_config: c, .. }) =>
+                i32::from(c.on_shake.is_some()) | (i32::from(c.on_screenshot.is_some()) << 1),
+            _ => 0,
         }
     }
 
@@ -509,6 +503,7 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
     #[doc(hidden)] pub start_visible: bool,
     #[doc(hidden)] pub transparent: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[doc(hidden)] pub gpu: Option<crate::render::Gpu>,
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(
@@ -554,6 +549,7 @@ impl ErasedAndroidPage {
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
         let present_mode = app.present_mode;
+        let gpu = app.gpu.take();
         #[cfg(all(
             not(target_arch = "wasm32"),
             any(
@@ -596,6 +592,7 @@ impl ErasedAndroidPage {
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
+        #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(shared.core.id(), &shared);
         let pending = match shared_state {
             Some(ss) => {
                 ss.install(*state);
@@ -636,6 +633,7 @@ impl ErasedAndroidPage {
             prewarm_effects_explicit,
             prewarm_shaders,
             handle,
+            gpu,
             shared_defaults: Some(shared_defaults),
             on_created,
             on_window,
@@ -680,7 +678,6 @@ impl ErasedAndroidPage {
             )
         ))]
         let inspect_deny_input = spec.options.is_inspect_input_denied();
-        let color_scheme = spec.color_scheme;
         let inhibit_shortcuts = spec.inhibit_shortcuts;
         handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let on_close_request = spec.on_close_request;
@@ -693,6 +690,7 @@ impl ErasedAndroidPage {
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as OnWindow);
         let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
+        let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
         let present_mode = match (spec.present_mode, spec.vsync) {
             (Some(mode), _) => Some(mode),
             (None, Some(_)) => None,
@@ -741,6 +739,7 @@ impl ErasedAndroidPage {
             observability.observation_slot(),
             Some(&key),
         );
+        let shared: Arc<Shared<S>> = Arc::default(); #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(defaults.owner_app_id, &shared);
         Self {
             key,
             keep_running,
@@ -764,6 +763,7 @@ impl ErasedAndroidPage {
             prewarm_effects_explicit,
             prewarm_shaders,
             handle,
+            gpu: None,
             shared_defaults: Some(defaults),
             on_created,
             on_window: None,
@@ -772,7 +772,7 @@ impl ErasedAndroidPage {
             frame_reports,
             observability,
             state: Box::new(TypedAndroidPageState {
-                shared: Arc::default(),
+                shared,
                 compositor,
                 on_close_request,
                 on_close,

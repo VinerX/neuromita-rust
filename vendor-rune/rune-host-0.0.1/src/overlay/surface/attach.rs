@@ -11,8 +11,22 @@ use crate::window::slot::Slot;
 impl OverlayCore {
     /// Creates the wgpu surface (and the GPU device, if this is the first surface).
     #[allow(unsafe_code)]
-    #[doc(hidden)] pub fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
+    #[doc(hidden)] pub fn attach(&mut self, app: &mut dyn OverlayApp, #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))] mut backing: Backing, scale: f32) -> Option<Live> {
         if self.poll_terminal_gpu_loss(app) { return None; }
+        #[cfg(target_os = "windows")]
+        if let Some(err) = crate::render::surface_setup::windows_overlay_unavailable_backend_error_for(
+            true,
+            cfg!(feature = "dx12-backend"),
+            cfg!(feature = "cpu-boot"),
+            app.has_compositor(),
+        ) {
+            if self.is_terminal_gpu_policy() {
+                self.latch_terminal_loss_latch(app, crate::render::loss_latch::GpuFailureKind::InitFailed, err.message);
+            } else {
+                self.fail(app, err.message);
+            }
+            return None;
+        }
         app.rt_mut().a11y_deactivate();
         // First, before the surface binds the view (macOS may observe it).
         let a11y = if crate::a11y::env_a11y_disabled() {
@@ -147,6 +161,7 @@ impl OverlayCore {
             vsync: self.vsync,
             present_mode: self.present_mode,
             retain_large_damage: self.retain_large_damage,
+            layer_cache_budget: self.layer_cache_budget,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),
                 |w| crate::window::window_frame_latency(self.frame_latency, w),
@@ -359,6 +374,15 @@ impl OverlayCore {
         crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, crate::window::wide_color_space_of(&config));
         let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
+        #[cfg(target_os = "windows")]
+        renderer.core.set_retained_damage_policy(
+            crate::overlay::draw::windows_overlay_retained_damage_policy(
+                renderer.core.retained_damage_policy(),
+                gpu.backend(),
+                config.alpha_mode,
+                gpu.forces_whole_frames() || crate::window::damage::whole_frames(),
+            ),
+        );
         self.renderer = Some(renderer);
         if !reused_renderer {
             rt.invalidate_text_atlas();
@@ -423,6 +447,18 @@ impl OverlayCore {
         let materials = crate::window::shell_hooks::MacosMaterials::new();
         #[cfg(target_os = "macos")]
         let native_views = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let native_views = {
+            let mut nv = crate::window::shell_hooks::LinuxNativeViews::default();
+            if let Some(display) = self.owned_display.clone() {
+                nv.set_owned_display(display);
+            }
+            nv
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Backing::Layer(layer) = &mut backing {
+            layer.set_popup_parent_slot(Arc::clone(&self.shared.wayland_layer_popup), self.at.size);
+        }
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
@@ -478,6 +514,8 @@ impl OverlayCore {
             wayland_present: None,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_present_probed: false,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            native_views,
             #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
             present_damage,
             a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,

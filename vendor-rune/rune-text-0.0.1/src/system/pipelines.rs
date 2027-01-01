@@ -85,22 +85,24 @@ impl TextSystem {
     #[doc(hidden)]
     #[inline]
     pub fn emit_key(&self) -> u64 {
-        self.raster.emit_key(&self.atlas, self.smoothing, self.shaped_epoch)
+        let k = self.raster.emit_key(&self.atlas, self.smoothing, self.shaped_epoch);
+        if self.calibrate_baseline { k ^ 0x9e37_79b9_7f4a_7c15 } else { k }
     }
 
     /// Like [`Self::emit_key`], excluding single-page atlas evictions and overflow-page additions.
     #[doc(hidden)]
     #[inline]
     pub fn emit_key_global(&self) -> u64 {
-        self.raster.emit_key_global(&self.atlas, self.smoothing, self.shaped_epoch)
+        let k = self.raster.emit_key_global(&self.atlas, self.smoothing, self.shaped_epoch);
+        if self.calibrate_baseline { k ^ 0x9e37_79b9_7f4a_7c15 } else { k }
     }
 
     /// Like [`Self::emit_key_global`], omitting `color_epoch` for pure alpha-mask caches.
     #[doc(hidden)]
     #[inline]
     pub fn emit_key_alpha_atlas(&self) -> u64 {
-        self.raster
-            .emit_key_alpha_atlas(&self.atlas, self.smoothing, self.shaped_epoch)
+        let k = self.raster.emit_key_alpha_atlas(&self.atlas, self.smoothing, self.shaped_epoch);
+        if self.calibrate_baseline { k ^ 0x9e37_79b9_7f4a_7c15 } else { k }
     }
 
     #[inline]
@@ -114,6 +116,14 @@ impl TextSystem {
     #[inline]
     pub fn set_glyph_effect(&mut self, effect: Option<GlyphEffect>) {
         self.raster.set_glyph_effect(effect);
+    }
+
+    /// Enables or disables paint-only per-`(face, script)` vertical baseline calibration for
+    /// subsequent glyph and line-decoration emissions; callers reset it to `false` after a leaf.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_calibrate_baseline(&mut self, on: bool) {
+        self.calibrate_baseline = on;
     }
 
     /// Marks the atlas page `quad` samples as drawn this frame, as emitting it did, so a quad
@@ -160,6 +170,28 @@ impl TextSystem {
     #[inline]
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
         self.raster.set_font_smoothing(&mut self.atlas, &mut self.smoothing, mode);
+    }
+
+    /// Active numeric text raster tuning overrides layered on top of [`Self::font_smoothing`].
+    #[inline]
+    pub fn text_tuning(&self) -> TextTuning {
+        self.raster.text_tuning()
+    }
+
+    /// Updates numeric text raster tuning overrides (dilation weight, coverage gamma, and
+    /// DirectWrite contrast). Returns `true` when any sanitized value changed.
+    #[inline]
+    pub fn set_text_tuning(&mut self, tuning: TextTuning) -> bool {
+        self.raster.set_text_tuning(&mut self.atlas, tuning)
+    }
+
+    /// Re-resolves [`FontSmoothing::System`] when the host font-smoothing generation changed.
+    /// Returns `(gen_changed, mode_changed)`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn sync_system_font_smoothing_if_changed(&mut self) -> (bool, bool) {
+        self.raster
+            .sync_system_font_smoothing_if_changed(&mut self.atlas, &mut self.smoothing)
     }
 
     /// Effective horizontal LCD subpixel order (without triggering a lazy OS probe).

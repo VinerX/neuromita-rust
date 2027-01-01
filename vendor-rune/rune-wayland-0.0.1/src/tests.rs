@@ -37,7 +37,7 @@ use super::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 #[cfg(feature = "wayland")]
 use super::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 use super::xdg::shell::client::xdg_toplevel::XdgToplevel;
-use super::{Connection, Dispatch, QueueHandle};
+use super::{ConnectError, Connection, Dispatch, QueueHandle};
 
 fn assert_send_sync<T: Send + Sync>() {}
 
@@ -73,8 +73,10 @@ fn wl_argument_and_array_abi_layout() {
 
 #[test]
 fn all_static_wl_interface_tables_are_consistent() {
-    #[cfg(feature = "wayland")]
-    assert_eq!(ALL_INTERFACES.len(), 93);
+    #[cfg(all(feature = "wayland", feature = "kde-blur"))]
+    assert_eq!(ALL_INTERFACES.len(), 110);
+    #[cfg(all(feature = "wayland", not(feature = "kde-blur")))]
+    assert_eq!(ALL_INTERFACES.len(), 108);
     #[cfg(not(feature = "wayland"))]
     assert_eq!(ALL_INTERFACES.len(), 38);
     for iface in ALL_INTERFACES {
@@ -199,6 +201,19 @@ fn opcodes_signatures_and_destructors_match_spec() {
 
         let lock = ExtSessionLockV1::interface();
         assert!(lock.requests.iter().any(|r| r.name == "unlock_and_destroy" && r.is_destructor));
+
+        use super::wp::color_management::v1::client::{
+            wp_image_description_creator_params_v1::{self, WpImageDescriptionCreatorParamsV1},
+            wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
+        };
+        let creator = WpImageDescriptionCreatorParamsV1::interface();
+        let create_req = &creator.requests[wp_image_description_creator_params_v1::REQ_CREATE_OPCODE as usize];
+        assert_eq!(create_req.name, "create");
+        assert!(create_req.is_destructor);
+        let info = WpImageDescriptionInfoV1::interface();
+        let done_evt = &info.events[wp_image_description_info_v1::EVT_DONE_OPCODE as usize];
+        assert_eq!(done_evt.name, "done");
+        assert!(done_evt.is_destructor);
     }
 
     let dd = WlDataDevice::interface();
@@ -210,12 +225,42 @@ fn opcodes_signatures_and_destructors_match_spec() {
         Some("wl_data_offer")
     );
 
-    // Unused `wp_cursor_shape_manager_v1.get_tablet_tool_v2` binds the dummy stub interface.
+    // `wp_cursor_shape_manager_v1.get_tablet_tool_v2` uses the real `zwp_tablet_tool_v2`
+    // descriptor under `wayland` and the dummy stub under `wayland-core` alone.
     let csm = WpCursorShapeManagerV1::interface();
     assert_eq!(csm.requests[2].name, "get_tablet_tool_v2");
     // SAFETY: Opcode 2 has signature `no`, slot 1 is `zwp_tablet_tool_v2`.
-    let stub_ptr = unsafe { *(*csm.c_ptr.methods.add(2)).types.add(1) };
-    assert!(ptr::eq(stub_ptr, &DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE));
+    let tool_ptr = unsafe { *(*csm.c_ptr.methods.add(2)).types.add(1) };
+    #[cfg(not(feature = "wayland"))]
+    assert!(ptr::eq(tool_ptr, &DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE));
+    #[cfg(feature = "wayland")]
+    {
+        use super::wp::tablet::zv2::client::{
+            zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
+            zwp_tablet_pad_group_v2::{self, ZwpTabletPadGroupV2},
+            zwp_tablet_pad_v2::{self, ZwpTabletPadV2},
+            zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+            zwp_tablet_tool_v2::{self, ZwpTabletToolV2},
+        };
+        assert!(ptr::eq(tool_ptr, ZwpTabletToolV2::interface().c_ptr));
+        assert_eq!(csm.requests[2].arg_interfaces.len(), 1);
+        let tm = ZwpTabletManagerV2::interface();
+        assert!(tm.requests[zwp_tablet_manager_v2::REQ_DESTROY_OPCODE as usize].is_destructor);
+        let ts = ZwpTabletSeatV2::interface();
+        assert_eq!(ts.events[zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_v2"));
+        assert_eq!(ts.events[zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_tool_v2"));
+        assert_eq!(ts.events[zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_v2"));
+        let tt = ZwpTabletToolV2::interface();
+        assert_eq!(tt.events[zwp_tablet_tool_v2::EVT_PROXIMITY_IN_OPCODE as usize].name, "proximity_in");
+        assert_eq!(tt.events[zwp_tablet_tool_v2::EVT_FRAME_OPCODE as usize].name, "frame");
+        assert!(tt.requests[zwp_tablet_tool_v2::REQ_DESTROY_OPCODE as usize].is_destructor);
+        let pad = ZwpTabletPadV2::interface();
+        assert_eq!(pad.events[zwp_tablet_pad_v2::EVT_GROUP_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_group_v2"));
+        let grp = ZwpTabletPadGroupV2::interface();
+        assert_eq!(grp.events[zwp_tablet_pad_group_v2::EVT_RING_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_ring_v2"));
+        assert_eq!(grp.events[zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_strip_v2"));
+        assert_eq!(grp.events[zwp_tablet_pad_group_v2::EVT_DIAL_OPCODE as usize].child_interface.map(|i| i.name), Some("zwp_tablet_pad_dial_v2"));
+    }
 
     #[cfg(feature = "wayland")]
     assert_eq!(ZwlrLayerShellV1::interface().name, "zwlr_layer_shell_v1");
@@ -225,6 +270,10 @@ fn opcodes_signatures_and_destructors_match_spec() {
 fn wenum_enums_and_bitflags_behave_correctly() {
     assert_eq!(WEnum::<Transform>::from(1), WEnum::Value(Transform::_90));
     assert_eq!(WEnum::<Transform>::from(999), WEnum::Unknown(999));
+    let known_raw: u32 = WEnum::Value(Transform::_90).into();
+    let unknown_raw: u32 = WEnum::<Transform>::from(999).into();
+    assert_eq!(known_raw, 1);
+    assert_eq!(unknown_raw, 999);
     assert_eq!(u32::from(Transform::Flipped270), 7);
     assert_eq!(Format::Argb8888 as u32, 0);
     assert_eq!(Format::Xrgb8888 as u32, 1);
@@ -240,6 +289,8 @@ fn wenum_enums_and_bitflags_behave_correctly() {
     assert_eq!(Capability::from_bits(caps.bits()), Some(Capability::Keyboard));
     assert_eq!(Capability::from_bits(0x8000_0000), None);
     assert_eq!(WEnum::<Capability>::from(0x8000_0000), WEnum::Unknown(0x8000_0000));
+    assert_eq!(u32::from(WEnum::Value(Capability::Keyboard)), Capability::Keyboard.bits());
+    assert_eq!(u32::from(WEnum::<Capability>::from(0x8000_0000)), 0x8000_0000);
     assert_eq!(u32::from(DndAction::Copy | DndAction::Move), DndAction::Copy.bits() | DndAction::Move.bits());
 }
 
@@ -273,10 +324,38 @@ fn object_id_equality_and_error_formatting() {
         object_interface: "wl_surface".into(),
         message: "invalid buffer".into(),
     };
+    assert_eq!(
+        proto_err.to_string(),
+        "Protocol error 1 on object wl_surface@7: invalid buffer"
+    );
+    let empty_msg = ProtocolError {
+        code: 1,
+        object_id: 3,
+        object_interface: "wl_surface".into(),
+        message: String::new(),
+    };
+    assert_eq!(empty_msg.to_string(), "Protocol error 1 on object wl_surface@3");
     let err = WaylandError::Protocol(proto_err);
     assert!(err.clone().to_string().contains("wl_surface@7"));
     let disp = DispatchError::Backend(err);
     assert!(disp.to_string().contains("invalid buffer"));
+}
+
+#[test]
+fn preload_matches_library_availability_across_threads() {
+    let handle = std::thread::spawn(super::preload);
+    let local = super::preload();
+    let remote = handle.join().expect("preload thread panicked");
+    assert_eq!(local, remote);
+    assert_eq!(local, WaylandLib::get().is_some());
+
+    let (client, _server) = UnixStream::pair().expect("unix socket pair");
+    let conn = Connection::from_socket(client);
+    if local {
+        assert!(conn.is_ok());
+    } else {
+        assert_eq!(conn.err(), Some(ConnectError::NoWaylandLib));
+    }
 }
 
 #[test]
@@ -605,6 +684,92 @@ fn event_queue_drop_breaks_cycle_and_releases_pending_fds() {
 }
 
 #[test]
+fn install_child_data_and_destroy_if_known_reject_stale_proxy_reuse() {
+    struct TagData(u32);
+
+    impl ObjectData for TagData {
+        fn event(self: Arc<Self>, _: &Backend, _: RawMessage) -> Option<Arc<dyn ObjectData>> {
+            None
+        }
+
+        fn data_as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    if WaylandLib::get().is_none() {
+        return;
+    }
+    let Ok((client, _server)) = UnixStream::pair() else {
+        return;
+    };
+    let Ok(conn) = Connection::from_socket(client) else {
+        return;
+    };
+    let backend = conn.backend();
+    let display_id = backend.display_id();
+    let cb_id = backend
+        .send_request(
+            &display_id,
+            0,
+            &[super::types::SendArg::NewId],
+            Some(Arc::new(TagData(1))),
+            None,
+        )
+        .expect("wl_display.sync");
+    let tag_of = |data: &Arc<dyn ObjectData>| {
+        data.data_as_any().downcast_ref::<TagData>().map(|t| t.0)
+    };
+
+    // Dead liveness flag must prevent dereferencing `child_udata` even when `cb_id.ptr` is known.
+    let dead_alive = AtomicBool::new(false);
+    // SAFETY: `dead_alive` is false, so `install_child_data` must return without dereferencing.
+    unsafe {
+        backend.install_child_data(cb_id.ptr, ptr::null_mut(), &dead_alive, Arc::new(TagData(2)));
+    }
+    assert_eq!(tag_of(&backend.get_data(&cb_id).expect("live data")), Some(1));
+
+    // Mismatched `ProxyUserData` must be rejected even when `child_alive` is true.
+    let mut other_udata = super::backend::ProxyUserData {
+        alive: Arc::new(AtomicBool::new(true)),
+        data: Arc::new(TagData(9)),
+        interface: WlCallback::interface(),
+        version: 1,
+    };
+    let other_alive = AtomicBool::new(true);
+    // SAFETY: `other_udata` is valid and distinct from `cb_id`'s attached `ProxyUserData`.
+    unsafe {
+        backend.install_child_data(cb_id.ptr, &mut other_udata, &other_alive, Arc::new(TagData(3)));
+    }
+    assert_eq!(tag_of(&other_udata.data), Some(9));
+    assert_eq!(tag_of(&backend.get_data(&cb_id).expect("live data")), Some(1));
+
+    // A stale `ObjectId` reusing the same `wl_proxy*` address must not destroy the live proxy.
+    let stale_id = ObjectId {
+        id: cb_id.id,
+        ptr: cb_id.ptr,
+        version: cb_id.version,
+        alive: Some(Arc::new(AtomicBool::new(false))),
+        interface: cb_id.interface,
+    };
+    backend.destroy_if_known(cb_id.ptr, &stale_id);
+    assert!(cb_id.is_alive());
+    assert_eq!(tag_of(&backend.get_data(&cb_id).expect("still live")), Some(1));
+
+    // Matching live `child_alive` and `ProxyUserData` updates the proxy's handler.
+    // SAFETY: `cb_id.ptr` is a live proxy owned by `backend` on this thread.
+    let real_udata = unsafe { (backend.lib().wl_proxy_get_user_data)(cb_id.ptr) }
+        .cast::<super::backend::ProxyUserData>();
+    assert!(!real_udata.is_null());
+    let live = cb_id.alive.as_ref().expect("alive flag");
+    // SAFETY: `real_udata` is the `ProxyUserData` attached to `cb_id.ptr` with `live`.
+    unsafe {
+        backend.install_child_data(cb_id.ptr, real_udata, live, Arc::new(TagData(4)));
+    }
+    assert_eq!(tag_of(&backend.get_data(&cb_id).expect("updated data")), Some(4));
+}
+
+#[test]
 fn owned_display_alive_flag_clears_on_disconnect() {
     if WaylandLib::get().is_none() {
         return;
@@ -676,4 +841,123 @@ fn dispatch_pending_drains_queued_events_and_propagates_inner_error() {
     let res = queue.dispatch_pending(&mut state);
     assert!(state.0, "already-queued event must be drained before returning error");
     assert!(matches!(res, Err(DispatchError::Backend(_))));
+}
+
+struct RecordingData(Arc<AtomicBool>);
+impl ObjectData for RecordingData {
+    fn event(self: Arc<Self>, _backend: &Backend, _msg: RawMessage) -> Option<Arc<dyn ObjectData>> {
+        self.0.store(true, Ordering::SeqCst);
+        None
+    }
+    fn data_as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+#[test]
+fn raw_dispatcher_rejects_negative_fd_without_panicking_or_dispatching() {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    use super::dispatch::with_active_backend;
+    use super::protocol::{wl_display, wl_keyboard, wl_registry, wl_seat};
+    use super::types::{DumbObjectData, SendArg, to_cstring};
+
+    if WaylandLib::get().is_none() {
+        return;
+    }
+    let Ok((client, _server)) = UnixStream::pair() else {
+        return;
+    };
+    let Ok(conn) = Connection::from_socket(client) else {
+        return;
+    };
+    let backend = conn.backend();
+    let display_id = backend.display_id();
+    let reg_id = backend
+        .send_request(
+            &display_id,
+            wl_display::REQ_GET_REGISTRY_OPCODE,
+            &[SendArg::NewId],
+            Some(Arc::new(DumbObjectData)),
+            None,
+        )
+        .expect("wl_display.get_registry");
+    let seat_id = backend
+        .send_request(
+            &reg_id,
+            wl_registry::REQ_BIND_OPCODE,
+            &[
+                SendArg::Uint(1),
+                SendArg::Str(Some(to_cstring("wl_seat".into()))),
+                SendArg::Uint(1),
+                SendArg::NewId,
+            ],
+            Some(Arc::new(DumbObjectData)),
+            Some((wl_seat::WlSeat::interface(), 1)),
+        )
+        .expect("wl_registry.bind wl_seat");
+    let called = Arc::new(AtomicBool::new(false));
+    let kbd_id = backend
+        .send_request(
+            &seat_id,
+            wl_seat::REQ_GET_KEYBOARD_OPCODE,
+            &[SendArg::NewId],
+            Some(Arc::new(RecordingData(called.clone()))),
+            None,
+        )
+        .expect("wl_seat.get_keyboard");
+
+    for bad_fd in [-1i32, -42i32] {
+        let mut args = [WlArgument { u: 1 }, WlArgument { h: bad_fd }, WlArgument { u: 64 }];
+        let (rc, panicked) = with_active_backend(&backend, || {
+            invoke_raw_dispatcher_for_test(
+                kbd_id.as_ptr().cast(),
+                u32::from(wl_keyboard::EVT_KEYMAP_OPCODE),
+                args.as_mut_ptr(),
+            )
+        });
+        assert_eq!(rc, -1, "negative fd {bad_fd} must be rejected");
+        assert!(!panicked, "negative fd {bad_fd} must not panic or unwind");
+        assert!(!called.load(Ordering::SeqCst), "event callback must not run for fd {bad_fd}");
+    }
+
+    // Positive control: a valid FD is accepted, delivered, and closed when dropped.
+    let (read_end, write_end) = make_pipe();
+    let mut ok_args = [
+        WlArgument { u: 1 },
+        WlArgument { h: write_end.into_raw_fd() },
+        WlArgument { u: 64 },
+    ];
+    let (rc, panicked) = with_active_backend(&backend, || {
+        invoke_raw_dispatcher_for_test(
+            kbd_id.as_ptr().cast(),
+            u32::from(wl_keyboard::EVT_KEYMAP_OPCODE),
+            ok_args.as_mut_ptr(),
+        )
+    });
+    assert_eq!(rc, 0);
+    assert!(!panicked);
+    assert!(called.load(Ordering::SeqCst));
+    let mut byte = [0u8; 1];
+    // SAFETY: `read_end` is a valid pipe read end; `RecordingData::event` dropped the received write end.
+    assert_eq!(unsafe { libc::read(read_end.as_raw_fd(), byte.as_mut_ptr().cast(), 1) }, 0);
+}
+
+#[test]
+fn close_remaining_fds_closes_valid_trailing_fds_and_skips_negative() {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    let (read_end, write_end) = make_pipe();
+    let sig = [ArgType::Fd, ArgType::Uint, ArgType::Fd];
+    let args = [
+        WlArgument { h: -1 },
+        WlArgument { u: 7 },
+        WlArgument { h: write_end.into_raw_fd() },
+    ];
+    // SAFETY: `args` has `sig.len()` entries matching `sig`, and owns `write_end`.
+    unsafe { super::dispatch::close_remaining_fds(&sig, args.as_ptr()) };
+
+    let mut byte = [0u8; 1];
+    // SAFETY: `read_end` is a valid pipe read end; closing `write_end` yields immediate EOF (0).
+    assert_eq!(unsafe { libc::read(read_end.as_raw_fd(), byte.as_mut_ptr().cast(), 1) }, 0);
 }

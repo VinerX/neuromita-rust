@@ -432,6 +432,18 @@ impl Renderer {
         self.uploads.spatial_gen()
     }
 
+    /// Marks the entire `Renderer::spatial_buf` CPU shadow dirty and disarms partial damage after
+    /// an off-thread spatial-node replay wrote updated `SpatialNode` rows directly to the buffer.
+    #[doc(hidden)]
+    pub fn invalidate_spatial_gpu_shadow(&mut self) {
+        if let Some(sp) = self.uploads.spatial.as_deref_mut() {
+            sp.mark_all_dirty();
+        }
+        if self.armed() {
+            self.disarm_damage();
+        }
+    }
+
     /// Updates the per-frame `@group(0) @binding(7)` [`SpatialNode`] table (`256 × 48 B`).
     ///
     /// Slot `0` is always forced to [`SpatialNode::IDENTITY`], trailing entries beyond
@@ -439,7 +451,6 @@ impl Renderer {
     /// [`SpatialNode::IDENTITY`]. Only contiguous changed `48 B` spans are staged (`0 B` when
     /// unchanged); if called before the first `prepare*`, dirty spans are staged automatically
     /// during that `prepare*`.
-    #[doc(hidden)]
     pub fn set_spatial_nodes(&mut self, nodes: &[SpatialNode]) {
         if nodes.len() <= 1 && self.uploads.spatial.is_none() {
             return;

@@ -48,6 +48,12 @@ impl<S: 'static> App<S> {
         /// backgrounds, as CoreText does. On by default. With a `Compositor`, `Frame::srgb_blend`
         /// says which encoding its passes must match.
         srgb_blend(enabled: bool) => runtime.srgb_blend;
+        /// Apply subtle, element-local triangular-PDF dithering to gradients, soft shadows, and
+        /// isolated layers containing them (or blurs) when rendering to 8-bit targets, eliminating
+        /// visible banding on both the CPU and GPU renderers. On by default; always off on
+        /// floating-point and 10-bit targets such as `Rgba16Float`. Pass `false` for pixel-exact
+        /// undithered output (for example in screenshot tests).
+        dither(enabled: bool) => runtime.dither;
         /// Opts this window into retaining a full-window `"last frame"` partial-damage texture
         /// above Apple Silicon's default `8 MiB` cap (default `false`).
         ///
@@ -84,11 +90,11 @@ impl<S: 'static> App<S> {
         /// feature still triggers GPU handover so it can render; on web full-window pages, inline
         /// `App::canvas_id` canvases, and web islands, stays on the 2D canvas without requesting
         /// WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and opens directly on
-        /// the GPU without falling back to the CPU renderer. Transparent windows always open on the
-        /// GPU on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto`,
-        /// `Gpu`, or `Only` (with automatic adapter selection), a visible transparent window whose
-        /// pre-swapchain GPU startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit
-        /// opaque if X11 gives no 32-bit visual). On macOS, opens on `CpuPainter` when no Metal
+        /// the GPU without falling back to the CPU renderer. Transparent windows open on the GPU on
+        /// Windows and Linux; under `Auto`, `Gpu`, or `Only` (automatic adapter selection), Windows
+        /// recreates without `WS_EX_NOREDIRECTIONBITMAP` on `CpuPainter` with DWM alpha if GPU
+        /// startup or recovery fails (except launchers/`composition_topmost`), and Linux falls back
+        /// to `CpuPainter` with alpha (or 24-bit X11). On macOS, opens on `CpuPainter` when no Metal
         /// device exists (under `Auto` or `Gpu`) or under `CpuFirst::Only`. Inline web canvases
         /// and islands under `Auto`/`Gpu`/`Off`, `App::web_document` pages, iOS, and headless runs
         /// start on the GPU.
@@ -183,6 +189,18 @@ impl<S: 'static> App<S> {
     }
 
     app_setters! { @opt
+        /// Sets the maximum bytes of offscreen GPU layer textures this window retains between
+        /// frames for [`El::cache`](crate::El::cache) subtrees, forwarding to
+        /// `Renderer::set_cache_budget`.
+        ///
+        /// Unset by default, keeping the renderer's format-scaled default (`16 MiB` on 8-bit SDR
+        /// targets and `32 MiB` on `Rgba16Float` HDR/10-bit targets; `14 MiB` and `28 MiB` on
+        /// `wasm32`). A cached subtree that exceeds the budget is redrawn inline; a full-window
+        /// backdrop needs `width * height * 4` bytes in device pixels (`8` on `Rgba16Float`).
+        /// Passing `0` disables retaining cached layer targets between frames; target-count and
+        /// per-target dimension caps still apply for large values. Applied on native GPU windows,
+        /// overlays, and `HeadlessStepper`.
+        layer_cache_budget(bytes: u64) => layer_cache_budget;
         /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
         /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
         /// a [`Compositor`](crate::Compositor) without CPU copies.
@@ -281,6 +299,18 @@ impl<S: 'static> App<S> {
         /// [`WindowOptions::blur_policy`](crate::WindowOptions::blur_policy), and query the
         /// resolved state inside views via [`Cx::blur_allowed`](crate::Cx::blur_allowed).
         blur_policy(policy: crate::BlurPolicy) => runtime.blur_policy = policy;
+        /// Controls how `El::backdrop_blur` groups sibling blurred elements in the same render pass
+        /// into a shared backdrop snapshot (defaults to
+        /// [`BackdropBlurBatching::Exact`](crate::BackdropBlurBatching::Exact)).
+        ///
+        /// Pass [`BackdropBlurBatching::Auto`](crate::BackdropBlurBatching::Auto) to coalesce
+        /// side-by-side glass elements on mobile tile-based GPUs while keeping exact `3σ + 2` reach
+        /// splitting elsewhere, or
+        /// [`BackdropBlurBatching::ElementBounds`](crate::BackdropBlurBatching::ElementBounds) to
+        /// opt in on every GPU. Directly overlapping glass and draws beneath a blurred element
+        /// always stay in separate batches. Override per window with
+        /// [`WindowOptions::backdrop_blur_batching`](crate::WindowOptions::backdrop_blur_batching).
+        backdrop_blur_batching(policy: crate::BackdropBlurBatching) => runtime.backdrop_blur_batching = policy;
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
         /// non-positive or non-finite values normalize to `0.0`).
@@ -341,6 +371,15 @@ impl<S: 'static> App<S> {
         self.runtime.font_smoothing = mode;
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         inherit_overlays_font_smoothing(&mut self.overlays, mode);
+        self
+    }
+
+    /// Optional numeric overrides (dilation weight, coverage gamma, and DirectWrite contrast)
+    /// layered on top of this app's [`FontSmoothing`](crate::FontSmoothing) mode (see
+    /// [`TextTuning`](crate::text::TextTuning)). `Tx::set_text_tuning` adjusts them at run time.
+    #[inline]
+    pub fn text_tuning(mut self, tuning: crate::text::TextTuning) -> Self {
+        self.runtime.text_tuning = tuning;
         self
     }
 
@@ -424,6 +463,39 @@ impl<S: 'static> App<S> {
             let feats = crate::text::normalize_feature_list(features);
             apply_family_features_slot(&mut self.runtime.family_features, key, feats);
         }
+        self
+    }
+
+    /// Registers a per-family size adjustment multiplier (CSS `@font-face { size-adjust }`) for
+    /// `family` at launch.
+    ///
+    /// Glyphs from `family` (including the colour emoji font) draw and advance at `factor` × the
+    /// run's font size while the line box keeps the run's own metrics. Passing `1.0`, a
+    /// non-positive, or a non-finite value clears any earlier launch adjustment for `family`.
+    /// Switch or clear at runtime with [`Tx::set_family_size_adjust`] or
+    /// [`Runtime::set_family_size_adjust`](crate::Runtime::set_family_size_adjust).
+    #[inline]
+    pub fn family_size_adjust(mut self, family: impl AsRef<str>, factor: f32) -> Self {
+        set_family_size_adjust_slot(&mut self.runtime.family_size_adjust, family.as_ref(), factor);
+        self
+    }
+
+    /// Registers font bytes (TTF, OTF, TTC, WOFF2, or variable font) with a
+    /// [`FontFace`](crate::text::FontFace) descriptor (such as CSS `@font-face { unicode-range }`)
+    /// on both native and web. Faces with non-empty Unicode ranges register additively so multiple
+    /// builds or subsets of one family split code points by range regardless of registration order.
+    pub fn add_font_with(
+        self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        face: crate::text::FontFace,
+    ) -> Self {
+        let _ = crate::text::add_font_with(bytes, face);
+        self
+    }
+
+    /// Zero-copy static-slice counterpart of [`Self::add_font_with`].
+    pub fn add_static_font_with(self, bytes: &'static [u8], face: crate::text::FontFace) -> Self {
+        let _ = crate::text::add_static_font_with(bytes, face);
         self
     }
 
@@ -637,6 +709,20 @@ fn apply_family_features_slot(
     }
 }
 
+#[inline(never)]
+fn set_family_size_adjust_slot(
+    map: &mut crate::text::FamilySizeAdjustMap,
+    family: &str,
+    factor: f32,
+) {
+    if let Some(key) = crate::text::normalize_family_feature_key(family) {
+        match crate::text::normalize_family_size_adjust(factor) {
+            Some(val) => { map.insert(key, val); }
+            None => { map.remove(&key); }
+        }
+    }
+}
+
 /// Sets the `rune_core::render_used` latches matching
 /// `rune_render_core::effect_warm::register_for_effects` so `effect_warm`, `backdrop_blur`, and
 /// `layers` hooks initialize lazily on first use.
@@ -650,7 +736,8 @@ fn mark_prewarm_effects(effects: crate::PrewarmEffects) {
     if !layer.is_empty() {
         let shader_layer = layer
             .without(crate::PrewarmEffects::ISOLATION)
-            .without(crate::PrewarmEffects::PLUS_LIGHTER);
+            .without(crate::PrewarmEffects::PLUS_LIGHTER)
+            .without(crate::PrewarmEffects::BLEND_MODES);
         if shader_layer.is_empty() {
             rune_core::render_used::mark_layer_isolation();
         } else {

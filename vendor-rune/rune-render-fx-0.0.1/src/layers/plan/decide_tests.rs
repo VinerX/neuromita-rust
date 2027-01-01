@@ -31,7 +31,7 @@ fn oversized_layer() -> Layer {
         shader: None,
         mask: None,
         motion_blur: None,
-        motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         scroll_fade_blur: None, fade_stops: None,
         support: 0.0,
         cache: None,
@@ -42,7 +42,7 @@ fn oversized_layer() -> Layer {
         hw_bilinear: false,
         frame: rect,
         hole: [0.0; 4],
-        inline_cutout: super::super::cutout::InlineCutout::None,
+        inline_cutout: super::super::cutout::InlineCutout::None, dither: Default::default(),
     }
 }
 

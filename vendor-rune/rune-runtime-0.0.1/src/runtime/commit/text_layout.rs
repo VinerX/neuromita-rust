@@ -22,13 +22,11 @@ use elision::{cut_bounds, has_pill_overlap};
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
     compute_layout_with_trailing_live, compute_layout_with_trailing_live_scratch,
     compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
-    layout_secure_placeholder,
+    layout_masked_secure_snapshot, layout_secure_placeholder,
 };
 #[doc(hidden)] pub use scratch::MeasureScratch;
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use leaf_measure::{
-    compute_layout_with_trailing_masked, layout_masked_secure_snapshot,
-};
+#[doc(hidden)] pub use leaf_measure::compute_layout_with_trailing_masked;
 #[cfg(any(test, feature = "test-helpers"))]
 use leaf_measure::placeholder_height;
 
@@ -341,6 +339,7 @@ impl Node {
     spec.cold.get().is_some_and(|c| {
         !c.inline_boxes.is_empty()
             || c.trailing_last_line.is_some()
+            || c.ellipsis_el.is_some()
             || !c.line_widgets.is_empty()
     })
 }
@@ -413,14 +412,17 @@ fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
         && std::ptr::eq(a, b)
     {
         return a.rare.get().is_none_or(|r| {
-            r.live.is_none()
-                && r.advance_in.is_none()
+            r.advance_in.is_none()
                 && r.positioned.is_none()
                 && r.text_path.is_none()
         });
     }
-    was.cold.live.is_none()
-        && now.cold.live.is_none()
+    was.cold.live_reflow == now.cold.live_reflow
+        && match (was.cold.live.as_ref(), now.cold.live.as_ref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.source, &b.source),
+            _ => false,
+        }
         && was.cold.advance_in.is_none()
         && now.cold.advance_in.is_none()
         && was.positioned().is_none()
@@ -440,6 +442,8 @@ fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
             .all(|(a, b)| a.hash_bits() == b.hash_bits())
         && was.cold.middle_truncate == now.cold.middle_truncate
         && was.cold.middle_truncate_options == now.cold.middle_truncate_options
+        && was.cold.ellipsis == now.cold.ellipsis
+        && was.cold.ellipsis_el == now.cold.ellipsis_el
 }
 
 /// Whether an unchanged un-elided `!spec.wrap` layout on `old` can be carried onto rebuilt
@@ -725,7 +729,7 @@ fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
     }
     .align(pl_align)
     .mono_tab_columns(spec.cold.mono_tab_columns)
-    .line_height_mode(spec.cold.line_height_mode).with_language(spec.cold.lang)
+    .line_height_mode(spec.cold.line_height_mode).word_break(spec.cold.word_break).text_box_trim(spec.cold.text_box_trim).text_box_edge(spec.cold.text_box_edge.over, spec.cold.text_box_edge.under).word_spacing(spec.cold.word_spacing).font_width(spec.cold.font_width).with_font_synthesis(spec.cold.font_synthesis).with_language(spec.cold.lang)
 }
 
 /// Cache key contribution for an empty multi-line field's placeholder so changing its text,
@@ -748,16 +752,17 @@ fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
     bits(placeholder_indent(spec, scale)).hash(&mut h);
     bits(placeholder_vgap(spec, scale)).hash(&mut h);
     spec.exact_lines.hash(&mut h);
-    (std::mem::discriminant(&spec.dir()), spec.cold.lang).hash(&mut h);
+    (std::mem::discriminant(&spec.dir()), spec.cold.lang, spec.cold.text_box_trim, spec.cold.text_box_edge, bits(spec.cold.word_spacing), spec.cold.font_width.ratio().to_bits(), spec.cold.font_synthesis).hash(&mut h);
     h.finish() | 1
 }
 
 fn clamped_style_height(l: &BrokenParagraph, style: crate::TextStyle, spec: &TextSpec, scale: f32) -> f32 {
     let full = crate::text::spec_height_with_mode(l, style, scale, spec.exact_lines, spec.cold.line_height_mode);
-    match (spec.max_lines as usize).checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines as usize) {
-        Some(line) => line.metrics().block_max_coord.ceil().min(full),
-        None => full,
+    let Some(last) = (spec.max_lines as usize).checked_sub(1).filter(|_| l.len() > spec.max_lines as usize) else { return full };
+    if let Some(h) = crate::text::trimmed_height_to_line(l, last, spec.cold.text_box_trim, spec.cold.text_box_edge, style.size * scale, spec.exact_lines) {
+        return h;
     }
+    l.lines().nth(last).map_or(full, |line| line.metrics().block_max_coord.ceil().min(full))
 }
 
 /// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.

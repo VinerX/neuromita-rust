@@ -6,6 +6,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::sync::Arc;
 
+mod traits;
+
 use crate::error::{Error, Result};
 use crate::names::{
     MAX_DEPTH, MAX_SIGNATURE_LEN, ObjectPath, Signature, is_basic_type,
@@ -77,7 +79,6 @@ impl From<std::fs::File> for Fd {
 /// Encoding `Value` in a `"v"` (variant) slot writes its inner signature followed by the payload.
 /// Nested `Value::Variant(Box<Value>)` preserves double-wrapped variants such as XDG Settings
 /// portal `Read` responses (`v(v(u))`), while [`Value::unwrap_variants`] strips all wrappers.
-#[derive(Clone, Debug)]
 pub enum Value {
     U8(u8),
     Bool(bool),
@@ -105,32 +106,6 @@ pub enum Value {
     Fd(Arc<OwnedFd>),
 }
 
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::U8(a), Self::U8(b)) => a == b,
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::I16(a), Self::I16(b)) => a == b,
-            (Self::U16(a), Self::U16(b)) => a == b,
-            (Self::I32(a), Self::I32(b)) => a == b,
-            (Self::U32(a), Self::U32(b)) => a == b,
-            (Self::I64(a), Self::I64(b)) => a == b,
-            (Self::U64(a), Self::U64(b)) => a == b,
-            (Self::F64(a), Self::F64(b)) => a == b,
-            (Self::Str(a), Self::Str(b)) => a == b,
-            (Self::ObjectPath(a), Self::ObjectPath(b)) => a == b,
-            (Self::Signature(a), Self::Signature(b)) => a == b,
-            (Self::Bytes(a), Self::Bytes(b)) => a == b,
-            (Self::Array(sa, a), Self::Array(sb, b)) => sa == sb && a == b,
-            (Self::Struct(a), Self::Struct(b)) => a == b,
-            (Self::Dict(ka, va, a), Self::Dict(kb, vb, b)) => ka == kb && va == vb && a == b,
-            (Self::Variant(a), Self::Variant(b)) => a == b,
-            #[cfg(unix)]
-            (Self::Fd(a), Self::Fd(b)) => a.as_raw_fd() == b.as_raw_fd(),
-            _ => false,
-        }
-    }
-}
 
 impl Value {
     /// Returns the single-complete-type D-Bus signature of this value's payload.
@@ -248,8 +223,12 @@ impl Value {
 
     /// Consumes outer [`Value::Variant`] wrappers and returns the innermost owned value.
     pub fn into_unwrapped(mut self) -> Self {
-        while let Self::Variant(inner) = self {
-            self = *inner;
+        loop {
+            let next = match &mut self {
+                Self::Variant(inner) => core::mem::replace(inner.as_mut(), Self::U8(0)),
+                _ => break,
+            };
+            self = next;
         }
         self
     }
@@ -413,8 +392,9 @@ macro_rules! impl_try_from_value {
         impl TryFrom<Value> for $ty {
             type Error = Error;
             fn try_from(value: Value) -> Result<Self> {
-                match value.into_unwrapped() {
-                    Value::$variant(v) => Ok(v),
+                let mut value = value.into_unwrapped();
+                match &mut value {
+                    Value::$variant(v) => Ok(core::mem::take(v)),
                     other => Err(Error::Protocol(format!(
                         "expected D-Bus {} value, got {:?}",
                         $label, other
@@ -435,16 +415,27 @@ impl_try_from_value!(i64, I64, "x");
 impl_try_from_value!(u64, U64, "t");
 impl_try_from_value!(f64, F64, "d");
 impl_try_from_value!(String, Str, "s");
-impl_try_from_value!(ObjectPath, ObjectPath, "o");
 impl_try_from_value!(Signature, Signature, "g");
 impl_try_from_value!(Vec<u8>, Bytes, "ay");
+
+impl TryFrom<Value> for ObjectPath {
+    type Error = Error;
+    fn try_from(value: Value) -> Result<Self> {
+        let mut value = value.into_unwrapped();
+        match &mut value {
+            Value::ObjectPath(v) => Ok(core::mem::replace(v, ObjectPath::from_static("/"))),
+            other => Err(Error::Protocol(format!("expected D-Bus o value, got {other:?}"))),
+        }
+    }
+}
 
 impl TryFrom<Value> for Vec<String> {
     type Error = Error;
     fn try_from(value: Value) -> Result<Self> {
-        match value.into_unwrapped() {
+        let mut value = value.into_unwrapped();
+        match &mut value {
             Value::Array(sig, items) if sig.as_str() == "s" => {
-                items.into_iter().map(String::try_from).collect()
+                core::mem::take(items).into_iter().map(String::try_from).collect()
             }
             other => Err(Error::Protocol(format!("expected D-Bus as value, got {other:?}"))),
         }
@@ -454,8 +445,10 @@ impl TryFrom<Value> for Vec<String> {
 impl TryFrom<Value> for VarDict {
     type Error = Error;
     fn try_from(value: Value) -> Result<Self> {
-        match value.into_unwrapped() {
+        let mut value = value.into_unwrapped();
+        match &mut value {
             Value::Dict(k, v, entries) if k.as_str() == "s" && v.as_str() == "v" => {
+                let entries = core::mem::take(entries);
                 let mut map = HashMap::with_capacity(entries.len());
                 for (key, val) in entries {
                     map.insert(String::try_from(key)?, val);

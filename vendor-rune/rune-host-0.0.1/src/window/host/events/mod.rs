@@ -133,7 +133,9 @@ impl Host {
             l.timer_frame.no_longer_quiet();
             l.loop_frame.touched();
             #[cfg(target_os = "windows")]
-            if let crate::window::win32::handover::SurfaceMode::HandingOver { done, readback, paused, since, .. } = &mut l.native.mode {
+            if let crate::window::win32::handover::SurfaceMode::HandingOver { done, readback, paused, since, .. } = &mut l.native.mode
+                && crate::window::win32::handover::waiting::should_pause_handover(true, false, false, done.is_some())
+            {
                 if !*paused { crate::marks::mark("gpu.window.paused"); }
                 (*done, *readback, *paused, *since) = (None, None, true, now);
             }
@@ -295,6 +297,7 @@ pub fn is_subpixel_scroll_hover_jitter(rt: &crate::runtime::RuntimeCore, x: f32,
     !rt.has_active_pointer_interaction()
         && !rt.any_button_down()
         && !rt.pointer_left()
+        && !rt.scoped_pointer_telemetry().is_some_and(|t| t.kind == crate::PointerKind::Pen)
         && (rt.wheel_gesture_active()
             || rt.a11y_scroll_active()
             || rt.scroll.has_active_wheel_ease())

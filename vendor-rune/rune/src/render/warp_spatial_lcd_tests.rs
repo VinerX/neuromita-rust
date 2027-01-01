@@ -753,3 +753,171 @@ fn warp_spatial_lcd_mixed_rows_paint_non_blank() {
         assert_outline_row_painted("chunk_wgsl_outline_flat", &px_wgsl_out, outline_rect);
     });
 }
+
+#[test]
+fn warp_skips_precompiled_uber_and_keeps_other_dxbc_enabled() {
+    assert!(dxbc::should_skip_precompiled_uber(true, true));
+    assert!(!dxbc::should_skip_precompiled_uber(true, false));
+    assert!(!dxbc::should_skip_precompiled_uber(false, true));
+    assert!(!dxbc::should_skip_precompiled_uber(false, false));
+
+    let gpu = open_warp();
+    assert!(dxbc::skips_precompiled_uber(&gpu.device), "WARP must skip precompiled uber");
+    assert!(dxbc::uber(&gpu.device, |_| ()).is_none(), "dxbc::uber must return None on WARP");
+    assert!(dxbc::uber_dual(&gpu.device, |_| ()).is_none(), "dxbc::uber_dual must return None on WARP");
+    assert!(
+        dxbc::uber_pinned_slot(&gpu.device, variant::DXBC_PINNED[0].slot, |_| ()).is_some(),
+        "pinned DXBC fragments must stay enabled on WARP",
+    );
+    assert!(
+        dxbc::surface_alpha(&gpu.device, rune_render_core::surface_alpha::WGSL, |_| ()).is_some(),
+        "built-in pass DXBC shaders must stay enabled on WARP",
+    );
+
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
+    let extra_fmt = rune_gpu::TextureFormat::Bgra8UnormSrgb;
+    let mut r = Renderer::try_create(&gpu.device, format, false).expect("windfoil renderer on WARP");
+    assert_eq!(r.uber_shader(), "windfoil (compiled)");
+    assert_eq!(r.uber_key, UberKey::Windfoil { precompiled: true });
+    assert!(
+        r.shader.as_ref().is_some_and(|s| s.bypass_dxbc_archive && !s.precompiled),
+        "WARP Windfoil uber module must bypass builtin_dxbc archive lookups",
+    );
+    assert!(
+        rune_gpu::lookup_builtin_dxbc(variant::windfoil_wgsl(), "fs").is_some(),
+        "builtin_dxbc bypass must stay scoped to uber pipeline creation",
+    );
+
+    // Draw directly through the runtime-compiled uber pipeline (before pinned pipelines attach).
+    let target = Offscreen::with_format(&gpu.device, WIDTH, HEIGHT, format);
+    let mut text = seed_text_with_outline(false).0;
+    let frame = [
+        rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, CLEAR),
+        rect(12.0, 16.0, 24.0, 24.0, [1.0, 0.0, 1.0, 1.0]),
+    ];
+    r.set_srgb_blend(true);
+    r.pinned = Some(Vec::new());
+    r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &frame, (WIDTH, HEIGHT));
+    let px = draw_once(&gpu, &r, &target);
+    assert_eq!(pixel(&px, 20, 24), &[255, 0, 255, 255], "runtime-compiled uber rect must paint");
+
+    // Dropping and lazily rebuilding the uber shader for a second format must keep the bypass.
+    r.shader = None;
+    let (rebuilt, ()) = rune_render_core::Renderer::compile_uber_for_key(&gpu.device, r.uber_key, |_| ());
+    assert!(rebuilt.bypass_dxbc_archive && !rebuilt.precompiled);
+    r.add_format(&gpu.device, extra_fmt);
+    assert!(
+        rune_gpu::lookup_builtin_dxbc(variant::windfoil_wgsl(), "fs").is_some(),
+        "builtin_dxbc bypass must remain restored after extra-format rebuild",
+    );
+
+    // Pinned DXBC pipelines must still populate on WARP when DXBC is enabled.
+    r.start_pinned(&gpu.device);
+    r.wait_pinned();
+    let pinned = r.pinned.as_ref().expect("pinned slots populated on WARP");
+    assert!(
+        pinned.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).is_some(),
+        "WARP must keep precompiled pinned DXBC pipelines enabled",
+    );
+}
+
+#[test]
+fn warp_frame_one_faded_clip_uses_pinned_rect_and_splits_short_spans() {
+    let gpu = open_warp();
+    let size = (100u32, 100u32);
+    let clip = [0.0, 0.0, 100.0, 100.0];
+    let faded_rect = |bounds: [f32; 4], bottom_fade: f32| Instance {
+        rect: bounds,
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip,
+        fade: rune_paint::pack_fade([0.0, 0.0, 0.0, bottom_fade], clip, clip),
+        ..Instance::zeroed()
+    };
+    let draw_clear = |renderer: &Renderer, target: &Offscreen| {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+    let alpha_at = |px: &[u8], x: u32, y: u32| px[((y * size.0 + x) * 4 + 3) as usize];
+
+    // 1. Flat Frame 1 with no spatial nodes and no manual start_pinned/wait_pinned:
+    //    WARP must finish building pinned DXBC PSOs before drawing a faded clip.
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
+    let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    let mut text = TextSystem::default();
+    let mut r = Renderer::new(&gpu.device, format);
+    r.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &[faded_rect(clip, -40.0)], size);
+    assert!(!r.pinned_building.is_building(), "WARP must settle pinned PSOs before Frame 1 draw");
+    assert!(
+        r.pinned
+            .as_deref()
+            .and_then(|p| p.get(variant::PINNED_SLOT_RECT))
+            .and_then(Option::as_ref)
+            .is_some(),
+        "WARP Frame 1 must populate PINNED_SLOT_RECT for non-spatial faded clips",
+    );
+    let lin = draw_clear(&r, &target);
+    for (y, want) in [(89, 0.2625f32), (79, 0.5125), (69, 0.7625)] {
+        let a = alpha_at(&lin, 50, y);
+        assert!((f32::from(a) - want * 255.0).abs() <= 2.0, "row {y}: {a}, want {}", want * 255.0);
+    }
+    assert_eq!(alpha_at(&lin, 50, 50), 255, "whole above the ramp");
+
+    r.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &[faded_rect(clip, 40.0)], size);
+    let eased = draw_clear(&r, &target);
+    assert!(
+        alpha_at(&eased, 50, 89) < alpha_at(&lin, 50, 89) - 20,
+        "smoothstep fade stays lower near the edge",
+    );
+
+    // 2. Short alternating non-spatial span below MIN_RUN must still split onto pinned PSOs
+    //    instead of collapsing onto the monolithic Windfoil uber pipeline.
+    let shadow = Instance {
+        rect: [20.0, 20.0, 40.0, 40.0],
+        fill: [0.0, 0.0, 0.0, 0.5],
+        params: [6.0, rune_paint::KIND_SHADOW, 0.0, 1.0],
+        clip,
+        ..Instance::zeroed()
+    };
+    let mixed = [
+        faded_rect([10.0, 10.0, 80.0, 80.0], -40.0),
+        shadow,
+        faded_rect([15.0, 15.0, 70.0, 70.0], 40.0),
+    ];
+    r.set_hoist_disjoint_runs(false);
+    r.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &mixed, size);
+    r.reset_frame_draw_stats();
+    let _ = draw_clear(&r, &target);
+    assert_eq!(
+        r.take_frame_draw_stats().draw_calls,
+        3,
+        "WARP must split short alternating spans onto per-kind pinned pipelines",
+    );
+
+    // 3. Chunk-mode Frame 1 on a cold format (Bgra8Unorm) with no spatial nodes also settles
+    //    PINNED_SLOT_RECT before drawing.
+    let chunk_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
+    let chunk_target = Offscreen::with_format(&gpu.device, size.0, size.1, chunk_fmt);
+    let mut r_chunk = Renderer::new(&gpu.device, chunk_fmt);
+    let chunk_items = [faded_rect(clip, -40.0)];
+    let chunks = [DrawChunkRef { chunk_id: 1, revision: 1, spatial_id: 0, instances: &chunk_items }];
+    r_chunk.prepare_chunks(&gpu.device, &gpu.queue, &mut text.atlas, &[], &chunks, size);
+    assert!(!r_chunk.pinned_building.is_building());
+    assert!(
+        r_chunk
+            .pinned
+            .as_deref()
+            .and_then(|p| p.get(variant::PINNED_SLOT_RECT))
+            .and_then(Option::as_ref)
+            .is_some(),
+        "WARP chunk-mode Frame 1 must populate PINNED_SLOT_RECT on a cold format",
+    );
+    let chunk_px = draw_clear(&r_chunk, &chunk_target);
+    for (y, want) in [(89, 0.2625f32), (79, 0.5125), (69, 0.7625)] {
+        let a = alpha_at(&chunk_px, 50, y);
+        assert!((f32::from(a) - want * 255.0).abs() <= 2.0, "chunk row {y}: {a}");
+    }
+}

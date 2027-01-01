@@ -33,7 +33,7 @@ fn ycbcr_to_linear_srgb(y: f32, u: f32, v: f32, color: ColorInfo) -> [f32; 3] {
 
 /// Independent scalar colour oracle: encoded 8-bit NV12 YCbCr -> extended-range linear sRGB.
 pub fn nv12_reference(y: u8, cb: u8, cr: u8, format: Format, color: ColorInfo) -> [f32; 3] {
-    let (y, u, v) = if format == Format::Nv12Video {
+    let (y, u, v) = if matches!(format, Format::Nv12Video | Format::AyuvVideo) {
         (
             (y as f32 - 16.0) / 219.0,
             (cb as f32 - 128.0) / 224.0,
@@ -75,13 +75,8 @@ pub fn p010_reference(y: u16, cb: u16, cr: u16, format: Format, color: ColorInfo
 pub fn linear(x: f32, transfer: Transfer) -> f32 {
     match transfer {
         Transfer::Srgb => rune_core::color::srgb_decode(x),
-        Transfer::Bt709 => {
-            if x < 0.081 {
-                x / 4.5
-            } else {
-                ((x + 0.099) / 1.099).powf(1.0 / 0.45)
-            }
-        }
+        // CoreMedia709's 502/256 gamma, matching AVFoundation/QuickTime SDR video display.
+        Transfer::Bt709 => x.clamp(0.0, 1.0).powf(1.9609375),
         Transfer::Linear => x,
         Transfer::Pq => hdr::pq_to_linear_edr(x),
         Transfer::Hlg => hdr::hlg_to_linear_edr_scalar(x),

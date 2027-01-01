@@ -37,6 +37,7 @@ use super::super::state::scratch::shrink_live_vec;
     #[doc(hidden)] pub prev_scope_idx: u16,
     #[doc(hidden)] pub self_origin: bool,
     #[doc(hidden)] pub dense_preorder: bool,
+    #[doc(hidden)] pub offset_owned: bool,
     #[doc(hidden)] pub node_id: NodeId,
     #[doc(hidden)] pub node_idx: usize,
     #[doc(hidden)] pub subtree_len: usize,
@@ -108,11 +109,19 @@ impl SpatialRigidChild {
     #[doc(hidden)] pub prev_scopes: Vec<SpatialRigidScope>,
     #[doc(hidden)] pub children: Vec<SpatialRigidChild>,
     #[doc(hidden)] pub prev_children: Vec<SpatialRigidChild>,
+    /// For scopes over scattered slots: 1-based index into `children` / `prev_children` per slot.
+    /// Remains empty when all active scopes occupy contiguous dense pre-order slots.
+    #[doc(hidden)] pub child_at: Vec<u32>,
+    #[doc(hidden)] pub prev_child_at: Vec<u32>,
     #[doc(hidden)] pub from_scene_scratch: Vec<u32>,
+    /// Top-level animating `Kind::Layer` markers and plain fading `Kind::Rect` leaves recorded
+    /// during the current `build()` pass for off-thread stall replay (`0 B` at rest).
+    #[doc(hidden)] pub motion_quads: Vec<MotionQuadRecord>,
     layout_gen: u64,
     layout_gen_set: bool,
     prev_had_layer_effects: bool,
     #[doc(hidden)] pub motion: bool,
+    #[doc(hidden)] pub offset_motion: bool,
 }
 
 impl SpatialRigidState {
@@ -128,6 +137,28 @@ impl SpatialRigidState {
             || !self.prev_scopes.is_empty()
             || !self.children.is_empty()
             || !self.prev_children.is_empty()
+            || !self.child_at.is_empty()
+            || !self.prev_child_at.is_empty()
+    }
+
+    /// Returns the baseline recorded in last frame's scope `pr` for the descendant in `slot`.
+    /// Callers must still verify `node_id` against the current node.
+    #[inline]
+    #[doc(hidden)] pub fn prev_child(&self, pr: &SpatialRigidScope, slot: usize) -> Option<&SpatialRigidChild> {
+        let (start, len) = (pr.children_start as usize, pr.children_len as usize);
+        if len + 1 != pr.subtree_len {
+            return None;
+        }
+        let rel = if pr.dense_preorder {
+            slot.checked_sub(pr.node_idx + 1)?
+        } else {
+            (*self.prev_child_at.get(slot)? as usize).checked_sub(start + 1)?
+        };
+        if rel < len {
+            self.prev_children.get(start + rel)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -180,6 +211,12 @@ impl SpatialRigidState {
         self.scopes.iter().find_map(|rs| (rs.sid == sid).then_some(rs.delta_px)).unwrap_or([0.0; 2])
     }
 
+    /// Whether active `RigidTranslate` scope `sid` carries its owner's own `prop::OFFSET`.
+    #[inline]
+    #[doc(hidden)] pub fn is_offset_scope(&self, sid: u16) -> bool {
+        self.scopes.iter().any(|rs| rs.sid == sid && rs.offset_owned)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn sync_motion(&mut self, live_resize_x: bool, springs: bool, live_layout_gen: u64) {
         let gen_changed = self.layout_gen_set && self.layout_gen != live_layout_gen;
@@ -207,9 +244,11 @@ impl SpatialRigidState {
         if prev_had_spatial && !self.scopes.is_empty() {
             swap(&mut self.prev_scopes, &mut self.scopes);
             swap(&mut self.prev_children, &mut self.children);
+            swap(&mut self.prev_child_at, &mut self.child_at);
         } else {
             self.prev_scopes.clear();
             self.prev_children.clear();
+            self.prev_child_at.clear();
         }
     }
 
@@ -217,6 +256,7 @@ impl SpatialRigidState {
     #[doc(hidden)] pub fn begin_pass_clear(&mut self) {
         self.scopes.clear();
         self.children.clear();
+        self.child_at.clear();
     }
 
     #[inline]
@@ -226,9 +266,13 @@ impl SpatialRigidState {
         self.prev_scopes.clear();
         self.children.clear();
         self.prev_children.clear();
+        self.child_at.clear();
+        self.prev_child_at.clear();
         self.from_scene_scratch.clear();
+        self.motion_quads.clear();
         self.prev_had_layer_effects = false;
         self.motion = false;
+        self.offset_motion = false;
     }
 
     #[inline]
@@ -242,7 +286,10 @@ impl SpatialRigidState {
             + vb(&self.prev_scopes)
             + vb(&self.children)
             + vb(&self.prev_children)
+            + vb(&self.child_at)
+            + vb(&self.prev_child_at)
             + vb(&self.from_scene_scratch)
+            + vb(&self.motion_quads)
     }
 
     #[inline]
@@ -253,34 +300,64 @@ impl SpatialRigidState {
             self.prev_scopes = Vec::new();
             self.children = Vec::new();
             self.prev_children = Vec::new();
+            self.child_at = Vec::new();
+            self.prev_child_at = Vec::new();
             self.from_scene_scratch = Vec::new();
+            self.motion_quads = Vec::new();
             self.prev_had_layer_effects = false;
             self.motion = false;
+            self.offset_motion = false;
         } else {
             shrink_live_vec(&mut self.promoted, 8, false);
             shrink_live_vec(&mut self.scopes, 8, false);
             shrink_live_vec(&mut self.prev_scopes, 8, false);
             shrink_live_vec(&mut self.children, 64, false);
             shrink_live_vec(&mut self.prev_children, 64, false);
+            shrink_live_vec(&mut self.child_at, 64, false);
+            shrink_live_vec(&mut self.prev_child_at, 64, false);
             shrink_live_vec(&mut self.from_scene_scratch, 64, false);
+            shrink_live_vec(&mut self.motion_quads, 8, false);
         }
     }
 }
 
-/// Computes uncropped horizontal `populated_local_rect` edges for a `RigidTranslate` scope, capped
-/// to `max_w` (viewport width + padding) so cropped sliding panes paint once and clip on GPU.
+/// One top-level animating `Kind::Layer` marker or plain fading `Kind::Rect` leaf recorded
+/// during `build()` so off-thread stall replay can update its composite quad in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct MotionQuadRecord {
+    pub node_id: NodeId,
+    pub inst_idx: u32,
+    pub is_layer: bool,
+    pub is_presence_scale: bool,
+    pub pivot_px: [f32; 2],
+    /// Multiplier mapping the node's presented `p.opacity` to the painted quad opacity.
+    pub opacity_scale: f32,
+    /// Un-faded premultiplied fill colour for plain `Kind::Rect` leaves (zeroed for layers).
+    pub unscaled_fill: [f32; 4],
+    /// Node's committed unclipped bounds `[x0, y0, x1, y1]` in device pixels.
+    pub bounds_px: [f32; 4],
+    /// Node's committed total translation (`prop::OFFSET` + presence offset) in points.
+    pub committed_offset_pt: [f32; 2],
+}
+
+/// Computes uncropped 1D `populated_local_rect` edges for a `RigidTranslate` scope, capped to
+/// `max_span` (viewport span + padding) so cropped sliding panes/sheets paint once and clip on GPU.
+#[inline]
+pub(super) fn rigid_pop_axis(vis0: f32, vis1: f32, own0: f32, own1: f32, scale: f32, max_span: f32) -> (f32, f32) {
+    let pad = 512.0 * scale;
+    let (o0, o1) = if own0.is_finite() && own1.is_finite() && own1 > own0 {
+        (own0, own1)
+    } else {
+        (vis0, vis1)
+    };
+    let lo = (vis0 - pad).min(o0.max(vis0 - max_span));
+    let hi = (vis1 + pad).max(o1).min(lo + max_span).max(vis1);
+    (lo, hi)
+}
+
+/// Computes uncropped horizontal `populated_local_rect` edges for a `RigidTranslate` scope.
 #[inline]
 pub(super) fn rigid_pop_x(vis: [f32; 4], own_bounds_px: [f32; 4], scale: f32, max_w: f32) -> (f32, f32) {
-    let pad_x = 512.0 * scale;
-    let (ox0, ox1) = if own_bounds_px[0].is_finite()
-        && own_bounds_px[2].is_finite()
-        && own_bounds_px[2] > own_bounds_px[0]
-    {
-        (own_bounds_px[0], own_bounds_px[2])
-    } else {
-        (vis[0], vis[2])
-    };
-    let lo = (vis[0] - pad_x).min(ox0.max(vis[0] - max_w));
-    let hi = (vis[2] + pad_x).max(ox1).min(lo + max_w).max(vis[2]);
-    (lo, hi)
+    rigid_pop_axis(vis[0], vis[2], own_bounds_px[0], own_bounds_px[2], scale, max_w)
 }

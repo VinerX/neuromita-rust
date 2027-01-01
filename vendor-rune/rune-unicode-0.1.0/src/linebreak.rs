@@ -1,8 +1,8 @@
-//! Zero-allocation UAX #14 (Unicode 17.0.0) + CSS Text 3 rule-based line breaking.
+//! Zero-allocation UAX #14 (Unicode 18.0.0) + CSS Text 3 rule-based line breaking.
 
 use crate::grapheme::{GraphemeBoundaries, grapheme_boundaries};
 use crate::tables::lb::LB_PAIR_TABLE;
-use crate::{GeneralCategory as Gc, LineBreakClass as Lb, lookup};
+use crate::{GeneralCategory as Gc, LineBreakClass as Lb, Script, lookup};
 
 /// CSS Text 3 `line-break` strictness level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -21,6 +21,10 @@ pub enum LineBreakWordOption {
     Normal,
     BreakAll,
     KeepAll,
+    /// Keeps Hangul words (and particles immediately following closing brackets, closing
+    /// quotation marks, or Han/Hanja ideographs) together per the UAX #14 LB27 note without
+    /// changing Chinese or Japanese line breaks.
+    KeepHangul,
 }
 
 /// Configuration for [`line_break_boundaries`].
@@ -38,6 +42,9 @@ struct Tok {
     is_ea: bool,
     is_pi: bool,
     is_pf: bool,
+    is_pe: bool,
+    is_han: bool,
+    is_hangul: bool,
     is_dotted: bool,
     is_ext_pict_cn: bool,
     is_keep_all: bool,
@@ -78,8 +85,11 @@ fn resolve_tok(ch: char, opts: LineBreakOptions) -> Tok {
         }
         other => other,
     };
+    let is_hangul = matches!(raw, Lb::H2 | Lb::H3 | Lb::JL | Lb::JV | Lb::JT);
     if opts.word_option == LineBreakWordOption::BreakAll && matches!(lb, Lb::AL | Lb::NU) {
         lb = Lb::ID;
+    } else if opts.word_option == LineBreakWordOption::KeepHangul && is_hangul {
+        lb = Lb::AL;
     }
     Tok {
         ch,
@@ -87,6 +97,9 @@ fn resolve_tok(ch: char, opts: LineBreakOptions) -> Tok {
         is_ea: p.east_asian_width().is_east_asian(),
         is_pi: gc == Gc::InitialPunctuation,
         is_pf: gc == Gc::FinalPunctuation,
+        is_pe: gc == Gc::ClosePunctuation,
+        is_han: raw == Lb::ID && p.script() == Script::Han,
+        is_hangul,
         is_dotted: ch == '\u{25CC}',
         is_ext_pict_cn: p.is_extended_pictographic() && gc == Gc::Unassigned,
         is_keep_all,
@@ -285,7 +298,7 @@ fn allows_css_tailored_break(
     let r = right.lb;
     let loose = opts.strictness == LineBreakStrictness::Loose;
     let relax_ns = r == Lb::NS && is_tailored_ns(right.ch, opts);
-    let relax_hh = loose && l == Lb::ID && matches!(right.ch, '\u{2010}' | '\u{2013}');
+    let relax_hyphen = loose && l == Lb::ID && matches!(right.ch, '\u{2010}' | '\u{2013}');
     let relax_in = loose && l == Lb::IN && r == Lb::IN;
     let relax_ex = loose && opts.ja_zh && r == Lb::EX && matches!(right.ch, '\u{FF01}' | '\u{FF1F}');
     let relax_po = loose
@@ -302,13 +315,13 @@ fn allows_css_tailored_break(
         && l == Lb::PR
         && (left.is_ea || matches!(left.ch, '\u{00A4}' | '\u{00B1}' | '\u{20AC}' | '\u{2116}'));
 
-    if !(relax_ns || relax_hh || relax_in || relax_ex || relax_po || relax_pr) {
+    if !(relax_ns || relax_hyphen || relax_in || relax_ex || relax_po || relax_pr) {
         return false;
     }
 
-    // LB12 (GL ×), LB12a ([^SP BA HY HH] × GL), LB13 (× [CL CP EX SY], except tailored EX).
+    // LB12 (GL ×), LB12a ([^SP HY HH] × GL), LB13 (× [CL CP EX SY], except tailored EX).
     if l == Lb::GL
-        || (r == Lb::GL && !matches!(l, Lb::SP | Lb::BA | Lb::HY | Lb::HH))
+        || (r == Lb::GL && !matches!(l, Lb::SP | Lb::HY | Lb::HH))
         || matches!(r, Lb::CL | Lb::CP | Lb::SY)
         || (r == Lb::EX && !relax_ex)
     {
@@ -361,10 +374,10 @@ fn allows_css_tailored_break(
     if l == Lb::CB || r == Lb::CB {
         return true;
     }
-    // LB21 (× [BA HH HY NS], BB ×, except tailored HH/NS), LB21a (HL (HY|HH) × [^HL]),
+    // LB21 (× [BA HH HY NS], BB ×, except tailored hyphens/NS), LB21a (HL (HY|HH) × [^HL]),
     // LB22 (× IN, except tailored IN ÷ IN).
-    if matches!(r, Lb::BA | Lb::HY)
-        || (r == Lb::HH && !relax_hh)
+    if r == Lb::HY
+        || (matches!(r, Lb::BA | Lb::HH) && !relax_hyphen)
         || (r == Lb::NS && !relax_ns)
         || l == Lb::BB
         || (st.hl_hy && r != Lb::HL)
@@ -618,6 +631,9 @@ impl Iterator for LineBreakBoundaries<'_> {
                         || (o.word_option == LineBreakWordOption::KeepAll
                             && state.prev.is_keep_all
                             && right.is_keep_all)
+                        || (o.word_option == LineBreakWordOption::KeepHangul
+                            && (state.prev.is_pe || state.prev.is_pf || state.prev.is_han)
+                            && right.is_hangul)
                     {
                         false // LB8a (ZWJ ×), non-tailorable LB11 (WJ), or CSS keep-all
                     } else if matches!(

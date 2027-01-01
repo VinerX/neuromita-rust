@@ -268,3 +268,71 @@ fn ordered_list_column_updates_when_kit_text_scale_changes() {
     rt.frame(2.0 / 60.0);
     assert!((marker_by_text(&rt.elements(), "10.").rect[2] - 32.0).abs() < 0.01);
 }
+
+#[test]
+fn list_nested_margin_and_marker_shapes_apply_by_depth() {
+    use crate::markdown::ListMarker::{Circle, Disc, Square};
+
+    let base = MarkdownStyle::neutral(true);
+    assert_eq!(base.list_marker_shapes, [Disc; 3]);
+    assert_eq!(base.list_nested_margin, [4.0, 4.0]);
+    let sanitized = base.clone().list_nested_margin(-5.0, f32::NAN);
+    assert_eq!(sanitized.list_nested_margin, [0.0, 0.0]);
+
+    let doc = "- One\n  - Nested\n    - Deeper\n- Two\n";
+    let measure_nested_gap = |top: f32, bottom: f32| {
+        let mut rt = Runtime::new(
+            (top, bottom, doc),
+            |&(t, b, doc), _| {
+                let s = MarkdownStyle::neutral(true)
+                    .list_markers_outside(true)
+                    .list_marker_shapes([Disc, Circle, Square])
+                    .list_nested_margin(t, b);
+                col().w(400.0).child(Markdown::new(doc).render(&s))
+            },
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        let one = text_by_content(&els, "One").rect;
+        let nested = text_by_content(&els, "Nested").rect;
+        nested[1] - (one[1] + one[3])
+    };
+    let tight = measure_nested_gap(0.0, 0.0);
+    let loose = measure_nested_gap(18.0, 12.0);
+    assert!((loose - tight - 18.0).abs() < 0.5, "expected +18pt nested top margin, got tight={tight} loose={loose}");
+}
+
+#[test]
+fn preserve_list_numbers_keeps_written_ordinals_and_defaults_to_commonmark() {
+    let doc = "1. Yes\n3. Yes, dark mode too\n5. No\n";
+    let render = |preserve: bool, src: &'static str| {
+        let mut rt = Runtime::new(
+            (preserve, src),
+            |&(on, src), _| {
+                let s = MarkdownStyle::neutral(true);
+                col().w(400.0).child(Markdown::new(src).preserve_list_numbers(on).render(&s))
+            },
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.elements()
+    };
+    let default_els = render(false, doc);
+    let _ = marker_by_text(&default_els, "1.");
+    let _ = marker_by_text(&default_els, "2.");
+    let _ = marker_by_text(&default_els, "3.");
+
+    let kept_els = render(true, doc);
+    let _ = marker_by_text(&kept_els, "1.");
+    let _ = marker_by_text(&kept_els, "3.");
+    let _ = marker_by_text(&kept_els, "5.");
+
+    // Repeated/non-monotonic numbers and wider written markers both render cleanly.
+    let wide_els = render(true, "1. First\n100. Hundredth\n2. Second\n");
+    let m100 = marker_by_text(&wide_els, "100.");
+    let _ = marker_by_text(&wide_els, "2.");
+    assert_marker_clears_item("preserved-100", m100, text_by_content(&wide_els, "Hundredth"), &MarkdownStyle::neutral(true));
+}

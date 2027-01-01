@@ -207,7 +207,12 @@ pub(super) fn parse_io_attrs(
     Ok(out)
 }
 
-fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
+fn validate_builtin_name(
+    name: &str,
+    span: Span,
+    multiview_enabled: bool,
+    subgroups_enabled: bool,
+) -> Result<(), WgslError> {
     match name {
         "vertex_index"
         | "instance_index"
@@ -221,20 +226,30 @@ fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
         | "global_invocation_id"
         | "workgroup_id"
         | "num_workgroups" => Ok(()),
-        "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups" => {
-            Err(WgslError::at(
-                span,
-                format!(
-                    "unsupported @builtin value '{name}': subgroup built-ins are not yet \
-                     implemented in `rune-wgsl`"
-                ),
-            ))
+        "view_index" if multiview_enabled => Ok(()),
+        "view_index" => {
+            Err(WgslError::at(span, "@builtin(view_index) requires WgslCapabilities::MULTIVIEW"))
         }
+        "subgroup_size" | "subgroup_invocation_id" if subgroups_enabled => Ok(()),
+        "subgroup_size" | "subgroup_invocation_id" => {
+            Err(WgslError::at(span, format!("@builtin({name}) requires `enable subgroups;`")))
+        }
+        "subgroup_id" | "num_subgroups" => Err(WgslError::at(
+            span,
+            format!(
+                "unsupported @builtin value '{name}': subgroup built-ins are not yet \
+                 implemented in `rune-wgsl`"
+            ),
+        )),
         other => Err(WgslError::at(span, format!("unknown @builtin value '{other}'"))),
     }
 }
 
-fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<(String, Span)>, WgslError> {
+fn parse_builtin_attr(
+    attrs: &[Attribute],
+    multiview_enabled: bool,
+    subgroups_enabled: bool,
+) -> Result<Option<(String, Span)>, WgslError> {
     let mut found: Option<(String, Span)> = None;
     for attr in attrs {
         if attr.name != "builtin" {
@@ -249,7 +264,7 @@ fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<(String, Span)>, Wgs
         let AttrArg::Ident(name) = arg else {
             return Err(WgslError::at(attr.span, "@builtin argument must be an identifier"));
         };
-        validate_builtin_name(name, attr.span)?;
+        validate_builtin_name(name, attr.span, multiview_enabled, subgroups_enabled)?;
         found = Some((name.clone(), attr.span));
     }
     Ok(found)
@@ -262,8 +277,13 @@ fn reject_location_builtin_conflict(attrs: &[Attribute], span: Span) -> Result<(
     Ok(())
 }
 
-fn validate_helper_builtin_attrs(attrs: &[Attribute], span: Span) -> Result<(), WgslError> {
-    let Some((_, builtin_span)) = parse_builtin_attr(attrs)? else {
+fn validate_helper_builtin_attrs(
+    attrs: &[Attribute],
+    span: Span,
+    multiview_enabled: bool,
+    subgroups_enabled: bool,
+) -> Result<(), WgslError> {
+    let Some((_, builtin_span)) = parse_builtin_attr(attrs, multiview_enabled, subgroups_enabled)? else {
         return Ok(());
     };
     reject_location_builtin_conflict(attrs, span)?;
@@ -274,11 +294,59 @@ fn validate_helper_builtin_attrs(attrs: &[Attribute], span: Span) -> Result<(), 
 }
 
 /// Validates and rejects direct `@builtin(...)` attributes on non-entry-point signatures.
-pub(super) fn validate_helper_builtins(f: &FnDecl) -> Result<(), WgslError> {
+pub(super) fn validate_helper_builtins(
+    f: &FnDecl,
+    multiview_enabled: bool,
+    subgroups_enabled: bool,
+) -> Result<(), WgslError> {
     for p in &f.params {
-        validate_helper_builtin_attrs(&p.attrs, p.span)?;
+        validate_helper_builtin_attrs(&p.attrs, p.span, multiview_enabled, subgroups_enabled)?;
     }
-    validate_helper_builtin_attrs(&f.return_attrs, f.span)
+    validate_helper_builtin_attrs(&f.return_attrs, f.span, multiview_enabled, subgroups_enabled)
+}
+
+fn validate_view_index_io(
+    ctx: &CheckCtx,
+    binding: Option<&FieldBinding>,
+    ty: &Type,
+    stage: WgslStage,
+    is_input: bool,
+    span: Span,
+) -> Result<(), WgslError> {
+    let is_vi = |b: Option<&FieldBinding>| {
+        matches!(b, Some(FieldBinding::Builtin(name)) if name == "view_index")
+    };
+    let has_vi = is_vi(binding)
+        || matches!(ty, Type::Struct(sn) if ctx.structs.get(sn).is_some_and(|sl| {
+            sl.fields.iter().any(|f| is_vi(f.binding.as_ref()))
+        }));
+    if has_vi && (!is_input || !matches!(stage, WgslStage::Vertex | WgslStage::Fragment)) {
+        return Err(WgslError::at(
+            span,
+            "@builtin(view_index) is only valid on vertex or fragment inputs",
+        ));
+    }
+    fn is_sg(b: Option<&FieldBinding>) -> Option<&str> {
+        match b {
+            Some(FieldBinding::Builtin(name)) if super::subgroup::is_subgroup_builtin_value(name) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
+    }
+    let sg = is_sg(binding).or_else(|| match ty {
+        Type::Struct(sn) => ctx.structs.get(sn)?.fields.iter().find_map(|f| is_sg(f.binding.as_ref())),
+        _ => None,
+    });
+    if let Some(name) = sg
+        && (!is_input || !matches!(stage, WgslStage::Compute | WgslStage::Fragment))
+    {
+        return Err(WgslError::at(
+            span,
+            format!("@builtin({name}) is only valid on compute or fragment inputs"),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves `@location` / `@blend_src` / `@builtin` plus `@interpolate` / `@invariant` on an I/O item.
@@ -293,9 +361,14 @@ pub(super) fn resolve_io_item(
         return Err(WgslError::at(span, "@blend_src requires `enable dual_source_blending;`"));
     }
     let location = ctx.attr_u32(attrs, "location")?;
-    let builtin = parse_builtin_attr(attrs)?;
-    let binding = if let Some((name, _)) = builtin {
+    let builtin = parse_builtin_attr(attrs, ctx.multiview_enabled, ctx.subgroups_enabled)?;
+    let binding = if let Some((name, builtin_span)) = builtin {
         reject_location_builtin_conflict(attrs, span)?;
+        if (name == "view_index" || super::subgroup::is_subgroup_builtin_value(&name))
+            && *ty != Type::Scalar(Scalar::U32)
+        {
+            return Err(WgslError::at(builtin_span, format!("@builtin({name}) requires type u32")));
+        }
         Some(FieldBinding::Builtin(name))
     } else {
         location.map(|location| FieldBinding::Location { location, blend_src })
@@ -331,6 +404,7 @@ pub(super) fn collect_entry_point(
     let mut inputs = Vec::with_capacity(f.params.len());
     for (p, ty) in f.params.iter().zip(param_tys) {
         let (binding, io) = resolve_io_item(ctx, &p.attrs, &ty, p.span)?;
+        validate_view_index_io(ctx, binding.as_ref(), &ty, stage, true, p.span)?;
         push_locations(ctx, binding.as_ref(), &ty, &mut input_locations);
         inputs.push(EntryPointIo {
             name: Some(p.name.clone()),
@@ -345,6 +419,7 @@ pub(super) fn collect_entry_point(
     let mut output_locations = Vec::new();
     let output = if let Some(ty) = return_ty {
         let (binding, io) = resolve_io_item(ctx, &f.return_attrs, &ty, f.span)?;
+        validate_view_index_io(ctx, binding.as_ref(), &ty, stage, false, f.span)?;
         push_locations(ctx, binding.as_ref(), &ty, &mut output_locations);
         Some(EntryPointIo {
             name: None,
@@ -512,6 +587,41 @@ pub(super) fn validate_entry_point_bindings(
     Ok(())
 }
 
+/// Validates that no `@vertex` entry point statically reaches a helper calling a subgroup builtin.
+pub(super) fn validate_entry_point_subgroups(
+    ast: &Module,
+    fn_usage: &FnUsageCsr<'_>,
+    subgroup_fns: &HashMap<&str, (String, Span)>,
+) -> Result<(), WgslError> {
+    if subgroup_fns.is_empty() {
+        return Ok(());
+    }
+    let mut visited = vec![0u64; fn_usage.fn_count().div_ceil(64)];
+    let mut stack: Vec<u32> = Vec::new();
+    for ep in &ast.functions {
+        if !ep.attrs.iter().any(|a| a.name == "vertex") {
+            continue;
+        }
+        let Some(start) = fn_usage.index_of(ep.name.as_str()) else { continue };
+        visited.fill(0);
+        stack.clear();
+        if mark_visited(&mut visited, start) { stack.push(start); }
+        while let Some(fn_idx) = stack.pop() {
+            let fn_name = ast.functions[fn_idx as usize].name.as_str();
+            if let Some((builtin, span)) = subgroup_fns.get(fn_name) {
+                return Err(WgslError::at(
+                    *span,
+                    format!("`{builtin}` in helper '{fn_name}' is only valid in compute or fragment shaders (called from @vertex entry point '{}')", ep.name),
+                ));
+            }
+            for &callee in fn_usage.callees(fn_idx) {
+                if mark_visited(&mut visited, callee) { stack.push(callee); }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates that no `@vertex` or `@compute` entry point statically reaches a helper function
 /// calling a fragment-only derivative builtin.
 pub(super) fn validate_entry_point_derivatives(
@@ -639,4 +749,63 @@ fn is_valid_storage_format(format: &str) -> bool {
             | "r8uint"
             | "bgra8unorm"
     )
+}
+
+/// Resolves a fixed-size WGSL `binding_array<T, N>` of sampled or depth textures.
+#[inline(never)]
+pub(super) fn resolve_binding_array(
+    ctx: &CheckCtx,
+    args: &[TemplateArg],
+    span: Span,
+    depth: usize,
+) -> Result<(Type, usize), WgslError> {
+    if args.len() != 2 {
+        return Err(WgslError::at(
+            span,
+            format!("binding_array<> expects 2 template arguments (element type and count), got {}", args.len()),
+        ));
+    }
+    let TemplateArg::Type(elem_expr) = &args[0] else {
+        return Err(WgslError::at(span, "binding_array<> requires a texture element type"));
+    };
+    let is_unsupported_ast = match elem_expr {
+        TypeExpr::Template { name, .. } => {
+            matches!(name.as_str(), "texture_multisampled_2d" | "texture_cube_array")
+        }
+        TypeExpr::Named(name) => matches!(
+            name.as_str(),
+            "texture_depth_multisampled_2d" | "texture_depth_2d_array" | "texture_depth_cube" | "texture_depth_cube_array"
+        ),
+    };
+    let (elem, elem_depth) = ctx.resolve_type_at_depth(elem_expr, span, false, depth + 1)?;
+    if is_unsupported_ast
+        || !matches!(
+            elem,
+            Type::Texture2d(_)
+                | Type::Texture2dArray(_)
+                | Type::Texture3d(_)
+                | Type::TextureCube(_)
+                | Type::TextureDepth2d
+        )
+    {
+        return Err(WgslError::at(
+            span,
+            format!("binding_array<> currently supports sampled 2D/2D-array/3D/cube and depth 2D textures, got {elem:?}"),
+        ));
+    }
+    let len = match &args[1] {
+        TemplateArg::Expr(e) => ctx.eval_const(e, None)?.as_u32().filter(|&n| n > 0).ok_or_else(|| {
+            WgslError::at(span, "binding_array length must be a positive integer")
+        })?,
+        TemplateArg::Type(TypeExpr::Named(c)) => ctx
+            .consts
+            .get(c)
+            .and_then(|v| v.as_u32())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                WgslError::at(span, format!("binding_array length const '{c}' must be a positive integer"))
+            })?,
+        _ => return Err(WgslError::at(span, "binding_array length must be a positive integer")),
+    };
+    Ok((Type::BindingArray { elem: Box::new(elem), len }, elem_depth + 1))
 }

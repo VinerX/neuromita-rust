@@ -59,6 +59,8 @@ use crate::time::Instant;
     #[doc(hidden)] pub dev_tooling_enabled: fn() -> bool,
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub perf_warn_warm: fn(),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub perf_warn_enabled: fn() -> bool,
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     #[doc(hidden)] pub record_first_view: fn(Duration),
     #[cfg(debug_assertions)]
@@ -67,6 +69,12 @@ use crate::time::Instant;
     #[doc(hidden)] pub overbuilt: fn(&str, Option<&Location<'_>>, usize, usize),
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub virtual_remount_fallback: fn(&str, &str),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub scroll_spill: fn(&str, Option<&Location<'_>>, &str, &str, u32, u32),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub virtual_list_feature_disabled: fn(&str, Option<&Location<'_>>, bool),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub retained_paint_caret_blink_fallback: fn(),
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub poll_round_cap: fn(usize),
     #[cfg(debug_assertions)]
@@ -256,9 +264,74 @@ impl Drop for FirstView {
 
 #[cfg(debug_assertions)]
 #[inline]
+#[doc(hidden)] pub fn perf_warn_enabled() -> bool {
+    get().is_some_and(|hooks| (hooks.perf_warn_enabled)())
+}
+
+#[cfg(debug_assertions)]
+#[inline]
 #[doc(hidden)] pub fn virtual_remount_fallback(path: &str, reason: &str) {
     if let Some(hooks) = get() {
         (hooks.virtual_remount_fallback)(path, reason);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn scroll_spill(
+    viewport: &str,
+    site: Option<&Location<'_>>,
+    culprit: &str,
+    reason: &str,
+    count: u32,
+    frames: u32,
+) {
+    if let Some(hooks) = get() {
+        (hooks.scroll_spill)(viewport, site, culprit, reason, count, frames);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn virtual_list_feature_disabled(
+    path: &str,
+    site: Option<&Location<'_>>,
+    lazy: bool,
+) {
+    if let Some(hooks) = get() {
+        (hooks.virtual_list_feature_disabled)(path, site, lazy);
+        return;
+    }
+    warn_virtual_list_disabled_once(path, lazy);
+}
+
+/// One-time stderr warning when a virtualized container runs with `virtual-list` disabled in a
+/// release build or in a debug build where `RuntimeToolingHooks` was never registered (such as a
+/// standalone headless `Runtime::new` binary whose linker omitted `rune`'s ctor object).
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn warn_virtual_list_disabled_once(path: &str, lazy: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let effect = if lazy {
+        "builds no rows or items"
+    } else {
+        "is not windowed and mounts every row"
+    };
+    eprintln!(
+        "rune: virtual list {path:?} {effect} because the `virtual-list` feature is disabled; \
+         enable `virtual-list` on `rune` (turned off by `default-features = false`)"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn retained_paint_caret_blink_fallback() {
+    if let Some(hooks) = get() {
+        (hooks.retained_paint_caret_blink_fallback)();
     }
 }
 

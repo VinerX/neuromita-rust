@@ -6,7 +6,7 @@ use std::ops::Range;
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use rune_text_types::{Direction, Flow};
 
-use super::{HtmlImage, ListKind, escape_html, escape_html_attr, find_byte, is_safe_img_src};
+use super::{HtmlImage, ListKind, escape_html, escape_html_attr, find_byte, is_safe_href, is_safe_img_src};
 use crate::{Block, Mark, MarkRange, TextEdit};
 
 const MARK_TAG_COUNT: usize = 7;
@@ -222,6 +222,26 @@ impl SubSweep {
     }
 }
 
+/// Returns `true` when HTML flow whitespace collapsing would alter `line` (tabs, runs of two or
+/// more spaces, or a leading/trailing space).
+fn needs_pre_wrap(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some((&first, &last)) = bytes.first().zip(bytes.last()) else {
+        return false;
+    };
+    if first == b' ' || last == b' ' {
+        return true;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b == b'\t' || (b == b' ' && prev_space) {
+            return true;
+        }
+        prev_space = b == b' ';
+    }
+    false
+}
+
 fn emit_block(
     paras: &[(Range<usize>, Block, bool)],
     dirs_rtl: &[u8],
@@ -231,13 +251,22 @@ fn emit_block(
     inline: &mut InlineState<'_, '_, '_>,
     out: &mut String,
 ) {
+    let mut end_idx = *idx + 1;
+    let mut pre_wrap = needs_pre_wrap(&inline.text[paras[*idx].0.clone()]);
+    while end_idx < paras.len() && paras[end_idx].2 && paras[end_idx].1 == block {
+        pre_wrap |= needs_pre_wrap(&inline.text[paras[end_idx].0.clone()]);
+        end_idx += 1;
+    }
     out.push('<');
     out.push_str(tag);
     out.push_str(dir_attr(dirs_rtl, *idx));
+    if pre_wrap {
+        out.push_str(" style=\"white-space:pre-wrap\"");
+    }
     out.push('>');
     serialize_inline(inline, paras[*idx].0.clone(), out);
     *idx += 1;
-    while *idx < paras.len() && paras[*idx].2 && paras[*idx].1 == block {
+    while *idx < end_idx {
         out.push_str("<br>");
         serialize_inline(inline, paras[*idx].0.clone(), out);
         *idx += 1;
@@ -458,7 +487,8 @@ struct MarkTag<'a> {
 /// Canonical nesting order, HTML tag name, and optional `(attr_prefix, attr_value)` for an inline `Mark`.
 fn mark_tag(m: &Mark) -> Option<MarkTag<'_>> {
     let (order, tag, attr) = match m {
-        Mark::Link(url) => (0, "a", Some((" href=\"", url.as_str()))),
+        Mark::Link(url) if is_safe_href(url) => (0, "a", Some((" href=\"", url.as_str()))),
+        Mark::Link(_) => return None,
         Mark::Color(color) => (1, "span", Some((" style=\"color:", color.as_str()))),
         Mark::Bold => (2, "strong", None),
         Mark::Italic => (3, "em", None),
@@ -718,6 +748,31 @@ mod tests {
             serialize_html_with(&empty_pill, 0..2, Some(&mut cb)),
             r#"<p><strong><em><img src="ep.png"></em></strong><em>ab</em><em><img src="ep2.png"></em></p>"#
         );
+    }
+
+    #[test]
+    fn unsafe_link_schemes_are_dropped_on_export() {
+        for bad in ["javascript:void(0)", "java\tscript:alert(1)", "vbscript:msgbox(1)", "data:text/html,x", "file:///etc/passwd", ""] {
+            assert!(mark_tag(&Mark::Link(bad.to_owned())).is_none(), "mark_tag kept {bad:?}");
+            let mut edit = TextEdit::from_parts(
+                "click",
+                vec![
+                    MarkRange::new(0..5, Mark::Link(bad.to_owned())),
+                    MarkRange::new(0..5, Mark::Bold),
+                ],
+                vec![],
+            );
+            assert_eq!(edit.to_html(), "<p><strong>click</strong></p>", "to_html kept {bad:?}");
+            edit.set_selection(0, 5);
+            assert_eq!(edit.selected_html(), "<p><strong>click</strong></p>", "selected_html kept {bad:?}");
+            // Defense in depth: even if an unnormalized mark is stored directly, serialization omits `<a>`.
+            edit.marks = crate::SharedSlice::from_vec(vec![MarkRange::new(0..5, Mark::Link(bad.to_owned()))]);
+            assert_eq!(edit.to_html(), "<p>click</p>", "raw to_html kept {bad:?}");
+        }
+        for good in ["https://example.com", "http://example.com", "mailto:a@b.test", "tel:+123", "/rel", "#frag"] {
+            let edit = TextEdit::from_parts("ok", vec![MarkRange::new(0..2, Mark::Link(good.to_owned()))], vec![]);
+            assert_eq!(edit.to_html(), format!(r#"<p><a href="{good}">ok</a></p>"#));
+        }
     }
 }
 #[cfg(test)] #[path = "serialize_fast_tests.rs"] mod serialize_fast_tests;

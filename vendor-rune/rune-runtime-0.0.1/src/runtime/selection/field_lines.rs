@@ -2,7 +2,7 @@
 //! app can align a gutter, per-line notes or rules with the field's own lines.
 use super::*;
 
-pub use rune_el::runtime::field_lines::TextLine;
+pub use rune_el::runtime::field_lines::{TextCaretGeometry, TextLine};
 
 
 /// Whether the visual line starting at display byte `start` begins a model line. A line that
@@ -472,9 +472,7 @@ impl RuntimeCore {
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
         let _ = self.tree.get_node(i)?;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
-        let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
-        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        let (rect, ux, uy, z) = self.input_box_and_point(i, x, y);
         Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
     }
 
@@ -819,6 +817,7 @@ mod tests {
             rtl,
             continues_line: false,
             spelling_error: false,
+            highlighted: false,
             lang: None,
         }
     }

@@ -48,6 +48,10 @@ name = "png_indexed_rows"
 path = "tests/png_indexed_rows.rs"
 
 [[test]]
+name = "png_text"
+path = "tests/png_text.rs"
+
+[[test]]
 name = "streaming"
 path = "tests/streaming.rs"
 
@@ -94,4 +98,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

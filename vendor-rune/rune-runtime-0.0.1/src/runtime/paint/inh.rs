@@ -171,6 +171,10 @@ impl Inh {
     /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
     /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
     #[doc(hidden)] pub group_hidden: bool,
+    /// True when an ancestor with children has target `opacity` or `layer_opacity <= 0.001` while
+    /// still above the `0.001` hit threshold, so `PaintKeep` invalidates text hits that read
+    /// `is_text_hidden` on fade-out start and early reversal without blocking visible-fade reuse.
+    #[doc(hidden)] pub target_opacity_hidden: bool,
     /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
     /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
     /// grid as reflowed subtrees.
@@ -193,6 +197,8 @@ impl Inh {
     #[doc(hidden)] pub color_matrix: Option<crate::color_matrix::ColorMatrix>,
     /// Whether this subtree is currently pre-inverted for Smart Invert exemption.
     #[doc(hidden)] pub smart_invert_exempt: bool,
+    /// Inherited per-subtree font-smoothing override (`El::font_smoothing`; `None` = window mode).
+    #[doc(hidden)] pub font_smoothing: Option<crate::text::FontSmoothing>,
     /// The part of `dx`/`dy` from flights' covers above.
     #[doc(hidden)] pub cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -269,11 +275,13 @@ impl InhCold {
         brightness: 1.0,
         color_matrix: None,
         smart_invert_exempt: false,
+        font_smoothing: None,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
         group_rect: DEFAULT_GROUP_RECT,
         group_hidden: false,
+        target_opacity_hidden: false,
         still: (1.0, [0.0; 2], [0.0; 2]),
         held: (1.0, [0.0; 2], [0.0; 2]),
         scale_target: 1.0,
@@ -367,25 +375,26 @@ impl InhCold {
         let f2_zero = |a: [f32; 2]| (a[0].to_bits() | a[1].to_bits()) == 0;
         let f4_zero = |a: [f32; 4]| (a[0].to_bits() | a[1].to_bits() | a[2].to_bits() | a[3].to_bits()) == 0;
         let Self {
-            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded, outer,
-            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
-            pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
+            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded: _, outer,
+            anchor: _, anchor_to: _, blur, brightness, color_matrix, smart_invert_exempt, font_smoothing, cover,
+            pressed, press_to, group_rect: _, group_hidden, target_opacity_hidden, still, held, scale_target,
             scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
             snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
-            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            scroll_rigid_err, exact_anchor_y: _, exact_anchor_to_y: _, has_exact_anchor,
             in_scroll, rigid_corr: _, rigid_gliding: _, snap_layer, snap_parent, growth_bottom: _,
             screen_units, clip_spill: _,
         } = self;
         const ONE: u32 = 1.0f32.to_bits();
         *snap_layer == 0
             && !*group_hidden
+            && !*target_opacity_hidden
             && *scale_lands_at_one
             && !*has_exact_anchor
             && !*in_scroll
             && !*smart_invert_exempt
+            && font_smoothing.is_none()
             && *screen_units == crate::el::ScreenScale::NONE
             && color_matrix.is_none()
-            && rounded.is_none()
             && outer.is_none()
             && press_to.is_none()
             && snap_parent.is_none()
@@ -395,8 +404,6 @@ impl InhCold {
             && pressed.to_bits() == 0
             && scale_target.to_bits() == ONE
             && snap_phase.to_bits() == 0
-            && f2_zero(*anchor)
-            && f2_zero(*anchor_to)
             && f2_zero(*cover)
             && f2_zero(*press_off_by)
             && snap_steady[1].to_bits() == 0
@@ -405,9 +412,9 @@ impl InhCold {
             && f4_zero(*fade)
             && f4_zero(*paint_fade)
             && (snap_phase_err.to_bits() | snap_phase_exact.to_bits() | scroll_dy_err.to_bits()
-                | scroll_rigid_err.to_bits() | exact_anchor_y.to_bits() | exact_anchor_to_y.to_bits()) == 0
-            && still.0.to_bits() == ONE && f2_zero(still.1) && f2_zero(still.2)
-            && held.0.to_bits() == ONE && f2_zero(held.1) && f2_zero(held.2)
+                | scroll_rigid_err.to_bits()) == 0
+            && still.0.to_bits() == ONE
+            && held.0.to_bits() == ONE
     }
 
     /// True when every field except `clip_spill` matches `InhCold::DEFAULT` (resolved clips are
@@ -430,9 +437,9 @@ impl InhCold {
         let f2 = |a: [f32; 2], b: [f32; 2]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]);
         let f4 = |a: [f32; 4], b: [f32; 4]| f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2]) && f32_eq(a[3], b[3]);
         self.snap_layer == other.snap_layer && self.snap_shift_int == other.snap_shift_int
-            && self.group_hidden == other.group_hidden && self.scale_lands_at_one == other.scale_lands_at_one
+            && self.group_hidden == other.group_hidden && self.target_opacity_hidden == other.target_opacity_hidden && self.scale_lands_at_one == other.scale_lands_at_one
             && self.has_exact_anchor == other.has_exact_anchor && self.in_scroll == other.in_scroll
-            && self.smart_invert_exempt == other.smart_invert_exempt && self.rigid_gliding == other.rigid_gliding
+            && self.smart_invert_exempt == other.smart_invert_exempt && self.font_smoothing == other.font_smoothing && self.rigid_gliding == other.rigid_gliding
             && self.screen_units == other.screen_units && self.color_matrix == other.color_matrix
             && f32_eq(self.first_fade, other.first_fade) && f32_eq(self.blur, other.blur)
             && f32_eq(self.brightness, other.brightness) && f32_eq(self.pressed, other.pressed)
@@ -718,7 +725,7 @@ mod keys;
 #[doc(hidden)] pub use keys::inh_key;
 #[doc(hidden)] pub use keys::{
     inh_base_key, inh_key_from_base, inh_keys, mix_eff_opacity, mix_growth_bottom,
-    mix_rigid_glide, rigid_glide_mask,
+    mix_rigid_glide, mix_round_mask, mix_scale_anchors, rigid_glide_mask,
 };
 #[doc(hidden)] pub use super::state::StickyFrameTable;
 

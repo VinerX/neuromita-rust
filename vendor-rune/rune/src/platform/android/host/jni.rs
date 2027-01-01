@@ -22,7 +22,7 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, share,
+    a11y, auth, document, incoming_share, links, logcat, notify, pay_jni, presence_jni, selection_jni, share,
     spell_jni,
 };
 use crate::Key;
@@ -36,12 +36,26 @@ use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge, apply_exclude_from
 /// # Safety
 /// `vm` must be the valid `JavaVM*` supplied by ART to `JNI_OnLoad`.
 pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
+    // SAFETY: forwarded directly from caller contract.
+    unsafe { jni_on_load_with_options(vm, entry, true) }
+}
+
+/// Entry point invoked by `rune::android_main!` inside `JNI_OnLoad` with explicit stdio
+/// redirection control.
+///
+/// # Safety
+/// `vm` must be the valid `JavaVM*` supplied by ART to `JNI_OnLoad`.
+pub unsafe fn jni_on_load_with_options(
+    vm: *mut c_void,
+    entry: fn(),
+    redirect_stdio: bool,
+) -> i32 {
     jni_guard(JNI_ERR, || {
         if vm.is_null() { return JNI_ERR; }
         let vm = vm.cast::<JavaVM>();
         bridge::set_java_vm(vm);
         let _ = APP_ENTRY.set(entry);
-        logcat::install();
+        logcat::install(redirect_stdio);
 
         let mut env_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `vm` is non-null and valid per caller contract; `GetEnv` writes into `env_ptr`.
@@ -62,7 +76,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
-            jni_method(c"nativeSystemAccessibility", c"(ZFZZZZF)V", native_system_accessibility as *const () as *mut c_void),
+            jni_method(c"nativeSystemAccessibility", c"(ZFZZZZFZ)V", native_system_accessibility as *const () as *mut c_void),
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeNetworkStatus", c"(ZZZI)V", super::emit::native_network_status as *const () as *mut c_void),
@@ -93,11 +107,14 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(selection_jni::native_methods());
         methods.extend(super::insets::native_methods());
         methods.extend(super::back::native_methods());
+        methods.extend(super::signals::native_methods());
         methods.extend(super::saved_state::native_methods());
         methods.extend(spell_jni::native_methods());
         methods.extend(super::inspect::native_methods());
         methods.extend(notify::native_methods());
         methods.extend(share::jni::native_methods());
+        methods.extend(auth::jni::native_methods());
+        methods.extend(pay_jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -105,6 +122,8 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         }
         // SAFETY: `env` is a valid JNIEnv; missing `RuneClipboard` class is handled non-fatally.
         unsafe { bridge::register_clipboard_natives(env) };
+        // SAFETY: `env` is a valid JNIEnv on the app classloader thread; missing SDK is cleared.
+        unsafe { pay_jni::probe_available(env) };
         #[cfg(feature = "media")]
         // SAFETY: `env` is a valid JNIEnv; missing `RuneMediaPlayer` class is handled non-fatally.
         unsafe { crate::platform::android::media_jni::register_media_natives(env) };
@@ -141,6 +160,13 @@ pub(crate) fn deliver_user_presence_from_jni(
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
         host.stack.deliver_user_presence(id, result);
+    });
+    dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_payment_from_jni(env: *mut JNIEnv, id: u64, result: crate::PaymentResult) {
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() { host.stack.deliver_payment(id, result); }
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
@@ -222,7 +248,7 @@ unsafe extern "system" fn native_init(
         }
         // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
         let Some(bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
-            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
+            rune_core::eprintln_lossy!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
         // Apply this view's fresh merged locales before `PENDING_SPECS` / `APP_ENTRY` run so
@@ -232,6 +258,7 @@ unsafe extern "system" fn native_init(
         let langs = crate::platform::languages::set_android_languages_from_tags(&raw_locales);
         let reduced_motion = crate::platform::preferences::reduced_motion();
         let increased_contrast = crate::platform::preferences::increased_contrast_with(false);
+        let screen_reader = crate::a11y_host::system_screen_reader_active();
         let hour_cycle = crate::platform::hour_cycle::android_hour_cycle();
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
@@ -240,8 +267,10 @@ unsafe extern "system" fn native_init(
             host.stack.set_languages(langs);
             host.state.reduced_motion = reduced_motion;
             host.state.increased_contrast = increased_contrast;
+            host.state.screen_reader = screen_reader;
             host.stack.set_reduced_motion(reduced_motion);
             host.stack.set_increased_contrast(increased_contrast);
+            host.stack.set_screen_reader(screen_reader);
             host.state.hour_cycle = hour_cycle;
             if let Some(cycle) = hour_cycle {
                 host.stack.set_hour_cycle(cycle);
@@ -257,14 +286,14 @@ unsafe extern "system" fn native_init(
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         crate::app::saved_state::clear_pending();
-        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, pending_color_scheme, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, pending_device_signals, pending_color_scheme, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, None, None, None, false);
+                return (None, None, None, None, None, false);
             };
             host.stack.pump();
             super::inspect::maybe_bind_host(host);
-            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.take_color_scheme_sync(env), host.has_initial)
+            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.take_device_signals_sync(env), host.take_color_scheme_sync(env), host.has_initial)
         });
         if should_settle {
             crate::open_url::incoming::settle();
@@ -277,6 +306,7 @@ unsafe extern "system" fn native_init(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_device_signals);
             super::apply_int_sync(env, pending_color_scheme);
         }
     })
@@ -291,7 +321,7 @@ unsafe extern "system" fn native_surface_created(
         let win = unsafe { rune_core::android_ffi::ANativeWindow_fromSurface(env, surface) };
         if win.is_null() {
             let msg = "ANativeWindow_fromSurface returned null";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -444,6 +474,7 @@ unsafe extern "system" fn native_system_accessibility(
     high_text_contrast: jboolean,
     has_ui_contrast: jboolean,
     ui_contrast: jfloat,
+    touch_exploration_enabled: jboolean,
 ) {
     jni_guard((), || {
         let scale = (has_animator_scale != JNI_FALSE).then_some(animator_scale);
@@ -456,10 +487,13 @@ unsafe extern "system" fn native_system_accessibility(
         );
         crate::platform::preferences::set_android_reduced_motion(reduced_motion);
         crate::platform::preferences::set_android_increased_contrast(increased_contrast);
+        crate::platform::preferences::set_android_screen_reader(touch_exploration_enabled != JNI_FALSE);
         let effective_motion = crate::platform::preferences::reduced_motion();
         let effective_contrast = crate::platform::preferences::increased_contrast_with(false);
+        let effective_screen_reader = crate::a11y_host::system_screen_reader_active();
         dispatch(env, this, Event::ReducedMotionChanged(effective_motion), ptr::null_mut());
         dispatch(env, this, Event::IncreasedContrastChanged(effective_contrast), ptr::null_mut());
+        dispatch(env, this, Event::ScreenReaderChanged(effective_screen_reader), ptr::null_mut());
     })
 }
 
@@ -531,10 +565,15 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
             if host.state.is_inactive() || !host.matches_view(env, this) {
                 return false;
             }
-            host.stack.pump();
-            _ = super::inspect::pump_host(env, host);
+            let mut changed = host.stack.pump();
+            changed |= super::inspect::pump_host(env, host);
             #[cfg(feature = "accessibility")]
-            { host.stack.a11y_receive(&mut host.a11y); }
+            {
+                changed |= host.stack.a11y_receive(&mut host.a11y);
+            }
+            if !host.state.can_draw() && changed {
+                host.state.pending_wake = true;
+            }
             if !host.state.resumed {
                 let drained = host.stack.take_haptics();
                 drop(drained);
@@ -606,7 +645,7 @@ unsafe extern "system" fn native_reattach(
         }
         // SAFETY: `env` and `this` are valid JNI handles for the recreated `RuneView`.
         let Some(new_bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
-            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
+            rune_core::eprintln_lossy!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
             return JNI_FALSE;
         };
         let mut incoming = Some(new_bridge);
@@ -614,6 +653,7 @@ unsafe extern "system" fn native_reattach(
         let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
         let mut pending_back_intercept = None;
+        let mut pending_device_signals = None;
         let mut pending_color_scheme = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
@@ -630,6 +670,7 @@ unsafe extern "system" fn native_reattach(
                 return false;
             };
             host.reset_view_state_for_reattach();
+            host.stack.set_interactive_keyboard_supported(bound.api_level >= 30 && !bound.control_ime_dismiss.is_null());
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);
@@ -645,6 +686,7 @@ unsafe extern "system" fn native_reattach(
             pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
             true
         });
@@ -668,6 +710,7 @@ unsafe extern "system" fn native_reattach(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_device_signals);
             super::apply_int_sync(env, pending_color_scheme);
         }
         if reattached { JNI_TRUE } else { JNI_FALSE }
@@ -684,7 +727,7 @@ unsafe extern "system" fn native_open_url(
         let Some(clean) = (unsafe { links::from_jstring_url(env, url) }) else {
             return JNI_FALSE;
         };
-        if crate::open_url::incoming::try_receive(clean) {
+        if auth::jni::try_consume_callback_url(&clean) || crate::open_url::incoming::try_receive(clean) {
             dispatch(env, this, Event::Wake, ptr::null_mut());
             JNI_TRUE
         } else {

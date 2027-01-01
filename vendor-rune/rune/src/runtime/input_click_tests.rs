@@ -678,3 +678,305 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.multi.focus, 2, "multi-line input click must ignore single-line input_scroll");
 }
+
+#[test]
+fn clicking_and_dragging_below_last_line_of_multiline_input_snaps_to_end() {
+    struct BelowForm {
+        single: TextEdit,
+        multi: TextEdit,
+        trailing_nl: TextEdit,
+        wrapped: TextEdit,
+        rtl: TextEdit,
+    }
+    fn below_view(s: &BelowForm, _: &mut Cx<BelowForm>) -> El {
+        let st = style();
+        col().w_full().h_full().padding(8.0).gap(8.0)
+            .child(
+                text_input(&s.single, st)
+                    .single_line()
+                    .padding(12.0)
+                    .key("single")
+                    .size(280.0, 48.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.single),
+            )
+            .child(
+                text_input(&s.multi, st)
+                    .padding(10.0)
+                    .key("multi")
+                    .size(280.0, 120.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.multi),
+            )
+            .child(
+                text_input(&s.trailing_nl, st)
+                    .key("trailing-nl")
+                    .size(280.0, 80.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.trailing_nl),
+            )
+            .child(
+                text_input(&s.wrapped, st)
+                    .key("wrapped")
+                    .size(120.0, 120.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.wrapped),
+            )
+            .child(
+                text_input(&s.rtl, st)
+                    .dir(crate::Direction::Rtl)
+                    .key("rtl")
+                    .size(280.0, 80.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.rtl),
+            )
+    }
+    let mut rt = Runtime::new(
+        BelowForm {
+            single: TextEdit::new("make the title smaller"),
+            multi: TextEdit::new("first line here\nsecond line there\nthird line end"),
+            trailing_nl: TextEdit::new("first line\n"),
+            wrapped: TextEdit::new("alpha beta gamma delta epsilon zeta"),
+            rtl: TextEdit::new("مرحبا بالعالم\nسطر ثاني"),
+        },
+        below_view,
+        (320.0, 520.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let field_geom = |rt: &Runtime<BelowForm>, key: &str, byte: usize| -> ([f32; 4], f32, f32, f32, f32) {
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.node(i);
+        let spec = n.text().unwrap();
+        let flow = n.text_layout().unwrap().view();
+        let s = rt.env.scale;
+        let rect = rt.drawn_box(i);
+        let [ox, oy] = links::origin(rt.node_inset(n), spec, flow, rect, s, 1.0);
+        let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
+        let bx = ox + bb.x0 / s + 0.25;
+        let by = oy + ((bb.y0 + bb.y1) * 0.5) / s;
+        (rect, oy, oy + flow.height() / s, bx, by)
+    };
+    let press = |rt: &mut Runtime<BelowForm>, x: f32, y: f32| {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+
+    // 1. Multi-line: clicking below the last line at a mid-line X lands at the end of the text.
+    let third = rt.state.multi.text.find("third").unwrap();
+    let multi_len = rt.state.multi.text.len();
+    let (m_rect, m_top, m_bottom, mid_x, _) = field_geom(&rt, "multi", third + 2);
+    let below_y = m_bottom + 12.0;
+    assert!(below_y < m_rect[3], "below_y={below_y} must stay inside multi {m_rect:?}");
+    press(&mut rt, mid_x, below_y);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (multi_len, multi_len));
+
+    // Double-clicking below the last line over "third" selects the last word ("end"), not "third".
+    press(&mut rt, mid_x, below_y);
+    let end_word = rt.state.multi.text.find("end").unwrap();
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (end_word, multi_len));
+
+    // Clicking in the left padding below the last line also lands at the end of the text.
+    rt.frame(1.0);
+    press(&mut rt, m_rect[0] + 2.0, below_y);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (multi_len, multi_len));
+
+    // 2. Dragging from line 1 down into the empty space below the last line selects to the end.
+    rt.frame(1.0);
+    let (_, _, _, l1_x, l1_y) = field_geom(&rt, "multi", 3);
+    rt.pointer_move(l1_x, l1_y);
+    rt.pointer_down(l1_x, l1_y);
+    rt.frame(1.0 / 60.0);
+    let anchor = rt.state.multi.anchor;
+    assert_eq!(anchor, 3);
+    rt.pointer_move(mid_x, below_y);
+    rt.pointer_up(mid_x, below_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (anchor, multi_len));
+
+    // 3. Clicking in the top padding above the first line keeps the clicked column on line 0.
+    rt.frame(1.0);
+    let above_y = m_top - 4.0;
+    assert!(above_y > m_rect[1], "above_y={above_y} must stay inside multi top padding {m_rect:?}");
+    press(&mut rt, l1_x, above_y);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (3, 3));
+
+    // 4. Trailing newline and soft-wrapped last line both snap to EOF below the last line.
+    let (nl_rect, _, nl_bottom, nl_x, _) = field_geom(&rt, "trailing-nl", 3);
+    let nl_below = nl_bottom + 10.0;
+    assert!(nl_below < nl_rect[3]);
+    press(&mut rt, nl_x, nl_below);
+    let nl_len = rt.state.trailing_nl.text.len();
+    assert_eq!((rt.state.trailing_nl.anchor, rt.state.trailing_nl.focus), (nl_len, nl_len));
+
+    let (w_rect, _, w_bottom, w_x, _) = field_geom(&rt, "wrapped", 2);
+    let w_below = w_bottom + 10.0;
+    assert!(w_below < w_rect[3]);
+    press(&mut rt, w_x, w_below);
+    let w_len = rt.state.wrapped.text.len();
+    assert_eq!((rt.state.wrapped.anchor, rt.state.wrapped.focus), (w_len, w_len));
+
+    // 5. RTL multi-line input: clicking below the last line lands at the logical end of the text.
+    let rtl_second = rt.state.rtl.text.find("ثاني").unwrap();
+    let (r_rect, _, r_bottom, r_x, _) = field_geom(&rt, "rtl", rtl_second);
+    let r_below = r_bottom + 10.0;
+    assert!(r_below < r_rect[3]);
+    press(&mut rt, r_x, r_below);
+    let rtl_len = rt.state.rtl.text.len();
+    assert_eq!((rt.state.rtl.anchor, rt.state.rtl.focus), (rtl_len, rtl_len));
+
+    // 6. Single-line input: clicking in bottom vertical padding keeps the clicked X column.
+    let (s_rect, _, s_bottom, s_x, _) = field_geom(&rt, "single", 6);
+    let s_below = s_bottom + 6.0;
+    assert!(s_below < s_rect[3], "s_below={s_below} must stay inside single {s_rect:?}");
+    press(&mut rt, s_x, s_below);
+    assert_eq!((rt.state.single.anchor, rt.state.single.focus), (6, 6));
+}
+
+#[test]
+fn first_drag_in_vertically_scrolled_multiline_input_keeps_scroll_offset() {
+    use crate::{ScrollSpec, WheelEvent, el};
+    for spatial in [false, true] {
+        for grow_on_focus in [false, true] {
+            let text = TextEdit::new("0123456789 abcdefghijklmnopqrstuv\n".repeat(120));
+            let mut rt = Runtime::new(
+                (text, grow_on_focus),
+                |(e, grow), _| {
+                    let mut root = col().size(640.0, 320.0).scroll(ScrollSpec::default()).child(
+                        text_input(e, TextStyle::new(15.0, 400.0).lh(24.0))
+                            .key("field")
+                            .size(640.0, 3000.0)
+                            .on_edit(|(e, _): &mut (TextEdit, bool)| e),
+                    );
+                    if *grow && e.focused {
+                        root = root.child(el().key("focus-badge").size(10.0, 10.0));
+                    }
+                    root
+                },
+                (640.0, 320.0),
+                Env::new(true, 2.0),
+            );
+            rt.set_spatial_nodes_enabled(spatial);
+            rt.frame(0.0);
+            rt.pointer_move(130.0, 132.0);
+            rt.wheel_event(WheelEvent::new(0.0, -192.0).at(130.0, 132.0).precise(true));
+            for _ in 0..60 {
+                rt.frame(0.016);
+            }
+            let scrolled_y = rt.core().scroll.scrolls.values().next().unwrap().offset;
+            assert!(scrolled_y > 150.0, "spatial={spatial} grow={grow_on_focus}: scrolled_y={scrolled_y}");
+
+            // Same-frame pointer_down, modifier sync (flushes a commit, clearing tree.built),
+            // and first pointer_move must keep the scrolled field origin.
+            rt.pointer_down(130.0, 132.0);
+            rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+            rt.pointer_move(130.0, 132.23);
+            rt.frame(0.016);
+            let first = (rt.state.0.anchor, rt.state.0.focus);
+
+            rt.pointer_move(130.0, 132.24);
+            rt.frame(0.016);
+            let second = (rt.state.0.anchor, rt.state.0.focus);
+            assert_eq!(first.0, first.1, "spatial={spatial} grow={grow_on_focus}: first={first:?}");
+            assert_eq!(first, second, "spatial={spatial} grow={grow_on_focus}: first={first:?} second={second:?}");
+            assert!(first.0 > 300, "spatial={spatial} grow={grow_on_focus}: expected scrolled caret, got {first:?}");
+
+            // Without a built slot (e.g. after compaction), both point helpers still stay scrolled.
+            let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+            let painted_text = rt.core().input_text_point(i, 130.0, 132.0).unwrap();
+            let painted_geom = rt.core().input_geometry_point(i, 130.0, 132.0).unwrap();
+            rt.core_mut().tree.built = false;
+            rt.core_mut().paint.drawn.clear();
+            let fallback_text = rt.core().input_text_point(i, 130.0, 132.0).unwrap();
+            let fallback_geom = rt.core().input_geometry_point(i, 130.0, 132.0).unwrap();
+            assert!((painted_text[0] - fallback_text[0]).abs() < 1.0 && (painted_text[1] - fallback_text[1]).abs() < 1.0,
+                "spatial={spatial}: painted={painted_text:?} fallback={fallback_text:?}");
+            assert!((painted_geom[0] - fallback_geom[0]).abs() < 1.0 && (painted_geom[1] - fallback_geom[1]).abs() < 1.0,
+                "spatial={spatial}: painted={painted_geom:?} fallback={fallback_geom:?}");
+        }
+    }
+}
+
+#[test]
+fn first_drag_in_horizontally_scrolled_single_line_input_keeps_scroll_offset() {
+    use crate::WheelEvent;
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(6);
+    for spatial in [false, true] {
+        // 1. Single-line field inside a horizontally scrolled viewport.
+        let mut rt = Runtime::new(
+            TextEdit::new(long.clone()),
+            |e, _| {
+                col().size(240.0, 48.0).scroll_x().child(
+                    text_input(e, TextStyle::new(15.0, 400.0).lh(24.0))
+                        .single_line()
+                        .key("field")
+                        .size(1600.0, 32.0)
+                        .on_edit(|e: &mut TextEdit| e),
+                )
+            },
+            (240.0, 48.0),
+            Env::new(true, 2.0),
+        );
+        rt.set_spatial_nodes_enabled(spatial);
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 16.0);
+        rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(100.0, 16.0).precise(true));
+        for _ in 0..60 {
+            rt.frame(0.016);
+        }
+        let scrolled_x = rt.core().scroll.scrolls.values().next().unwrap().x.offset;
+        assert!(scrolled_x > 150.0, "spatial={spatial}: scrolled_x={scrolled_x}");
+
+        rt.pointer_down(100.0, 16.0);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.pointer_move(100.2, 16.0);
+        rt.frame(0.016);
+        let first = (rt.state.anchor, rt.state.focus);
+        rt.pointer_move(100.25, 16.0);
+        rt.frame(0.016);
+        let second = (rt.state.anchor, rt.state.focus);
+        assert_eq!(first, second, "spatial={spatial}: first={first:?} second={second:?}");
+        assert!(first.0 > 20, "spatial={spatial}: expected scrolled caret, got {first:?}");
+
+        // 2. Narrow single-line field with its own internal horizontal scroll.
+        let mut rt = Runtime::new(
+            TextEdit::new(long.clone()),
+            |e, _| {
+                col().size(200.0, 48.0).child(
+                    text_input(e, TextStyle::new(15.0, 400.0).lh(24.0))
+                        .single_line()
+                        .key("narrow")
+                        .size(160.0, 32.0)
+                        .on_edit(|e: &mut TextEdit| e),
+                )
+            },
+            (200.0, 48.0),
+            Env::new(true, 2.0),
+        );
+        rt.set_spatial_nodes_enabled(spatial);
+        rt.frame(0.0);
+        rt.pointer_down(80.0, 16.0);
+        rt.pointer_up(80.0, 16.0);
+        rt.frame(0.016);
+        let len = rt.state.text.len();
+        rt.state.anchor = len;
+        rt.state.focus = len;
+        rt.core_mut().commit.dirty = true;
+        rt.frame(0.016);
+        let path = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("narrow"))
+            .map(|i| rt.core().tree.node(i).path.to_string())
+            .unwrap();
+        let inner_scroll = rt.core().edit.single_line_scroll(&path);
+        assert!(inner_scroll > 200.0, "spatial={spatial}: inner_scroll={inner_scroll}");
+
+        rt.frame(1.0);
+        rt.pointer_down(80.0, 16.0);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.pointer_move(80.2, 16.0);
+        rt.frame(0.016);
+        let first = (rt.state.anchor, rt.state.focus);
+        rt.pointer_move(80.25, 16.0);
+        rt.frame(0.016);
+        let second = (rt.state.anchor, rt.state.focus);
+        assert_eq!(first, second, "spatial={spatial}: first={first:?} second={second:?}");
+        assert!(first.0 > 50, "spatial={spatial}: expected scrolled caret, got {first:?}");
+    }
+}

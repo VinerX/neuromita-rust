@@ -1,6 +1,6 @@
 use super::super::{LiveSizeResult, indices};
 use super::{
-    AvailableSpace, HashMap, LayoutEngine, LiveTextReflow, MRect, Node, NodeId, PresencePhase, RuntimeCore, Size,
+    AvailableSpace, CompactLength, HashMap, LayoutEngine, LiveTextReflow, MRect, Node, NodeId, PresencePhase, RuntimeCore, Size,
     TextLayout, TextSystem, find_reflow_subroot, inline, invalidate_aborted_subtree,
     mark_dirty_up_to, place_subtree, reflow_frame_anim, relayout, scroll_bottom,
     snap_reflow_chain, text_layout, types,
@@ -72,6 +72,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
             != (new_h_raw - new_inset[1] - new_inset[3]).max(0.0);
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
+        || spec.cold.ellipsis_el.is_some()
         || !spec.cold.line_widgets.is_empty();
     let released_prior = released_text
         .as_deref_mut()
@@ -276,9 +277,12 @@ impl RuntimeCore {
         }
         let sub_id = self.tree.node(subroot).taffy;
         let sub_bl = taffy.box_layout(sub_id);
+        let auto_height = taffy
+            .mounted_style(self.tree.node(subroot).id.0, sub_id)
+            .is_some_and(|st| st.size().height.into_raw().tag() == CompactLength::AUTO_TAG);
         let sub_room = Size {
             width: AvailableSpace::Definite(sub_bl.w),
-            height: AvailableSpace::Definite(sub_bl.h),
+            height: if auto_height { AvailableSpace::MaxContent } else { AvailableSpace::Definite(sub_bl.h) },
         };
         let has_trailing = if use_indices {
             scratch.has_trailing

@@ -140,6 +140,7 @@ pub(super) struct IsolatedInhColdCtx<'a> {
     pub(super) eff_brightness: f32,
     pub(super) eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
     pub(super) smart_invert_exempt: bool,
+    pub(super) eff_font_smoothing: Option<crate::text::FontSmoothing>,
     pub(super) cover_offset: [f32; 2],
     pub(super) pressed: f32,
     pub(super) press_to: Option<crate::color::Color>,
@@ -368,7 +369,7 @@ pub(super) fn certify_offscreen_subtree_cull(
                 return None;
             }
             if !ctx.empty_clip
-                && (vc.blur > 0.0 || vc.motion_blur.is_some() || vc.effect.is_some() || vc.outline.is_some())
+                && (vc.blur > 0.0 || vc.motion_blur.is_some() || vc.render_effect.is_some() || vc.effect.is_some() || vc.outline.is_some())
             {
                 return None;
             }
@@ -437,7 +438,12 @@ pub(super) fn isolated_motion_blur_margin_cold(n: &Node, sc: f32, s: f32) -> f32
     } else {
         base
     };
-    (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
+    let mb = (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5;
+    let re = n.vis.cold.rare_extra_get().and_then(|e| e.render_effect.as_deref()).map_or(0.0, |c| {
+        let r = c.scaled(sc * s).reach_px();
+        r[0].max(r[1]).max(r[2]).max(r[3])
+    });
+    mb + re
 }
 
 #[cold]
@@ -468,8 +474,9 @@ pub(super) fn resolve_and_open_isolated_turn_cold(
     };
     let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
     let turn_pivot = pose::turn_pivot(ctx.flight_dest, origin, ctx.rect_pt, ctx.centre_to, s);
+    let size_px = [((ctx.rect_pt[2] - ctx.rect_pt[0]) * s).max(0.0), ((ctx.rect_pt[3] - ctx.rect_pt[1]) * s).max(0.0)];
     let own_turn = resolve_own_turn(
-        ctx.rotate, own_rotate_x, own_rotate_y, &core.tree.node(ctx.i).vis, ctx.press_xy, turn_pivot, ctx.sc * s,
+        ctx.rotate, own_rotate_x, own_rotate_y, &core.tree.node(ctx.i).vis, ctx.press_xy, turn_pivot, size_px, ctx.sc * s,
     );
     let (node_turn, turn_index) = if ctx.parent_turn == 0 && own_turn.is_none() {
         (None, 0)
@@ -551,8 +558,13 @@ pub(super) fn isolated_outline_margin_cold(
     };
     let ow = pixel_snap::line_width(ol.width * target_s) * stroke_user_sc;
     let g = (pixel_snap::line_width(ol.offset * target_s) * stroke_user_sc + ow).max(0.0);
-    if slant != 0.0 && h > 0.0 {
-        let t = slant.clamp(-(w / h), w / h);
+    let max_t = if slant != 0.0 && slant.is_finite() && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+        w / h
+    } else {
+        0.0
+    };
+    if max_t.is_finite() && max_t > 0.0 {
+        let t = slant.clamp(-max_t, max_t);
         (g * ((1.0 + t * t).sqrt() + t.abs())).max(g)
     } else {
         g
@@ -697,6 +709,7 @@ pub(super) fn store_non_default_isolated_inh_cold(
         (ctx.kids_fade, ctx.hit_fade, ctx.hit_origin, ctx.fade, ctx.fade_origin);
     (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) =
         (ctx.rounded, ctx.outer, ctx.anchor, ctx.anchor_to, ctx.blur, ctx.eff_brightness, ctx.eff_color_matrix, ctx.smart_invert_exempt);
+    next_cold.font_smoothing = ctx.eff_font_smoothing;
     (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent, next_cold.screen_units) =
         (ctx.cover_offset, ctx.pressed, ctx.press_to, None, ctx.screen_units);
     let clip_id = paint.store_inh_clips(ctx.base_clip_id, ctx.full_clip, ctx.clip, &mut next_cold);

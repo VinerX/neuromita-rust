@@ -11,6 +11,7 @@ use super::media_stream;
 use super::state::FrameUploadTracker;
 use super::state::{
     apply_play_error, check_kind_supported, classify_play_error, element_cross_origin_for_source,
+    next_waiting_flag,
 };
 #[cfg(feature = "web-video")]
 use super::tracks;
@@ -35,7 +36,11 @@ const AUDIO_EVENTS: &[&str] = &[
     "loadedmetadata",
     "durationchange",
     "canplay",
+    "canplaythrough",
+    "seeking",
     "seeked",
+    "waiting",
+    "stalled",
     "ended",
     "error",
     "playing",
@@ -47,7 +52,11 @@ const VIDEO_EVENTS: &[&str] = &[
     "durationchange",
     "loadeddata",
     "canplay",
+    "canplaythrough",
+    "seeking",
     "seeked",
+    "waiting",
+    "stalled",
     "resize",
     "ended",
     "error",
@@ -87,6 +96,7 @@ pub(super) struct WebElement {
     pub(super) rvfc_state: Rc<RefCell<RvfcState>>,
     #[cfg(feature = "web-video")]
     pub(super) event_token: Rc<Cell<u64>>,
+    pub(super) waiting: Rc<Cell<bool>>,
     pub(super) play_gen: Rc<Cell<u64>>,
     pub(super) primed_play: bool,
     #[cfg(feature = "web-video")]
@@ -207,12 +217,14 @@ impl WebElement {
             #[cfg(not(feature = "web-video"))]
             Kind::Video => unreachable!("video rejected by check_kind_supported"),
         };
+        let waiting = Rc::new(Cell::new(false));
+        let waiting_flag = Rc::clone(&waiting);
         let weak = Arc::downgrade(shared);
         #[cfg(feature = "web-video")]
         let (kind_is_video, token) = (kind == Kind::Video, Rc::clone(&event_token));
-        let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-            #[cfg(feature = "web-video")]
-            let ev_type = _ev.type_();
+        let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+            let ev_type = ev.type_();
+            waiting_flag.set(next_waiting_flag(waiting_flag.get(), ev_type.as_str()));
             #[cfg(feature = "web-video")]
             if kind_is_video && matches!(ev_type.as_str(), "loadeddata" | "seeked" | "resize") {
                 token.set(token.get().wrapping_add(1));
@@ -273,6 +285,14 @@ impl WebElement {
             })
         });
 
+        // Arm a one-shot frame callback before binding `src` / `srcObject` (or handing the
+        // element to `Player::web_custom`) so Chrome populates the first frame's GPU backing
+        // resource even for a paused, detached `<video>` loaded from cache.
+        #[cfg(feature = "web-video")]
+        if let (Some(video), Some(cb)) = (&video, &rvfc_cb) {
+            arm_video_rvfc(video, cb, &rvfc_handle);
+        }
+
         #[cfg(feature = "web-video")]
         let mut live_stream = None;
         let object_url = match source {
@@ -283,6 +303,9 @@ impl WebElement {
             #[cfg(feature = "web-video")]
             WebSource::MediaStream(stream) => {
                 if let Err(err) = media_stream::bind_src_object(&media, &stream) {
+                    if let Some(video) = &video {
+                        cancel_video_rvfc(video, &rvfc_handle);
+                    }
                     detach_media_listeners(&media, events, &on_event, on_pip.as_ref());
                     return Err(err);
                 }
@@ -332,6 +355,7 @@ impl WebElement {
             rvfc_state,
             #[cfg(feature = "web-video")]
             event_token,
+            waiting,
             play_gen: Rc::new(Cell::new(0)),
             primed_play: false,
             #[cfg(feature = "web-video")]
@@ -385,6 +409,7 @@ impl WebElement {
             return;
         }
         self.live_ended = true;
+        self.waiting.set(false);
         self.play_gen.set(self.play_gen.get().wrapping_add(1));
         self.primed_play = false;
         self.cancel_rvfc();
@@ -397,41 +422,15 @@ impl WebElement {
 
     #[cfg(feature = "web-video")]
     pub(super) fn arm_rvfc(&self) {
-        if self.rvfc_handle.get().is_some() {
-            return;
-        }
-        let (Some(video), Some(cb)) = (&self.video, &self.rvfc_cb) else {
-            return;
-        };
-        let Ok(func) = js_sys::Reflect::get(
-            video.as_ref(),
-            &JsValue::from_str("requestVideoFrameCallback"),
-        ) else {
-            return;
-        };
-        let Ok(func) = func.dyn_into::<js_sys::Function>() else {
-            return;
-        };
-        if let Ok(id) = func.call1(video.as_ref(), cb.as_ref())
-            && let Some(id) = id.as_f64()
-        {
-            self.rvfc_handle.set(Some(id as u32));
+        if let (Some(video), Some(cb)) = (&self.video, &self.rvfc_cb) {
+            arm_video_rvfc(video, cb, &self.rvfc_handle);
         }
     }
 
     #[cfg(feature = "web-video")]
     pub(super) fn cancel_rvfc(&self) {
-        let Some(id) = self.rvfc_handle.take() else {
-            return;
-        };
-        let Some(video) = &self.video else { return };
-        if let Ok(func) = js_sys::Reflect::get(
-            video.as_ref(),
-            &JsValue::from_str("cancelVideoFrameCallback"),
-        ) && let Ok(func) = func.dyn_into::<js_sys::Function>()
-        {
-            func.call1(video.as_ref(), &JsValue::from_f64(f64::from(id)))
-                .ok();
+        if let Some(video) = &self.video {
+            cancel_video_rvfc(video, &self.rvfc_handle);
         }
     }
 
@@ -570,6 +569,46 @@ pub(in crate::video) fn supports_sink_id() -> bool {
         return false;
     };
     js_sys::Reflect::get(&proto, &JsValue::from_str("setSinkId")).is_ok_and(|v| v.is_function())
+}
+
+#[cfg(feature = "web-video")]
+fn arm_video_rvfc(
+    video: &web_sys::HtmlVideoElement,
+    cb: &Closure<dyn FnMut(f64, JsValue)>,
+    handle: &Cell<Option<u32>>,
+) {
+    if handle.get().is_some() {
+        return;
+    }
+    let Ok(func) = js_sys::Reflect::get(
+        video.as_ref(),
+        &JsValue::from_str("requestVideoFrameCallback"),
+    ) else {
+        return;
+    };
+    let Ok(func) = func.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    if let Ok(id) = func.call1(video.as_ref(), cb.as_ref())
+        && let Some(id) = id.as_f64()
+    {
+        handle.set(Some(id as u32));
+    }
+}
+
+#[cfg(feature = "web-video")]
+fn cancel_video_rvfc(video: &web_sys::HtmlVideoElement, handle: &Cell<Option<u32>>) {
+    let Some(id) = handle.take() else {
+        return;
+    };
+    if let Ok(func) = js_sys::Reflect::get(
+        video.as_ref(),
+        &JsValue::from_str("cancelVideoFrameCallback"),
+    ) && let Ok(func) = func.dyn_into::<js_sys::Function>()
+    {
+        func.call1(video.as_ref(), &JsValue::from_f64(f64::from(id)))
+            .ok();
+    }
 }
 
 #[cfg(feature = "web-video")]

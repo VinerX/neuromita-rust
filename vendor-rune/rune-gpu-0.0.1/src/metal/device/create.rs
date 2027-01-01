@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(debug_assertions)]
 use rune_objc::NSString;
-use rune_objc::metal::{MTLDevice, MTLGPUFamily};
+use rune_objc::metal::{MTLCommandQueue, MTLDevice, MTLGPUFamily};
 use rune_core::sync::Mutex;
 
 use super::super::Obj;
@@ -18,6 +18,16 @@ use super::{ErrorScopes, Lost, MetalDevice, Shared};
 
 pub(in crate::metal) fn new(
     device: Obj<MTLDevice>,
+    caps: crate::features::MetalCapabilities,
+    supported_features: crate::types::Features,
+    desc: &crate::types::DeviceDescriptor<crate::types::Label<'_>>,
+) -> Result<(MetalDevice, MetalQueue), crate::types::RequestDeviceError> {
+    new_with_queue(device, None, caps, supported_features, desc)
+}
+
+pub(in crate::metal) fn new_with_queue(
+    device: Obj<MTLDevice>,
+    external_queue: Option<Obj<MTLCommandQueue>>,
     caps: crate::features::MetalCapabilities,
     supported_features: crate::types::Features,
     desc: &crate::types::DeviceDescriptor<crate::types::Label<'_>>,
@@ -35,17 +45,25 @@ pub(in crate::metal) fn new(
             "Metal device does not support required features: {unsupported:?}",
         )));
     }
-    let queue = device.new_command_queue().ok_or_else(|| {
-        crate::types::RequestDeviceError::from_message("Metal device could not create a command queue")
-    })?;
+    let owns_queue = external_queue.is_none();
+    let queue = match external_queue {
+        Some(q) => q,
+        None => device.new_command_queue().ok_or_else(|| {
+            crate::types::RequestDeviceError::from_message("Metal device could not create a command queue")
+        })?,
+    };
     let event = device.new_shared_event().ok_or_else(|| {
         crate::types::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent")
     })?;
     #[cfg(debug_assertions)]
     {
-        queue.set_label(Some(&NSString::from_str("rune metal queue")));
+        if owns_queue {
+            queue.set_label(Some(&NSString::from_str("rune metal queue")));
+        }
         event.set_label(Some(&NSString::from_str("rune metal event")));
     }
+    #[cfg(not(debug_assertions))]
+    let _ = owns_queue;
     let device_name = device.name().to_string();
     let timestamp_period = crate::query_check::timestamp_period_for_device(&device_name);
     let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
@@ -67,6 +85,14 @@ pub(in crate::metal) fn new(
         .required_limits
         .max_color_attachment_bytes_per_sample
         .min(hw_max_bytes);
+    let min_uniform_buffer_offset_alignment = desc
+        .required_limits
+        .min_uniform_buffer_offset_alignment
+        .max(crate::bind_check::MIN_METAL_BUFFER_OFFSET_ALIGNMENT);
+    let min_storage_buffer_offset_alignment = desc
+        .required_limits
+        .min_storage_buffer_offset_alignment
+        .max(crate::bind_check::MIN_METAL_BUFFER_OFFSET_ALIGNMENT);
     let sample_counts = crate::features::SampleCounts {
         x2: device.supports_texture_sample_count(2),
         x4: device.supports_texture_sample_count(4),
@@ -86,8 +112,14 @@ pub(in crate::metal) fn new(
         shared_textures,
         max_color_attachments: max_color_attachments as usize,
         max_color_attachment_bytes_per_sample,
+        min_uniform_buffer_offset_alignment,
+        min_storage_buffer_offset_alignment,
         sample_counts,
         supports_indirect,
+        max_compute_workgroups_per_dimension: desc
+            .required_limits
+            .max_compute_workgroups_per_dimension
+            .min(crate::types::Limits::default().max_compute_workgroups_per_dimension),
         supports_bgr10_xr,
         device_features: desc.required_features,
         counter_caps,

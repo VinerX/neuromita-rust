@@ -190,7 +190,7 @@ impl SlotLookup {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, render_effect_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
     #[doc(hidden)] pub rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -287,14 +287,14 @@ fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
         || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
-        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
 }
 
 #[inline]
 fn node_blocks_cycle(m: &Node) -> bool {
     m.vis_flags.cache() || m.vis.effect.is_some() || m.vis.backdrop_blur > 0.0
         || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface() || m.vis.web_image.is_some()
-        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal() || !c.layer_filter.is_linear() || c.layer_mips)
+        || m.vis.cold.get().is_some_and(|c| c.shader.is_some() || c.mask.is_some() || !c.blend_mode.is_normal() || !c.layer_filter.is_linear() || c.layer_mips || c.layer_isolated)
 }
 
 impl SavedInst {

@@ -81,20 +81,20 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors marks it read-only (`El::read_only(true)`),
     /// or its `InputSpec` carries `read_only`.
     #[doc(hidden)] pub fn is_node_read_only(&self, i: usize) -> bool {
-        if self.tree.node(i)
-            .input
-            .as_ref()
-            .is_some_and(|inp| inp.read_only)
-        {
+        if self.tree.node(i).input.as_ref().is_some_and(|inp| inp.read_only) {
             return true;
         }
-        std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| {
-            self.tree.node(k)
-                .a11y
-                .more
-                .as_ref()
-                .is_some_and(|m| m.read_only())
-        })
+        // Embedded `El::line_widget` subtrees do not inherit the host field's own `read_only`.
+        let next = |&p: &usize| {
+            let parent = self.tree.node(p).parent()?;
+            if self.tree.node(parent).text().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                self.tree.node(parent).parent()
+            } else {
+                Some(parent)
+            }
+        };
+        std::iter::successors(Some(i), next)
+            .any(|k| self.tree.node(k).a11y.more.as_ref().is_some_and(|m| m.read_only()))
     }
 
     /// Whether the currently focused text input is read-only (`El::read_only(true)` on the field
@@ -199,6 +199,7 @@ impl RuntimeCore {
             self.kbd.note_key_consumed(true);
             return;
         }
+        self.pointer.hover_hold.hover_focus.note_logical_key(&ev.key);
         self.frame.queue.push(Action::Key {
             ev,
             repeat: false,
@@ -218,6 +219,7 @@ impl RuntimeCore {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return;
         }
+        self.pointer.hover_hold.hover_focus.note_logical_key(&ev.key);
         self.frame.queue.push(Action::Key {
             ev,
             repeat: true,
@@ -331,11 +333,10 @@ impl RuntimeCore {
     /// Queues a `Tx::read_clipboard_format` or `Tx::read_primary_selection_format` (and their
     /// `*_erased` variants) callback with its reply, marking it queued so unknown, wrong-kind,
     /// untaken, or duplicate `id`s are safe no-ops and return `false`.
-    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
-        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) {
-            return false;
-        }
-        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool { self.format_read_result_typed(id, data.ok_or(crate::ClipboardReadError::Unavailable)) }
+    #[doc(hidden)] pub fn format_read_result_typed(&mut self, id: u64, result: Result<Vec<u8>, crate::ClipboardReadError>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) { return false; }
+        self.frame.queue.push(Action::ClipboardFormatRead(id, result));
         true
     }
 
@@ -397,7 +398,7 @@ impl RuntimeCore {
             self.frame.queue.push(Action::PrimarySelectionRead(id, None));
             true
         } else if self.edit.mark_clipboard_format_read_queued(id) {
-            self.frame.queue.push(Action::ClipboardFormatRead(id, None));
+            self.frame.queue.push(Action::ClipboardFormatRead(id, Err(crate::ClipboardReadError::Unavailable)));
             true
         } else {
             false
@@ -447,7 +448,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focused_ime_is_secure(&self) -> bool {
         self.focused_input().is_some_and(|i| i.edit.is_secure() || i.secure)
             || self.focused_index().is_some_and(|idx| self.tree.node_is_secure(idx))
-            || self.virtual_focus_is_secure()
+            || self.virtual_focus_is_secure() || self.shared_popup_ime_secure()
     }
 
     /// The active input method's cursor or preedit area in view points (`[x, y, width, height]`),
@@ -456,16 +457,14 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree.
     #[inline]
     #[doc(hidden)] pub fn ime_area(&self) -> Option<[f32; 4]> {
-        if self.focused_ime_is_secure() {
-            return None;
-        }
-        self.ime_area
+        self.resolve_ime_area()
     }
 
     /// The active input method's cursor or preedit area in window points
     /// (`[x, y, width, height]`), converted via [`RuntimeCore::to_window`].
     #[inline]
     #[doc(hidden)] pub fn window_ime_area(&self) -> Option<[f32; 4]> {
+        if let Some(area) = self.shared_popup_ime_area() { return area; }
         self.ime_area().map(|a| self.to_window(a))
     }
 
@@ -473,6 +472,7 @@ impl RuntimeCore {
     /// (`OptionAsAlt::None` when none is active or focused IME is secure).
     #[inline]
     #[doc(hidden)] pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt {
+        if let Some(v) = self.shared_popup_ime_option_as_alt() { return v; }
         if self.focused_ime_is_secure() {
             return crate::OptionAsAlt::None;
         }
@@ -484,6 +484,7 @@ impl RuntimeCore {
     /// focused IME is secure).
     #[inline]
     #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose {
+        if let Some(v) = self.shared_popup_ime_purpose() { return v; }
         if self.focused_ime_is_secure() {
             return crate::ImePurpose::Normal;
         }
@@ -492,6 +493,7 @@ impl RuntimeCore {
 
     /// The focused field's text around its selection, for the platform's input method.
     #[doc(hidden)] pub fn ime_text(&self) -> Option<crate::edit::ImeText> {
+        if let Some(v) = self.shared_popup_ime_text() { return v; }
         if self.focused_ime_is_secure() {
             return None;
         }

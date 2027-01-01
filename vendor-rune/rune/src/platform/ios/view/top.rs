@@ -94,7 +94,7 @@ extern "C-unwind" fn scroll_view_should_scroll_to_top(
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneIosScrollToTopDelegate scrollViewShouldScrollToTop: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosScrollToTopDelegate scrollViewShouldScrollToTop: panicked");
     }
     if let Some(sv) = keep_scroll_view {
         // SAFETY: `sv` is a strongly retained live sentinel `UIScrollView` on the main
@@ -151,7 +151,7 @@ unsafe fn hide_edge_effect(effect: *mut AnyObject) {
 /// Hides all four iOS 26+ `UIScrollView` scroll edge effects (`topEdgeEffect`,
 /// `bottomEdgeEffect`, `leftEdgeEffect`, `rightEdgeEffect`) so the invisible 1 pt sentinel
 /// never renders UIKit's blur/tint strip along the top edge of `RuneView`.
-unsafe fn hide_scroll_edge_effects(scroll_view: &AnyObject) {
+pub(super) unsafe fn hide_scroll_edge_effects(scroll_view: &AnyObject) {
     let sv_ptr = ptr::from_ref(scroll_view);
     // SAFETY: each edge-effect getter is guarded by `respondsToSelector:` so iOS < 26 skips it.
     unsafe {
@@ -415,6 +415,9 @@ mod tests {
             self.scroll_top_calls.fetch_add(1, Ordering::SeqCst);
             false
         }
+        fn has_on_screenshot(&self) -> bool { false }
+        fn shake(&mut self) -> bool { false }
+        fn screenshot(&mut self) -> bool { false }
         fn will_terminate(&mut self) {}
         fn touch(
             &mut self,
@@ -536,6 +539,13 @@ mod tests {
         fn take_share(&mut self, _waker: Waker) -> Option<crate::share::Shown> { None }
         fn take_look_up(&mut self) -> Option<crate::LookUpRequest> { None }
         fn cancel_shares(&mut self) {}
+        fn take_auth_session(&mut self, _waker: Waker) -> Option<crate::auth_session::Shown> { None }
+        fn cancel_auth_sessions(&mut self) {}
+        #[cfg(feature = "pay")]
+        fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> { None }
+        #[cfg(feature = "pay")]
+        fn answer_payment(&mut self, _id: u64, _result: crate::PaymentResult) {}
+        fn cancel_payments(&mut self) {}
         fn current_system_chrome(&self) -> crate::SystemChrome { crate::SystemChrome::default() }
         fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome> { None }
         fn take_inspect_socket(&mut self) -> Option<String> { None }

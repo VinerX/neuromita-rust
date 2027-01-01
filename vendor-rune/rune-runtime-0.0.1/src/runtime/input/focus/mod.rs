@@ -39,7 +39,7 @@ const CLAMPED_ROLES: [&str; 3] = ["list", "tree", "grid"];
 /// Roles F6 cycles between, as a browser's and Windows' pane navigation does.
 const LANDMARK_ROLES: [&str; 6] = ["banner", "complementary", "form", "main", "navigation", "search"];
 
-const PRESSABLE_ROLES: [&str; 9] = [
+pub(crate) const PRESSABLE_ROLES: [&str; 9] = [
     "button", "checkbox", "combobox", "gridcell", "link", "radio", "switch", "tab", "treeitem",
 ];
 
@@ -121,6 +121,8 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     /// (e.g. the frontmost dialog under an open menu), so `blocked_only_by_menu_modal` keeps
     /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
     #[doc(hidden)] pub outer_non_menu_blocked: Option<Box<[bool]>>,
+    /// Nodes blocked by the topmost active non-`wheel_through` modal beneath a `modal_wheel_through` modal.
+    #[doc(hidden)] pub outer_wheel_blocked: Option<Box<[bool]>>,
     #[doc(hidden)] pub has_window_modal: bool,
     /// Live nodes exempt from modal isolation (built-in frame chrome or `El::modal_exempt`, plus
     /// their non-hidden descendants and non-modal anchored/portaled overlays), or `None` when none exist.
@@ -357,7 +359,7 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
 /// When `select_all` is true and no IME composition is active, selects the entire buffer.
 /// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
-fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
+fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<(bool, bool)> {
     let Some(access) = &input.access else {
         if input.edit.focused != focused {
             input.edit.focused = focused;
@@ -369,10 +371,10 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             }
         }
         input.model_flags.focused = focused;
-        return Some(false);
+        return Some((false, false));
     };
     let edit = access(states)?;
-    let mut changed = false;
+    let (mut changed, mut finished_ime) = (false, false);
     if input.edit.is_secure() && !edit.is_secure() {
         edit.set_secure(true);
         changed = true;
@@ -395,7 +397,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
     }
     if edit.focused != focused || (!focused && edit.is_composing()) {
         edit.focused = focused;
-        if !focused { edit.cancel_composition(); }
+        if !focused { if input.read_only { edit.cancel_composition(); } else { finished_ime = edit.finish_composition(); } }
         edit.break_history_group();
         changed = true;
     }
@@ -461,7 +463,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         // snapshot and immediately overwriting it.
         input.edit = crate::cold::SharedBox::new(edit.clone());
     }
-    Some(changed)
+    Some((changed, finished_ime))
 }
 
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
@@ -543,7 +545,7 @@ fn resolve_modal_host(tree: &types::TreeState, modal: usize, key: &str, key_inde
             None => tree.walk_nodes().find_map(|(j, n)| (n.path == key && ok(j)).then_some(j)),
         };
         return match (by_key, by_path) {
-            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), Some(b)) => Some(if cmp_preorder(tree, a, b).is_le() { a } else { b }),
             (a, b) => a.or(b),
         };
     }
@@ -603,7 +605,7 @@ fn modal_logically_inside(tree: &types::TreeState, candidate: usize, outer: usiz
 fn modal_beats(tree: &types::TreeState, candidate: usize, current: usize, key_index: Option<&crate::runtime::key_index::KeyIndex>, paint_pos: &dyn Fn(usize) -> usize, is_exiting: &dyn Fn(usize) -> bool, is_unmounted: &dyn Fn(usize) -> bool) -> bool {
     let cand_in_cur = modal_logically_inside(tree, candidate, current, key_index, is_exiting, is_unmounted);
     let cur_in_cand = modal_logically_inside(tree, current, candidate, key_index, is_exiting, is_unmounted);
-    if cand_in_cur && !cur_in_cand { true } else if cur_in_cand && !cand_in_cur { false } else { paint_pos(candidate) >= paint_pos(current) }
+    if cand_in_cur && !cur_in_cand { true } else if cur_in_cand && !cand_in_cur { false } else { paint_pos(candidate).cmp(&paint_pos(current)).then_with(|| cmp_preorder(tree, candidate, current)).is_ge() }
 }
 
 /// Selects the topmost whole-window modal using [`modal_beats`] (logical nesting, then paint order).
@@ -679,28 +681,14 @@ impl ModalScope {
             all.push((i, host));
         }
         if all.is_empty() { return None; }
-        let mut paint_ranks: HashMap<usize, usize> = HashMap::default();
-        if all.len() >= 2 && !paint_order.is_empty() {
-            paint_ranks.reserve(all.len());
-            for &(idx, _) in &all {
-                paint_ranks.entry(idx).or_insert(usize::MAX);
-            }
-            let mut remaining = paint_ranks.len();
-            for (pos, &p) in paint_order.iter().enumerate() {
-                if let Some(slot) = paint_ranks.get_mut(&(p as usize)) && *slot == usize::MAX {
-                    *slot = pos;
-                    remaining -= 1;
-                    if remaining == 0 { break; }
-                }
-            }
-        }
+        let paint_ranks = query::modal_paint_ranks(tree, &all, paint_order);
         let paint_pos = |idx: usize| -> usize {
-            paint_ranks.get(&idx).copied().filter(|&pos| pos != usize::MAX).unwrap_or(idx)
+            paint_ranks.get(&idx).copied().filter(|&pos| pos != usize::MAX).unwrap_or(0)
         };
         let ctx = ModalBuildCtx::new(tree, key_index, summary, fresh_indices, is_exiting, is_unmounted, is_self_exiting, is_self_unmounted);
         let window_modal = pick_top_window_modal(tree, &all, key_index, &paint_pos, is_exiting, is_unmounted);
         let by_host = query::resolve_modals_by_host_indexed(tree, &all, key_index, &paint_pos, is_exiting, is_unmounted);
-        let exempt = build_exempt_mask(&ctx);
+        let exempt = build_exempt_mask(&ctx, &query::collect_accessory_roots(tree, &all, key_index, is_exiting, is_unmounted));
         let ex_pair = exempt.as_ref().map(|(m, l)| (m.as_slice(), l.as_slice()));
         let cap = usize::from(window_modal.is_some()) + by_host.len();
         let mut layers = Vec::with_capacity(cap);
@@ -739,7 +727,8 @@ impl ModalScope {
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        let outer_non_menu_blocked = query::modal::outer_non_menu_blocked_with_ctx(&ctx, &all, &layers, ex_pair, &paint_pos);
+        let outer_non_menu_blocked = query::modal::outer_blocked_excluding_with_ctx(&ctx, &all, &layers, ex_pair, &paint_pos, &is_menu_modal_in);
+        let outer_wheel_blocked = query::modal::outer_blocked_excluding_with_ctx(&ctx, &all, &layers, ex_pair, &paint_pos, &query::is_wheel_through_modal_in);
         let exempt_surface_nodes = ex_pair.map_or_else(Vec::new, |(_, ex_members)| {
             let mut out: Vec<usize> = ex_members.iter().copied().filter(|&j| is_modal_exempt_surface(tree.node(j))).collect();
             rune_core::sort::sort_usize(&mut out);
@@ -749,6 +738,7 @@ impl ModalScope {
             layers,
             members: members.into_boxed_slice(),
             outer_non_menu_blocked,
+            outer_wheel_blocked,
             has_window_modal,
             exempt: exempt.map(|(m, _)| m.into_boxed_slice()),
             exempt_surface_nodes,

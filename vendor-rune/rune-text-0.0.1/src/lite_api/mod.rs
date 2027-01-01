@@ -107,8 +107,8 @@ mod dir {
 pub mod segmenter {
     pub use rune_text_types::segmenter::{
         GraphemeIndices, Graphemes, WORD_WINDOW_HALF, WordBoundIndices, ceil_grapheme_boundary,
-        floor_grapheme_boundary, grapheme_indices, graphemes, is_word_segment,
-        next_grapheme_boundary, non_complex_word_starts, prev_grapheme_boundary,
+        first_segment_is_word, floor_grapheme_boundary, grapheme_indices, graphemes,
+        is_word_segment, next_grapheme_boundary, non_complex_word_starts, prev_grapheme_boundary,
         split_word_bound_indices, word_ends, word_starts_for_lengths, word_window, words,
     };
 
@@ -146,12 +146,14 @@ pub use cursor::{
     visual_step,
 };
 pub use deco::{
-    Deco, DecoPattern, PaintedDeco, PaintedDecoKind, PillIcon, SPAN_RADIUS, band_glyphs_exceed,
-    bare_icons, bare_icons_in_lines, certified_run_x_limits, custom_fragment_byte_range, line_end,
-    line_fragment_byte_range, ltr_units, mono_center_shift_px, pill_chip_boxes, pill_chips,
-    pill_chips_with_images, pill_chips_with_images_in_lines, snap_custom_range,
-    snap_range_to_clusters, span_box_decorations, span_box_decorations_in_lines, underline_edges,
-    underline_edges_with_end, wrapped_edge_pads,
+    Deco, DecoPattern, PaintedDeco, PaintedDecoKind, PillIcon, SPAN_RADIUS, UnderlineBounds,
+    auto_underline_offset, auto_underline_thickness, band_glyphs_exceed, bare_icons,
+    bare_icons_in_lines, certified_run_x_limits, custom_fragment_byte_range,
+    for_each_skip_ink_segment, line_end, line_fragment_byte_range, ltr_units, mono_center_shift_px,
+    pill_chip_boxes, pill_chips, pill_chips_with_images, pill_chips_with_images_in_lines,
+    snap_custom_range, snap_range_to_clusters, span_box_decorations, span_box_decorations_in_lines,
+    underline_bounds, underline_edges, underline_edges_with_end, underline_metrics,
+    wrapped_edge_pads,
 };
 pub use dir::{
     Direction, Flow, TextDir, collapse_whitespace, collapse_whitespace_owned, first_strong_char,
@@ -163,7 +165,8 @@ pub use dynicon::{
 };
 pub use engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
-    InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign,
+    InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign, set_unicode_line_breaks,
+    unicode_line_breaks,
 };
 pub use flow::{Piece, Pieces, RangeBoundsCache, RangeEdgeBounds, TextFlow};
 pub use fontdb::blob::FontBlob;
@@ -172,7 +175,7 @@ pub use fontdb::woff2::{
     MAX_WOFF2_DECOMPRESSED_BYTES, Woff2Error, decode_woff2, decode_woff2_with_limit, is_woff2,
 };
 pub use fonts::face_weights::{self, FaceWeights, set_face_weights};
-pub use fonts::full_faces::{self, add_font, add_static_font};
+pub use fonts::full_faces::{self, add_font, add_font_with, add_static_font, add_static_font_with};
 pub use fonts::on_demand::{
     self, LazyFont, register_lazy_font, register_lazy_font_for, register_lazy_font_with,
 };
@@ -181,22 +184,26 @@ pub use fonts::system_fonts::{
     set_system_fonts, system_fonts_enabled,
 };
 pub use fonts::{
-    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, ThreadLanguageGuard, build_family_feature_map,
-    build_script_map, choose_all_family_features, choose_emoji_family, choose_families,
-    choose_family_feature_list, choose_family_features, choose_script_fallback,
-    choose_script_fallbacks, clear_family_features, clear_script_fonts, compare_names,
-    is_keyboard_symbol, is_pictographic, normalize_emoji_family, normalize_family_feature_key,
-    normalize_feature_list, parse_script_families, register_lazy_pua_fonts, resolved_family_of,
-    set_all_family_features, set_family_features, set_language, set_script_fonts,
+    FamilyFeatureMap, FamilySizeAdjustMap, FontFace, ScriptFallbackMap, ScriptTag,
+    TextEmojiFallback, ThreadLanguageGuard, build_family_feature_map, build_script_map,
+    choose_all_family_features, choose_all_family_size_adjust, choose_emoji_family,
+    choose_families, choose_family_feature_list, choose_family_features, choose_family_size_adjust,
+    choose_script_fallback, choose_script_fallbacks, clear_family_features,
+    clear_family_size_adjust, clear_script_fonts, compare_names, is_keyboard_symbol,
+    is_pictographic, normalize_emoji_family, normalize_family_feature_key,
+    normalize_family_size_adjust, normalize_feature_list, parse_script_families,
+    register_lazy_pua_fonts, resolved_family_of, set_all_family_features, set_family_features,
+    set_family_size_adjust, set_language, set_script_fonts,
 };
 pub use hash::{
     HangingIndent, LineLayout, Source as CaseSource, TextCase, byte_ordered, directed, elide_key,
     last_line_fill, layout_height, layout_height_with_mode, mix_element_features,
     mix_family_features, mix_inline_boxes, mix_language, mix_line_height_mode, mix_line_layouts,
     mix_line_widgets, mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles,
+    mix_font_extras, mix_text_box_trim, mix_word_break, mix_wrap_trailing_spaces,
     pretty_wrap, set_pretty_wrap, shape_key, shape_key_certified, spec_height,
     spec_height_with_mode, stream_height_lag, text_hash, text_hash_certified, text_width,
-    trim_line_layouts,
+    trim_line_layouts, trimmed_height_to_line,
 };
 pub use icon::{
     AnimState, AnimatedQuad, Facing, Icon, IconKind, OwnedIconCoverage, PlaybackInput,
@@ -206,15 +213,17 @@ pub use icon::{
 };
 pub use layout::{
     CachedElision, ColumnLayout, ColumnPolicy, ColumnSlice, DEFAULT_MONO_TAB_COLUMNS, Keep,
-    LayoutId, RichLayoutOptions, Run, RunLayout, TabularGlyphs, TextColumns, TextInput,
+    FontSynthesis, FontWidth, LayoutId, RichLayoutOptions, Run, RunLayout, TabularGlyphs, TextBoxEdge, TextBoxOver,
+    TextBoxTrim, TextBoxUnder, TextColumns, TextInput, TextWrap, WordBreak,
 };
 pub use locales::{GenericFamily, Language, Script, Synthesis};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use measure::line_starts;
 pub use measure::{
-    FamiliesGuard, FontsGuard, MeasuredLineMetrics, MiddleFit, MiddleTruncate,
+    FamiliesGuard, FontsGuard, MeasuredGlyph, MeasuredGlyphRun, MeasuredLayout,
+    MeasuredLineMetrics, MiddleFit, MiddleTruncate,
     MiddleTruncateOptions, TextInk, active_measurer, advance, ascii_metrics, content_widths,
-    content_widths_styled, content_widths_with, fit_middle, fit_middle_with, font_epoch, ink, lend, measure, measure_byte_x_with,
+    content_widths_styled, content_widths_with, fit_middle, fit_middle_with, font_epoch, ink, layout, layout_styled, layout_styled_no_wrap, layout_with, lend, measure, measure_byte_x_with,
     measure_byte_x_with_measurer, measure_inline, measure_inline_with, measure_line_heights_with,
     measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
     measure_lines_styled, measure_lines_with, measure_styled, measure_with, metrics_stamp,
@@ -234,9 +243,11 @@ pub use paragraphs::{
 };
 pub use positioned::{PositionedA11yChunk, PositionedA11yLines, PositionedText};
 pub use raster::{
-    ApplePipeline, FontSmoothing, GlyphEffect, SmoothingSupport, SubpixelOrder, coretext_match,
+    ApplePipeline, FontSmoothing, GlyphEffect, MaskPlacement, SmoothingInk, SmoothingSupport,
+    SubpixelOrder, TextTuning, coretext_match, smoothed_glyph,
     note_dual_source, subpixel, with_dual_source_for_test,
 };
+pub use raster::subpixel::system_font_smoothing;
 pub use rune_core::Affinity;
 pub use rune_motion::{AnimLoop, AnimPlayback, AnimRate, PlaybackClock, PlaybackSample};
 #[doc(hidden)]

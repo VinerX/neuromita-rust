@@ -486,22 +486,22 @@ alias BufAlias = Buffer;
 @group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
 
 fn short(long: f32) -> f32 {
-    let auto = long + 1.0;
-    let this = auto * 2.0;
-    return this;
+    let signed = long + 1.0;
+    let char = signed * 2.0;
+    return char;
 }
 
 @compute @workgroup_size(1)
 fn cs_main() {
     let private = Buffer(1.0, 4u, vec2<f32>(2.0, 3.0));
-    let template = BufAlias();
-    let typename = BufAlias(5.0, 6u, vec2<f32>(7.0, 8.0));
+    let dword = BufAlias();
+    let technique = BufAlias(5.0, 6u, vec2<f32>(7.0, 8.0));
     let loaded = s_buf;
     let q = loaded.int / 2u;
     let f = f32(1);
     let sf = float(2.0);
     let mv = u_mat.m * vec2<f32>(1.0, 0.0);
-    out_buf[0u] = short(private.float + template.float + typename.float + u_buf.float)
+    out_buf[0u] = short(private.float + dword.float + technique.float + u_buf.float)
         + f32(q)
         + f
         + sf.x
@@ -521,8 +521,8 @@ fn cs_main() {
         "_r_Buffer _rune_load_ro_Buffer(ByteAddressBuffer _b, uint _off)",
         "float _r_short(float _r_long)",
         "const _r_Buffer _r_private = _ctor__r_Buffer(1.0, 4u, float2(2.0, 3.0));",
-        "const _r_Buffer _r_template = ((_r_Buffer)0);",
-        "const _r_Buffer _r_typename = _ctor__r_Buffer(5.0, 6u, float2(7.0, 8.0));",
+        "const _r_Buffer _r_dword = ((_r_Buffer)0);",
+        "const _r_Buffer _r_technique = _ctor__r_Buffer(5.0, 6u, float2(7.0, 8.0));",
         "_rune_div_uint(loaded._r_int, 2u)",
         "const float f = ((float)(1));",
         "const _r_float sf = _ctor__r_float(2.0);",
@@ -865,4 +865,41 @@ fn set_f(p: ptr<storage, f32, read_write>) { *p = 3.0; }
     let hlsl = compile_to_hlsl(ok_src, &HlslOptions::default())
         .expect("allow non-atomic sibling field inout and direct atomic let alias");
     verify_hlsl_with_fxc("storage_ptr_mixed_atomic_sibling", &hlsl.source, &hlsl.entry_points);
+}
+
+#[test]
+fn storage_ptr_inout_struct_dag_memoizes_atomic_and_mat_walks() {
+    use std::fmt::Write as _;
+
+    fn dag_shader(leaf_fields: &str, levels: usize) -> String {
+        let mut src = format!("struct S0 {{ {leaf_fields} }};\n");
+        for i in 1..=levels {
+            let prev = i - 1;
+            writeln!(src, "struct S{i} {{ a: S{prev}, b: S{prev}, }};").ok();
+        }
+        writeln!(src, "@group(0) @binding(0) var<storage, read_write> buf: S{levels};").ok();
+        writeln!(src, "fn touch(p: ptr<storage, S{levels}, read_write>) {{}}").ok();
+        writeln!(src, "@compute @workgroup_size(1) fn cs_main() {{ touch(&buf); touch(&buf); }}").ok();
+        src
+    }
+
+    // 28-level binary struct DAG (2^28 * 8 B = 2 GiB < u32::MAX, depth 28 <= 64).
+    let plain = compile_to_hlsl(&dag_shader("a: u32, b: u32,", 28), &HlslOptions::default())
+        .expect("compile non-atomic struct DAG inout call");
+    assert!(plain.source.contains("_rune_load_rw_S28(buf, 0u)"), "HLSL:\n{}", plain.source);
+    assert!(plain.source.contains("_rune_store_S28(buf, 0u, _inout_0)"), "HLSL:\n{}", plain.source);
+
+    // Same DAG with a leaf atomic must still be rejected without exponential traversal.
+    let err = compile_to_hlsl(&dag_shader("a: u32, b: atomic<u32>,", 28), &HlslOptions::default())
+        .expect_err("reject atomic leaf in struct DAG inout call");
+    assert!(
+        err.to_string().contains("HLSL inout pointer copy-in/copy-out does not support atomic pointees"),
+        "unexpected error: {err}"
+    );
+
+    // 27-level binary struct DAG with a leaf mat2x2 (2^27 * 16 B = 2 GiB < u32::MAX) must still
+    // emit the raw-storage matrix store helper without exponential traversal.
+    let mat = compile_to_hlsl(&dag_shader("m: mat2x2<f32>,", 27), &HlslOptions::default())
+        .expect("compile mat2x2 struct DAG inout call");
+    assert!(mat.source.contains("void _rune_store_mat2x2("), "HLSL:\n{}", mat.source);
 }

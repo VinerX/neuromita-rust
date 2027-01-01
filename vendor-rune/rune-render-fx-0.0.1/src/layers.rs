@@ -7,6 +7,7 @@ pub mod bindings;
 pub mod blur_atlas;
 pub mod cutout;
 pub mod descriptor;
+pub mod difference;
 pub mod drop_shadow;
 pub mod encode;
 pub mod filter;
@@ -58,6 +59,7 @@ pub struct Layers {
     pub blend_pipelines: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     pub affine: Option<affine::AffinePipelines>,
     pub filtered_affine: Option<filter::FilteredAffinePipelines>,
+    pub difference: Option<difference::DifferencePipelines>,
     pub mip_sampler: Option<rune_gpu::Sampler>,
     pub mipmap_gen: Option<std::sync::Mutex<rune_gpu::MipmapGenerator>>,
     pub mask: Option<mask::MaskPipelines>,
@@ -66,6 +68,7 @@ pub struct Layers {
     pub motion_blur: Option<motion_blur::MotionBlurPipelines>,
     pub scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
     pub drop_shadow: drop_shadow::DropShadowState,
+    pub render_effect: Option<Box<crate::render_effect::LayerRenderEffectState>>,
     pub blur: Option<layer_blur::Pipeline>,
     /// Shared blur intermediate textures reused sequentially across all blurred layers in a frame.
     pub blur_pool: layer_blur::ScratchPool,
@@ -80,6 +83,8 @@ pub struct Layers {
     pub has_invalidated_image_cache: bool,
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
+    /// Visible vertical rows of the frame's first in-place standalone `El::shader` layer.
+    pub(in crate::layers) shader_seen: Option<encode::shader_in_place::ShaderSeen>,
     /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
     pub(crate) layers_cpu_gauge: procwatch::Lease,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
@@ -97,6 +102,9 @@ pub struct Layers {
     /// Test-only: how many times `prepare_layers` scanned only cached top-level layer scopes.
     #[cfg(any(test, feature = "test-hooks"))]
     pub scoped_scans: u64,
+    /// Test-only: how many plain layer composites used `PINNED_SLOT_LAYER_OPAQUE` (`blend: None`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub opaque_composites: std::sync::atomic::AtomicU64,
 }
 
 /// Typed downcast helpers on the raw [`crate::layers_core::LayersCore::fx`] slot so FX code can
@@ -203,11 +211,13 @@ impl Layers {
     pub(crate) fn drop_effect_shader_modules_impl(&mut self) {
         if let Some(a) = &mut self.affine { a.drop_shader_module(); }
         if let Some(f) = &mut self.filtered_affine { f.drop_shader_module(); }
+        if let Some(d) = &mut self.difference { d.drop_shader_module(); }
         if let Some(m) = &mut self.mask { m.drop_shader_module(); }
         if let Some(c) = &mut self.cutout { c.drop_shader_module(); }
         if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
         if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
         if let Some(ds) = &mut self.drop_shadow.pipelines { ds.drop_shader_modules(); }
+        if let Some(re) = &mut self.render_effect { re.drop_shader_module(); }
         if let Some(ba) = &mut self.blur_atlas.pipelines { ba.drop_shader_modules(); }
     }
 
@@ -234,7 +244,7 @@ impl Layers {
     /// bounds cover (`Renderer::redraws_in_place`).
     pub fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
-            Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
+            Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::InlineErase | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
             Some(Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. }) => false,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
                 l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none() && l.drop_shadow.is_none()
@@ -260,7 +270,7 @@ impl Layers {
     pub fn has_active_render_blur(&self) -> bool {
         self.blur_atlas.has_active_scratch_blur()
             || self.plan.iter().enumerate().any(|(i, l)| {
-                l.blur > 0.0
+                (l.blur > 0.0 || l.render_effect.is_some())
                     && matches!(self.planner.dispositions.get(i), Some(Disposition::Render { .. }))
                     && self.targets.get(i).is_some_and(Option::is_some)
             })
@@ -275,6 +285,9 @@ impl Layers {
             }
         }
         self.blur_atlas.clear_pool_bindings();
+        if let Some(re) = self.render_effect.as_mut() {
+            re.clear_prepared();
+        }
     }
 
     /// Clears any cached `ScratchPool` bind groups whose generation no longer matches
@@ -287,6 +300,9 @@ impl Layers {
             }
         }
         self.blur_atlas.clear_stale_pool_bindings(pool);
+        if let Some(re) = self.render_effect.as_mut() {
+            re.clear_prepared();
+        }
     }
 
     /// Drops shared blur scratch textures and clears every target's cached blur pool bind groups
@@ -363,6 +379,7 @@ impl Layers {
         self.blend_pipelines.clear();
         self.affine = None;
         self.filtered_affine = None;
+        self.difference = None;
     }
 
     #[cfg(feature = "media")]
@@ -493,6 +510,7 @@ impl Default for Layers {
             blend_pipelines: Vec::new(),
             affine: None,
             filtered_affine: None,
+            difference: None,
             mip_sampler: None,
             mipmap_gen: None,
             mask: None,
@@ -501,6 +519,7 @@ impl Default for Layers {
             motion_blur: None,
             scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState::default(),
             drop_shadow: drop_shadow::DropShadowState::default(),
+            render_effect: None,
             blur: None,
             blur_pool: layer_blur::ScratchPool::default(),
             blur_atlas: blur_atlas::BlurAtlasState::default(),
@@ -510,6 +529,7 @@ impl Default for Layers {
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             has_invalidated_image_cache: false,
             plan_guard: None,
+            shader_seen: None,
             layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             peak: 0,
@@ -521,6 +541,8 @@ impl Default for Layers {
             prepares: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             scoped_scans: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            opaque_composites: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }

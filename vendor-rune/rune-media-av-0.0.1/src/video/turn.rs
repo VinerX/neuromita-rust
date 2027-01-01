@@ -31,6 +31,14 @@ pub(super) trait Port {
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
     fn set_output_device(&mut self, uid: Option<&str>);
+    /// Syncs native gapless looping (such as `AVPlayerLooper`) with the handle's `looping` flag.
+    fn set_looping(&mut self, _looping: bool) {}
+    /// Discovers audio tracks once ready and applies any pending audio-track selection.
+    fn sync_audio_tracks(&mut self, _c: &mut Control) {}
+    /// Whether the backend currently loops natively without needing `Effect::Restart`.
+    fn native_looping(&self) -> bool { false }
+    /// Returns `true` once when a native loop wrapped back to the start since the last turn.
+    fn take_loop_wrap(&mut self) -> bool { false }
     fn seek_to(&mut self, at: f64, exact: bool);
     /// Starts a zero-tolerance seek to the presented frame's exact native timestamp before
     /// stepping by `frames`, delivering `Event::SnapDone { attempt, finished }` when done.
@@ -48,6 +56,13 @@ pub(super) trait Port {
     fn current(&self) -> f64;
     /// Whether the player has stopped at the end of its item. Asked only of one told to run.
     fn stopped(&mut self) -> bool;
+    /// Whether a non-local seek is still waiting on its completion handler or target bytes and
+    /// must not expire at `SEEK_PATIENCE`.
+    fn hold_seek(&self) -> bool { false }
+    /// Whether the native player is currently loading or waiting for buffered media to play.
+    fn buffering(&self) -> bool { false }
+    /// Whether `at` lies outside every non-empty picture segment of the ready video track.
+    fn in_picture_gap(&self, _at: f64) -> bool { false }
 }
 
 /// How a turn ended.
@@ -109,9 +124,23 @@ fn send(c: &mut Control, port: &mut impl Port, event: Event) {
     carry(c, port, effects);
 }
 
+/// Mirrors the native player's buffering state into `Control`, bumping `generation` on a change
+/// so `set_waker` and views drawing the clip wake while `state()` stays `Playing`.
+pub(super) fn sync_buffering(c: &mut Control, port: &impl Port) {
+    let next = c.playing() && !c.failed() && !c.ended() && port.buffering();
+    if c.buffering != next {
+        c.buffering = next;
+        c.generation = c.generation.wrapping_add(1);
+    }
+}
+
 /// Bring the player in line with the handle.
 pub(super) fn reconcile(c: &mut Control, port: &mut impl Port, now: Instant) {
     if port.alive() {
+        if c.stage.ready() {
+            port.set_looping(c.looping && !c.live_stream);
+            port.sync_audio_tracks(c);
+        }
         send(c, port, Event::Reconcile { now });
     }
 }
@@ -133,6 +162,20 @@ fn take_poster(c: &mut Control, port: &mut impl Port) {
 fn follow(c: &mut Control, port: &mut impl Port, frame_time: Option<f64>, now: Instant) {
     let current = port.current();
     let stopped = c.stage.running() && port.stopped();
+    if port.take_loop_wrap() {
+        // A loop is news for anything showing play counts or progress from zero.
+        c.generation += 1;
+    }
+    let current = if c.looping && !stopped && port.native_looping() {
+        // Keep `current` below `phases::follow`'s `duration - 1e-3` end threshold while the native
+        // looper owns the seam so a pull in the final millisecond does not emit a pause-and-seek
+        // `Effect::Restart`.
+        c.duration
+            .filter(|d| d.is_finite() && *d > 2e-3)
+            .map_or(current, |d| current.min(d - 2e-3))
+    } else {
+        current
+    };
     send(c, port, Event::Follow { current, stopped, frame_time, now });
 }
 
@@ -171,7 +214,11 @@ pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn 
                     Ok(Some(shown)) => {
                         step(c, Event::Framed { shown });
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if c.presented.is_none() && port.in_picture_gap(item_time) {
+                            send(c, port, Event::PictureGap { at: item_time });
+                        }
+                    }
                     Err(e) => {
                         c.fail(e);
                         send(c, port, Event::Release);
@@ -182,9 +229,16 @@ pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn 
             }
         }
         (Kind::Video, false) => {}
-        (Kind::Audio, false) => return Turn::Loading,
+        (Kind::Audio, false) => {
+            sync_buffering(c, port);
+            return Turn::Loading;
+        }
         (Kind::Audio, true) => follow(c, port, None, now),
     }
+    if c.is_seeking_stage() && port.hold_seek() {
+        step(c, Event::HoldSeek { now });
+    }
     step(c, Event::Finish { now });
+    sync_buffering(c, port);
     Turn::Finished
 }

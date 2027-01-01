@@ -21,7 +21,7 @@ use super::objects::{
     MTLCounterSet, MTLFunction, MTLLibrary, MTLRenderPipelineDescriptor, MTLResource, MTLTexture,
     MTLTextureDescriptor, MetalResult, finish_bool_err,
 };
-use super::types::MTLRegion;
+use super::types::{MTLRegion, MTLResourceID};
 
 impl MTLResource {
     /// Returns the resource storage mode.
@@ -62,10 +62,16 @@ impl MTLBuffer {
     }
 
     /// Notifies Metal that the CPU modified `range` of a managed buffer (macOS only).
+    ///
+    /// # Safety
+    ///
+    /// `self` must use [`MTLStorageMode::Managed`], and
+    /// `range.location + range.length` must not overflow and must be
+    /// `<= self.length()`.
     #[cfg(target_os = "macos")]
     #[inline]
-    pub fn did_modify_range(&self, range: NSRange) {
-        // SAFETY: `self` is a valid managed `MTLBuffer`.
+    pub unsafe fn did_modify_range(&self, range: NSRange) {
+        // SAFETY: Caller guarantees `self` has `MTLStorageMode::Managed` and `range` is in bounds.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), didModifyRange: range];
         }
@@ -73,6 +79,13 @@ impl MTLBuffer {
 }
 
 impl MTLTexture {
+    /// Returns the GPU resource ID for encoding into a Metal 3 argument buffer (`gpuResourceID`).
+    #[inline]
+    pub fn gpu_resource_id(&self) -> MTLResourceID {
+        // SAFETY: `self` is a valid `MTLTexture` on a Metal 3 (macOS 13+ / iOS 16+) device.
+        unsafe { msg_send![self.as_objc_ptr(), gpuResourceID] }
+    }
+
     /// Returns the texture type.
     #[inline]
     pub fn texture_type(&self) -> MTLTextureType {
@@ -210,6 +223,9 @@ impl MTLTexture {
         levels: NSRange,
         slices: NSRange,
     ) -> Option<Retained<MTLTexture>> {
+        if pixel_format == MTLPixelFormat::Invalid {
+            return None;
+        }
         // SAFETY: Caller guarantees view compatibility and ranges; returns `+1` or null.
         let raw: *mut MTLTexture = unsafe {
             msg_send![
@@ -233,6 +249,13 @@ impl MTLTextureDescriptor {
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setTextureType: texture_type];
         }
+    }
+
+    /// Returns `pixelFormat`.
+    #[inline]
+    pub fn pixel_format(&self) -> MTLPixelFormat {
+        // SAFETY: `self` is a valid `MTLTextureDescriptor`.
+        unsafe { msg_send![self.as_objc_ptr(), pixelFormat] }
     }
 
     /// Sets `pixelFormat`.
@@ -526,13 +549,13 @@ impl MTLCounterSampleBufferDescriptor {
 }
 
 impl MTLCounterSampleBuffer {
-    /// Returns the retained sample buffer label.
+    /// Returns the retained sample buffer label, if set.
     #[inline]
-    pub fn label(&self) -> NSString {
+    pub fn label(&self) -> Option<NSString> {
         // SAFETY: `self` is a valid `MTLCounterSampleBuffer`.
         let raw: *const AnyObject = unsafe { msg_send![self.as_objc_ptr(), label] };
-        // SAFETY: Retains the non-null toll-free bridged `NSString *`.
-        unsafe { NSString::retain_ptr(raw) }.expect("MTLCounterSampleBuffer.label returned NULL")
+        // SAFETY: Retains the toll-free bridged `NSString *` if non-null.
+        unsafe { NSString::retain_ptr(raw) }
     }
 
     /// Returns the number of samples held by this buffer.

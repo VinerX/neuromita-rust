@@ -60,27 +60,25 @@ rune_core::tls::thread_local! {
     found
 }
 
-fn scan_portal_flags_into(el: &El, found: &mut (bool, bool)) {
-    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
-        if !p.portals.is_empty() {
-            found.0 = true;
+fn scan_portal_flags_into(root: &El, found: &mut (bool, bool)) {
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
+            if !p.portals.is_empty() {
+                found.0 = true;
+            }
+            if p.overlay_target.is_some() {
+                found.1 = true;
+            }
         }
-        if p.overlay_target.is_some() {
-            found.1 = true;
+        if let Some(m) = el.memo_children() {
+            found.0 |= m.has_portal;
+            found.1 |= m.has_overlay_target;
         }
-    }
-    if let Some(m) = el.memo_children() {
-        found.0 |= m.has_portal;
-        found.1 |= m.has_overlay_target;
-    }
-    if found.0 && found.1 {
-        return;
-    }
-    for child in &el.children {
-        scan_portal_flags_into(child, found);
         if found.0 && found.1 {
             return;
         }
+        stack.extend(el.children.iter().rev());
     }
 }
 
@@ -242,6 +240,11 @@ impl PortalFlags {
     pub const OWNER_INSTANT_CHANGES: u16 = 1 << 7;
     #[doc(hidden)] pub const OWNER_INSTANT_ENTRANCES: u16 = 1 << 8;
     pub const OWNER_LANG_SET: u16 = 1 << 9;
+    #[doc(hidden)] pub const OWNER_FONT_SYNTH_SET: u16 = 1 << 10;
+    #[doc(hidden)] pub const OWNER_NO_SYNTH_WEIGHT: u16 = 1 << 11;
+    #[doc(hidden)] pub const OWNER_NO_SYNTH_STYLE: u16 = 1 << 12;
+    #[doc(hidden)] pub const OWNER_CALIBRATE_BASELINE_SET: u16 = 1 << 13;
+    #[doc(hidden)] pub const OWNER_CALIBRATE_BASELINE: u16 = 1 << 14;
 
     #[inline]
     #[doc(hidden)] pub const fn from_bits(bits: u16) -> Self {
@@ -330,6 +333,27 @@ impl PortalMeta {
     #[inline]
     #[doc(hidden)] pub const fn owner_lang_set(&self) -> bool {
         self.flags.has(PortalFlags::OWNER_LANG_SET)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn owner_font_synthesis(&self) -> Option<crate::text::FontSynthesis> {
+        if self.flags.has(PortalFlags::OWNER_FONT_SYNTH_SET) {
+            Some(crate::text::FontSynthesis::new(
+                !self.flags.has(PortalFlags::OWNER_NO_SYNTH_WEIGHT),
+                !self.flags.has(PortalFlags::OWNER_NO_SYNTH_STYLE),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn owner_calibrate_baseline(&self) -> Option<bool> {
+        if self.flags.has(PortalFlags::OWNER_CALIBRATE_BASELINE_SET) {
+            Some(self.flags.has(PortalFlags::OWNER_CALIBRATE_BASELINE))
+        } else {
+            None
+        }
     }
 }
 

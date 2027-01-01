@@ -5,7 +5,8 @@
 use rune::{El, Tx};
 use rune_headless::node_graph::{
     ArrowKeys, ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GridStyle,
-    HeadlessNodeGraph, NodeGraphChange, NodeGraphLook, NodeGraphState, NodeRenderCtx,
+    HeadlessNodeGraph, MarqueeAction, NodeGraphChange, NodeGraphLabel, NodeGraphLabelsFn,
+    NodeGraphLook, NodeGraphState, NodeRenderCtx,
     PortRenderCtx, PortShape, PortSpec, PortStyle,
 };
 
@@ -72,6 +73,19 @@ impl<S: 'static> NodeGraph<S> {
     /// Accessible name for the node graph canvas region.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.inner = self.inner.label(label);
+        self
+    }
+
+    /// Overrides built-in accessible labels, descriptions, and live-region announcements
+    /// (`None` or blank falls back to English).
+    pub fn labels(mut self, f: impl Fn(NodeGraphLabel<'_>) -> Option<String> + 'static) -> Self {
+        self.inner = self.inner.labels(f);
+        self
+    }
+
+    /// Installs a pre-wrapped optional label-override closure.
+    pub fn labels_rc(mut self, labels: Option<NodeGraphLabelsFn>) -> Self {
+        self.inner = self.inner.labels_rc(labels);
         self
     }
 
@@ -165,6 +179,14 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Controls whether connection port handles are displayed (default `true`). When `false`,
+    /// port elements are omitted and edge marker endpoints trim with radius `0.0` so edges meet
+    /// node borders flush.
+    pub fn show_ports(mut self, show: bool) -> Self {
+        self.inner = self.inner.show_ports(show);
+        self
+    }
+
     /// Controls whether midpoint edge label pills are displayed (default `true`).
     pub fn show_edge_labels(mut self, show: bool) -> Self {
         self.inner = self.inner.show_edge_labels(show);
@@ -181,6 +203,13 @@ impl<S: 'static> NodeGraph<S> {
     /// [`NodeGraphState::wheel_mode`], which defaults to [`WheelMode::Pan`]).
     pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
         self.inner = self.inner.wheel_mode(mode);
+        self
+    }
+
+    /// Sets whether a `Shift`+drag marquee selects nodes ([`MarqueeAction::Select`], default) or
+    /// zooms into the dragged rectangle ([`MarqueeAction::Zoom`]).
+    pub fn marquee_action(mut self, action: MarqueeAction) -> Self {
+        self.inner = self.inner.marquee_action(action);
         self
     }
 

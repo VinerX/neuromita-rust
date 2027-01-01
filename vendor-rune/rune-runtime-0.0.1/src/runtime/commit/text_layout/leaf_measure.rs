@@ -27,7 +27,9 @@ use super::*;
     mask_input.text_indent = 0.0;
     mask_input.hanging_indent = crate::text::HangingIndent::None;
     mask_input.wrap_anywhere = false;
+    mask_input.wrap_trailing_spaces = false;
     mask_input.pretty = false;
+    mask_input.balance = false;
     mask_input.total_fit = false;
     mask_input.redacted = true;
     mask_input.masked_display = false;
@@ -390,8 +392,8 @@ fn compute_layout_inner(
                 && nodes[i].elided.is_none()
                 && nodes[i].text_epoch() == epoch_before
             {
-                let can_reuse = if spec.cold.live.is_some() {
-                    !spec.cold.live_reflow
+                let can_reuse = if spec.cold.live.is_some() && !spec.cold.live_reflow {
+                    true
                 } else {
                     !is_input
                         && !node_secure
@@ -400,7 +402,7 @@ fn compute_layout_inner(
                 };
                 if can_reuse {
                     nodes[i].text_layout().filter(|l| {
-                        spec.cold.live.is_some()
+                        (spec.cold.live.is_some() && !spec.cold.live_reflow)
                             || match l {
                                 TextLayout::Single(_) => true,
                                 TextLayout::Custom(_) => text.has_measurer() && spec.spans.is_empty(),
@@ -562,11 +564,28 @@ fn compute_layout_inner(
                     AvailableSpace::MinContent => Some(0.0),
                     AvailableSpace::MaxContent => None,
                 };
+                // Placement inspects the clamped, elided text, so measure against its last shown
+                // line rather than the uncut layout's last line.
+                let cut = match (l, w) {
+                    (TextFlow::Single(_), Some(w)) if clamped_wrap && !is_masked_secure && live_ph.is_none() => {
+                        let live = spec.cold.live.is_some()
+                            && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some());
+                        let (cut, elided) = layout_clamped_final(
+                            text, spec, spec.content_str(), scale, w * scale, wrap_px, line_alignment(spec), live,
+                        );
+                        elided.map(|e| (cut, rune_core::zeroize::Zeroizing::new(e.drawn_text(spec, spec.content_str()))))
+                    }
+                    _ => None,
+                };
+                let (tl, content) = match &cut {
+                    Some((cut, drawn)) => (TextFlow::Single(cut), drawn.as_str()),
+                    None => (l, spec.display_str(nodes[i].input.as_deref())),
+                };
                 let tp = inline::trailing_layout(
-                    l,
+                    tl,
                     spec,
                     nodes[i].flow(),
-                    Some(spec.display_str(nodes[i].input.as_deref())),
+                    Some(content),
                     trailing.gap,
                     child_w,
                     child_h,
@@ -693,7 +712,9 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
     pl_input.text_indent = 0.0;
     pl_input.hanging_indent = crate::text::HangingIndent::None;
     pl_input.wrap_anywhere = false;
+    pl_input.wrap_trailing_spaces = false;
     pl_input.pretty = false;
+    pl_input.balance = false;
     pl_input.total_fit = false;
     pl_input.redacted = true;
     pl_input.masked_display = false;
@@ -911,10 +932,10 @@ mod tests {
 
         // 1. Plain Start-aligned wrapped text skips `lay_out_text` and keeps 1 cached layout across probes.
         fn start_view(_: &(), _: &mut Cx<()>) -> El {
-            el().w(240.0)
+            col().child(el().w(240.0)
                 .grid_columns(&[GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)), GridTrack::fixed(40.0)])
                 .child(text(PARA).key("wrap").font(TextStyle::new(14.0, 400.0)).wrap())
-                .child(el().h(20.0))
+                .child(el().h(20.0)))
         }
         let _ = take_lay_out_text_calls();
         let mut rt = Runtime::with_text((), start_view, (300.0, 200.0), Env::new(true, 1.0), make_ts());

@@ -31,12 +31,16 @@ use crate::{FileHandle, Tx};
     /// target accepts (or claims to reject) them; otherwise an `El::on_drop_text` target takes
     /// the drag as text.
     PathsAndText(Rc<[PathBuf]>),
+    /// External MIME-offer drag (`El::on_drop_offer`); advertised MIME types are known on hover
+    /// and payload bytes are read only after drop via `Tx::read_drop_format`.
+    Offer(Rc<[String]>),
 }
 
 impl DragPayload {
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         match self {
             Self::Paths(paths) => paths.is_empty(),
+            Self::Offer(mimes) => mimes.is_empty(),
             Self::OpaqueHandles | Self::Text | Self::PathsAndText(_) => false,
         }
     }
@@ -45,14 +49,21 @@ impl DragPayload {
         match self {
             Self::Paths(paths) | Self::PathsAndText(paths) => !paths.is_empty(),
             Self::OpaqueHandles => true,
-            Self::Text => false,
+            Self::Text | Self::Offer(_) => false,
         }
     }
 
     #[doc(hidden)] pub fn paths_slice(&self) -> &[PathBuf] {
         match self {
             Self::Paths(paths) | Self::PathsAndText(paths) => paths,
-            Self::OpaqueHandles | Self::Text => &[],
+            Self::OpaqueHandles | Self::Text | Self::Offer(_) => &[],
+        }
+    }
+
+    #[doc(hidden)] pub fn mimes_slice(&self) -> &[String] {
+        match self {
+            Self::Offer(mimes) => mimes,
+            Self::Paths(_) | Self::OpaqueHandles | Self::Text | Self::PathsAndText(_) => &[],
         }
     }
 
@@ -60,12 +71,12 @@ impl DragPayload {
         match self {
             Self::Paths(paths) => Some(paths.clone()),
             Self::PathsAndText(paths) if !paths.is_empty() => Some(paths.clone()),
-            Self::OpaqueHandles | Self::Text | Self::PathsAndText(_) => None,
+            Self::OpaqueHandles | Self::Text | Self::PathsAndText(_) | Self::Offer(_) => None,
         }
     }
 
     #[doc(hidden)] pub fn is_opaque(&self) -> bool {
-        matches!(self, Self::OpaqueHandles | Self::Text)
+        matches!(self, Self::OpaqueHandles | Self::Text | Self::Offer(_))
     }
 }
 
@@ -110,12 +121,7 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let prev = self.pointer.file_drag.over.take();
-        let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
-        let prev_override = prev.and_then(|o| {
-            let aim = o.aimed.flatten()?;
-            o.tx_op_override.map(|op| (aim.0, op))
-        });
+        let (id, prev_override) = self.take_over_for_drop();
         self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
             content: DropContent::Handles(handles.into()),
@@ -177,6 +183,7 @@ impl RuntimeCore {
         if let Some(old_ask) = self.pointer.file_drag.pending_ask_id.take() {
             self.pointer.file_drag.pending_drop_finishes.push((old_ask, None));
         }
+        self.cancel_open_drop_offer();
     }
 
     /// Updates modifier keys on an active hovering file drag (used on Wayland when
@@ -192,21 +199,25 @@ impl RuntimeCore {
 
     /// Latches `Tx::finish_drop(id, operation)` requests against any pending `Ask` drop.
     #[doc(hidden)] pub fn latch_drop_finishes(&mut self, tx: &mut Tx) {
+        self.latch_drop_read_ops(tx);
         let finishes = tx.take_cold(|cold| &mut cold.drop_finishes);
         for (id, action) in finishes {
             if self.pointer.file_drag.pending_ask_id == Some(id) {
                 self.pointer.file_drag.pending_ask_id = None;
                 self.pointer.file_drag.pending_drop_finishes.push((id, action));
+            } else {
+                let _ = self.finish_open_drop_offer(id, action);
             }
         }
     }
 
-    /// Whether an `Ask` drop is waiting for `Tx::finish_drop` or has a resolved finish ready for
-    /// the host to forward to the OS offer.
+    /// Whether an `Ask` or MIME-offer drop is waiting for `Tx::finish_drop` or has a resolved
+    /// finish / read request ready for the host to forward to the OS offer.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_pending_drop_finish(&self) -> bool {
         self.pointer.file_drag.pending_ask_id.is_some()
             || !self.pointer.file_drag.pending_drop_finishes.is_empty()
+            || self.pointer.file_drag.offer.has_pending()
     }
 
     /// Drains resolved `Tx::finish_drop` requests for the host to forward to Wayland `wl_data_offer`.
@@ -243,7 +254,7 @@ impl RuntimeCore {
         let Some(drop) = self.tree.node(t.i).handlers.drop.as_deref() else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
             let point = self.drop_point(&self.tree.node(t.i).path, at);
-            let info = DropInfo { id, paths: &[], point, mods: meta.mods, allowed: meta.allowed };
+            let info = DropInfo { id, paths: &[], point, mods: meta.mods, allowed: meta.allowed, mimes: &[], uri_list: None };
             return f(states, &info).constrain(meta.allowed);
         }
         let accepts_drop = !t.files.is_empty() || (!t.rejected.is_empty() && drop.on_reject_handles.is_some());

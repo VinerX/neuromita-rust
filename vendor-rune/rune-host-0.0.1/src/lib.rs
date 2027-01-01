@@ -10,6 +10,12 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -74,23 +80,25 @@ pub mod render;
 pub mod text;
 #[doc(hidden)]
 pub mod watchdog;
+#[cfg(not(target_arch = "wasm32"))]
+mod watchdog_stack;
 #[doc(hidden)]
 pub mod web_image;
 pub mod window;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use input::cursor;
+pub use input::cursor;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use quit::relaunch;
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_core::cold;
+pub use rune_core::cold;
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_image::pixels;
+pub use rune_image::pixels;
 #[cfg(feature = "media")]
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -147,9 +155,9 @@ pub(crate) use rune_core::color::{
 pub(crate) use rune_core::{
     BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
     DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
+    DiagnosticSubsystem, HourCycle, InputConversionMode, InputSource, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
     Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
-    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
+    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, input_source, latest, locale, machine,
     marks, network, on_diagnostic, prefs, selector, sync, tap_diagnostics, task, theme, time, tok,
     tracked,
 };
@@ -195,21 +203,25 @@ pub(crate) use edit::{
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use el::{
-    Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, ImePurpose,
-    InputMode, OptionAsAlt, OverlayTarget, Phase, PointerEvent, PointerKind, PointerMetrics,
-    PressActivation, ShaderSpec, Tx, TxHandler,
+    Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, FocusReveal, ImePurpose,
+    InputMode, KeyScroll, OptionAsAlt, OverlayTarget, Phase, PointerEvent, PointerKind, PointerMetrics,
+    PressActivation, ScrollPhysics, ShaderSpec, SharedScrollPhysics, Tx, TxHandler,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use app::{
     App, AppHandle, AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, CloseResponse,
-    FnFrameSink, FocusExit, FrameSink, GpuFallback, GpuFallbackStage, GpuFrameRequest,
-    GpuFrameSink, IslandHandle, IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES,
+    CrashFrame, CrashKind, CrashReport, FnFrameSink, FocusExit, FrameSink, GpuFallback,
+    GpuFallbackStage, GpuFrameRequest, GpuFrameSink, IslandHandle, IslandMemory,
+    IslandMemorySharing, MAX_CRASH_REPORTS, MAX_SAVED_STATE_BYTES, PendingCrashReport,
     QuitKeyEvent, QuitKeyResponse, QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
     RuntimeMemory, SavedState, SavedStateRuntime, ServiceInput, SharedIslandMemory,
-    SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
+    StallReport, SurfaceConfigSummary, WebIsland, acknowledge_crash_report,
+    acknowledge_crash_report_in, capture_color_info, extra_args, frame_sink_fn, is_headless,
+    peek_crash_reports, peek_crash_reports_in,
     run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
-    run_with, set_app_id, try_run_windows_with, try_run_windows_with_args,
+    run_with, set_app_id, take_crash_reports, take_crash_reports_in, try_run_windows_with,
+    try_run_windows_with_args,
     try_run_windows_with_args_report, try_run_windows_with_cpu_first, try_run_windows_with_report,
     without_relaunch_drops,
 };
@@ -231,7 +243,7 @@ pub(crate) use frame::stage::{
     CompletedGpuTime, CrossBoundaryCounts, DamageFastPathSnapshot, DamageWholeReasons,
     FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
     FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
-    PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
+    PresentMarginTiming, PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
     PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
     WindowPointerEvent, WindowPointerKind, damage_area_pct,
 };
@@ -278,8 +290,8 @@ pub(crate) use input::window_event::{
 #[allow(unused_imports)]
 pub(crate) use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
-    OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
+    OutsidePress, OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, ResolvedPlacement, WaylandSurface,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -314,7 +326,7 @@ pub(crate) use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use render::{
-    BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
+    BackdropBlurBatching, BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -352,7 +364,7 @@ pub(crate) use window::{
 #[allow(unused_imports)]
 pub(crate) use windows::{
     AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
-    ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
+    OffscreenPlacement, ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions,
 };
 

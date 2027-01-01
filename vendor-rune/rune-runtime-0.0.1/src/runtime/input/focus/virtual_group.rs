@@ -132,7 +132,7 @@ impl RuntimeCore {
         if !(backward || forward || page || matches!(ev.key, Key::Home | Key::End)) {
             if let Key::Text(t) = &ev.key
                 && TYPE_SELECT_ROLES.contains(&role)
-                && !t.trim().is_empty()
+                && (!t.trim().is_empty() || (t == " " && self.kbd.type_select.is_active(self.now_clock())))
             {
                 let labels = row_labels?;
                 let matched = self.virtual_type_select(
@@ -146,6 +146,10 @@ impl RuntimeCore {
                     physical_key,
                     tx,
                 );
+                if matched.is_none() && t == " " {
+                    tx.local_only = true;
+                    return Some(FocusKeyOutcome::Local);
+                }
                 return Some(matched.map_or(FocusKeyOutcome::Ignored, outcome));
             }
             return Some(FocusKeyOutcome::Ignored);
@@ -573,7 +577,7 @@ impl RuntimeCore {
                 let target_path = self.tree.node(target).path.to_string();
                 tx.cold_mut()
                     .scroll_to
-                    .push(crate::runtime::ScrollReveal::into_view(None, target_path));
+                    .push(crate::runtime::ScrollReveal::for_focus(None, target_path));
             }
             if let Some(g) = self.live(group_path) {
                 let moved = self.tree.node(g).focus.on_group_move.is_some()
@@ -653,9 +657,10 @@ impl RuntimeCore {
                 ring: true,
             });
             self.kbd.focus_cb_dirty = false;
+            let prev_in_move = std::mem::replace(&mut self.kbd.in_virtual_focus_move, true);
             self.reveal_row_resolved(
                 app,
-                &crate::runtime::ScrollReveal::into_view(None, row_path.clone()),
+                &crate::runtime::ScrollReveal::for_focus(None, row_path.clone()),
                 true,
                 &[],
                 Some((list_path, &row_key)),
@@ -667,6 +672,7 @@ impl RuntimeCore {
             {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
+            self.kbd.in_virtual_focus_move = prev_in_move;
             sync_cb |= self.kbd.focus_cb_dirty;
             self.kbd.focus_cb_dirty = prev_cb_dirty || sync_cb;
             if self.kbd.pending_virtual_focus.is_none() {

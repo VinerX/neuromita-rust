@@ -35,11 +35,12 @@ const SRGB_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTex
     k: 12.92,
 };
 
+// CoreMedia709's 502/256 gamma, matching AVFoundation/QuickTime SDR video display.
 const BT709_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTextureTransferFunction {
-    a: 1.099,
-    b: 0.018,
-    g: 1.0 / 0.45,
-    k: 4.5,
+    a: 1.0,
+    b: 0.0,
+    g: 1.9609375,
+    k: 1.0,
 };
 
 pub(super) fn validate_transfer_for_color_space(
@@ -86,14 +87,18 @@ const fn destination_transfer_function(
     }
 }
 
-const fn external_format_for(format: Format) -> rune_gpu::ExternalTextureFormat {
+fn external_format_for(format: Format) -> Result<rune_gpu::ExternalTextureFormat, String> {
     match format {
         Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => {
-            rune_gpu::ExternalTextureFormat::Rgba
+            Ok(rune_gpu::ExternalTextureFormat::Rgba)
         }
         Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
-            rune_gpu::ExternalTextureFormat::Nv12
+            Ok(rune_gpu::ExternalTextureFormat::Nv12)
         }
+        Format::AyuvVideo | Format::AyuvFull | Format::Y410Video | Format::Y410Full => Err(format!(
+            "Format::{format:?} cannot be represented by rune_gpu::ExternalTextureFormat; \
+             import the packed 4:4:4 plane via ImportedSurface"
+        )),
     }
 }
 
@@ -109,7 +114,14 @@ fn matrix_kr_kb_f64(matrix: Matrix) -> (f64, f64) {
 /// RGB, matching `video.wgsl`, [`nv12_reference`], and [`p010_reference`].
 fn yuv_conversion_matrix(format: Format, matrix: Matrix) -> [f32; 16] {
     let (y_off, y_scale, c_off, c_scale) = match format {
-        Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => return IDENTITY_YUV,
+        Format::Bgra
+        | Format::Rgbx
+        | Format::Bgrx
+        | Format::Rgba16Float
+        | Format::AyuvVideo
+        | Format::AyuvFull
+        | Format::Y410Video
+        | Format::Y410Full => return IDENTITY_YUV,
         Format::Nv12Video => (16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0),
         Format::Nv12Full => (0.0, 1.0, 128.0 / 255.0, 1.0),
         Format::P010Video => {
@@ -251,7 +263,7 @@ pub fn external_texture_descriptor<'a>(
         label,
         width,
         height,
-        format: external_format_for(format),
+        format: external_format_for(format)?,
         yuv_conversion_matrix: yuv_conversion_matrix(format, color.matrix),
         gamut_conversion_matrix: gamut_conversion_matrix(color.gamut, options.color_space),
         src_transfer_function,

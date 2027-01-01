@@ -46,7 +46,7 @@ use super::*;
     /// `hover_border`, `hover_radius`, `hover_brightness`, `hover_group`, `hover_alone`,
     /// `hover_group_shared`, `hover_scale`, `group_scale`, `group_motion`, `press`, `press_color`,
     /// `press_fill`, `press_border`, `press_brightness`, `press_scale`, `press_scale_inset`, or
-    /// `press_offset`), in ascending node-index order.
+    /// `press_offset`), in tree pre-order.
     #[doc(hidden)] pub hover_or_press_nodes: Vec<usize>,
 }
 
@@ -212,6 +212,18 @@ impl NodeLists {
             .collect()
     }
 
+    /// Whether `n` participates in [`Self::hover_or_press_nodes`].
+    #[inline]
+    pub(crate) fn is_hover_or_press(n: &Node) -> bool {
+        let mut hit = false;
+        Self::sort_node(0, n, |k, _| {
+            if k == 15 {
+                hit = true;
+            }
+        });
+        hit
+    }
+
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
     #[inline]
     fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
@@ -244,7 +256,7 @@ impl NodeLists {
         }
         let mut put_scroll_offset = false;
         if let Some(h) = n.handlers.get() {
-            if h.on_layout.is_some() {
+            if h.on_layout.is_some() || h.rare_get().is_some_and(|r| r.on_layout_bounds.is_some()) {
                 put(1, i);
             }
             if h.on_screen_layout.is_some() {
@@ -272,7 +284,7 @@ impl NodeLists {
                 put(6, i);
                 put_scroll_offset = true;
             }
-            if h.on_scroll_offset_tx.is_some() {
+            if h.on_scroll_offset_tx.is_some() || h.on_scroll_end.is_some() || h.on_scroll_end_tx.is_some() {
                 put(14, i);
             }
             if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()

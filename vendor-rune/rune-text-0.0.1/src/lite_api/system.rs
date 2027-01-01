@@ -15,13 +15,13 @@ use rune_paint::atlas::FillDriftSource;
 use super::atlas::{Atlas, GlyphQuad};
 use super::dynicon::DynamicIconCache;
 use super::engine::BrokenParagraph;
-use super::fonts::{FamilyFeatureMap, ScriptFallbackMap, ScriptTag};
+use super::fonts::{FamilyFeatureMap, FamilySizeAdjustMap, FontFace, ScriptFallbackMap, ScriptTag, TextEmojiFallback};
 use super::layout::{CachedElision, LayoutId};
 use super::locales::Language;
 use super::measurer::TextMeasurer;
 use super::outline::{Emit, PathEffect};
 use super::paragraphs::{ParagraphLayout, TextLayout};
-use super::raster::{ApplePipeline, FontSmoothing, GlyphEffect, SubpixelOrder};
+use super::raster::{ApplePipeline, FontSmoothing, GlyphEffect, SubpixelOrder, TextTuning};
 use super::span::{ColorSpan, Span};
 
 #[derive(Clone, Default)]
@@ -32,6 +32,7 @@ pub struct FontConfig {
     emoji_family: Option<String>,
     script_fallbacks: ScriptFallbackMap,
     family_features: FamilyFeatureMap,
+    family_size_adjust: FamilySizeAdjustMap,
     language: Option<Language>,
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
@@ -51,6 +52,7 @@ impl FontConfig {
     pub fn new() -> Self { Self::default() }
     pub fn fonts(self, _fonts: &[&'static [u8]]) -> Self { self }
     pub fn with_font(self, _bytes: impl Into<Arc<[u8]>>) -> Self { self }
+    pub fn with_font_face(self, _bytes: impl Into<Arc<[u8]>>, _face: FontFace) -> Self { self }
     pub fn lazy_pua_fonts(self, _fonts: &[&'static [u8]]) -> Self { self }
     pub fn bundled_fonts(self, _enabled: bool) -> Self { self }
     pub fn families(mut self, sans: impl Into<String>, mono: impl Into<String>) -> Self {
@@ -87,6 +89,15 @@ impl FontConfig {
         }
         self
     }
+    pub fn family_size_adjust(mut self, family: impl AsRef<str>, factor: f32) -> Self {
+        if let Some(key) = super::fonts::normalize_family_feature_key(family.as_ref()) {
+            match super::fonts::normalize_family_size_adjust(factor) {
+                Some(val) => { self.family_size_adjust.insert(key, val); }
+                None => { self.family_size_adjust.remove(&key); }
+            }
+        }
+        self
+    }
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
         self.language = Language::parse(tag.as_ref()).ok();
         self
@@ -106,6 +117,7 @@ pub struct TextSystem {
     pub rebroken: u32,
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
+    tuning: TextTuning,
     pub(super) dynamic_icons: DynamicIconCache,
     pub(super) empty_layout: Rc<BrokenParagraph>,
     #[cfg(feature = "text-system-core")]
@@ -113,13 +125,16 @@ pub struct TextSystem {
     #[cfg(feature = "text-system-core")]
     pub(super) ink_spans: Vec<(u32, u32, u32)>,
     emoji: Option<String>,
+    text_emoji_fallback: TextEmojiFallback,
     language: Option<Language>,
     script_fallbacks: ScriptFallbackMap,
     family_features: FamilyFeatureMap,
+    family_size_adjust: FamilySizeAdjustMap,
     subpixel: SubpixelOrder,
     apple_pipeline: ApplePipeline,
     outline_gliding: bool,
     respect_user_smoothing: bool,
+    per_glyph_letter_spacing: bool,
     emit: Emit,
     isolated: bool,
     system_fonts: Option<bool>,
@@ -142,6 +157,7 @@ impl TextSystem {
             shaped: 0,
             rebroken: 0,
             smoothing: FontSmoothing::Off,
+            tuning: TextTuning::DEFAULT,
             dynamic_icons: DynamicIconCache::default(),
             empty_layout: Rc::new(BrokenParagraph::empty()),
             #[cfg(feature = "text-system-core")]
@@ -149,13 +165,16 @@ impl TextSystem {
             #[cfg(feature = "text-system-core")]
             ink_spans: Vec::new(),
             emoji: None,
+            text_emoji_fallback: TextEmojiFallback::Text,
             language: None,
             script_fallbacks: ScriptFallbackMap::new(),
             family_features: FamilyFeatureMap::new(),
+            family_size_adjust: FamilySizeAdjustMap::new(),
             subpixel: SubpixelOrder::Flat,
             apple_pipeline: ApplePipeline::UNSMOOTHED,
             outline_gliding: false,
             respect_user_smoothing: false,
+            per_glyph_letter_spacing: false,
             emit: Emit::Atlas,
             isolated: false,
             system_fonts: None,
@@ -173,6 +192,7 @@ impl TextSystem {
         ts.emoji = config.emoji_family;
         ts.script_fallbacks = config.script_fallbacks;
         ts.family_features = config.family_features;
+        ts.family_size_adjust = config.family_size_adjust;
         ts.language = config.language;
         ts.measurer = config.measurer;
         ts
@@ -181,7 +201,9 @@ impl TextSystem {
     pub fn for_window(fonts: &[&'static [u8]], families: (&str, &str)) -> Self { Self::new(fonts, families) }
     pub fn for_child_surface() -> Self { Self::default() }
     pub fn add_font_bytes(&mut self, _bytes: impl Into<Arc<[u8]>>) -> Vec<String> { Vec::new() }
+    pub fn add_font_bytes_with(&mut self, _bytes: impl Into<Arc<[u8]>>, _face: FontFace) -> Vec<String> { Vec::new() }
     pub fn add_static_font_bytes(&mut self, _bytes: &'static [u8]) -> Vec<String> { Vec::new() }
+    pub fn add_static_font_bytes_with(&mut self, _bytes: &'static [u8], _face: FontFace) -> Vec<String> { Vec::new() }
     pub fn is_isolated(&self) -> bool { self.isolated }
     pub fn system_fonts_allowed(&self) -> bool {
         self.system_fonts.unwrap_or_else(super::fonts::system_fonts::system_fonts_enabled)
@@ -207,6 +229,20 @@ impl TextSystem {
         self.sans.push_str(sans);
         self.mono.clear();
         self.mono.push_str(mono);
+        self.epoch = self.epoch.wrapping_add(1);
+        true
+    }
+    pub fn per_glyph_letter_spacing(&self) -> bool { self.per_glyph_letter_spacing }
+    pub fn set_per_glyph_letter_spacing(&mut self, enabled: bool) -> bool {
+        if self.per_glyph_letter_spacing == enabled { return false; }
+        self.per_glyph_letter_spacing = enabled;
+        self.epoch = self.epoch.wrapping_add(1);
+        true
+    }
+    pub fn text_emoji_fallback(&self) -> TextEmojiFallback { self.text_emoji_fallback }
+    pub fn set_text_emoji_fallback(&mut self, mode: TextEmojiFallback) -> bool {
+        if self.text_emoji_fallback == mode { return false; }
+        self.text_emoji_fallback = mode;
         self.epoch = self.epoch.wrapping_add(1);
         true
     }
@@ -297,6 +333,26 @@ impl TextSystem {
     }
     pub fn family_features_map(&self) -> &FamilyFeatureMap { &self.family_features }
 
+    pub fn set_family_size_adjust(&mut self, family: impl AsRef<str>, factor: f32) -> bool {
+        let Some(key) = super::fonts::normalize_family_feature_key(family.as_ref()) else { return false };
+        match super::fonts::normalize_family_size_adjust(factor) {
+            None => self.family_size_adjust.remove(&key).is_some(),
+            Some(val) => self.family_size_adjust.insert(key, val).map(f32::to_bits) != Some(val.to_bits()),
+        }
+    }
+    pub fn clear_family_size_adjust(&mut self, family: impl AsRef<str>) -> bool {
+        super::fonts::normalize_family_feature_key(family.as_ref()).is_some_and(|k| self.family_size_adjust.remove(&k).is_some())
+    }
+    pub fn clear_all_family_size_adjust(&mut self) -> bool {
+        let had = !self.family_size_adjust.is_empty();
+        self.family_size_adjust.clear();
+        had
+    }
+    pub fn family_size_adjust(&self, family: impl AsRef<str>) -> Option<f32> {
+        super::fonts::normalize_family_feature_key(family.as_ref()).and_then(|k| self.family_size_adjust.get(&k).copied())
+    }
+    pub fn family_size_adjust_map(&self) -> &FamilySizeAdjustMap { &self.family_size_adjust }
+
     pub fn set_async_fallback_waker(&mut self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
     pub fn async_fallbacks_enabled(&self) -> bool { false }
     pub fn async_fallbacks_ready(&self) -> bool { false }
@@ -386,6 +442,15 @@ impl TextSystem {
     pub fn direct_write(&mut self) -> bool { false }
     pub fn font_smoothing(&self) -> FontSmoothing { self.smoothing }
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) { self.smoothing = mode; }
+    pub fn text_tuning(&self) -> TextTuning { self.tuning }
+    pub fn set_text_tuning(&mut self, tuning: TextTuning) -> bool {
+        let next = tuning.sanitized();
+        let changed = self.tuning.key_bits() != next.key_bits();
+        self.tuning = next;
+        changed
+    }
+    #[doc(hidden)]
+    pub fn sync_system_font_smoothing_if_changed(&mut self) -> (bool, bool) { (false, false) }
     pub fn outline_gliding(&self) -> bool { self.outline_gliding }
     pub fn set_outline_gliding(&mut self, enabled: bool) -> bool {
         let changed = self.outline_gliding != enabled;
@@ -398,6 +463,7 @@ impl TextSystem {
     pub fn emit_key_global(&self) -> u64 { self.atlas.global_clock() }
     pub fn emit_key_alpha_atlas(&self) -> u64 { self.atlas.page_epoch(0) }
     pub fn set_glyph_effect(&mut self, _effect: Option<GlyphEffect>) {}
+    pub fn set_calibrate_baseline(&mut self, _on: bool) {}
     pub fn touch_quad(&mut self, _page: u16, _texels: u32) {}
     pub fn glyph_shifts(&self) -> HashMap<[u32; 3], f32> { HashMap::new() }
     pub fn coverage_exponent(&self, _fill: [f32; 4]) -> f32 { 1.0 }

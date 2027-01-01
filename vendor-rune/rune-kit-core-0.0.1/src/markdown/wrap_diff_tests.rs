@@ -631,7 +631,8 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
         rt.frame(0.0);
         let (count, min_x, max_x) = glyph_bounds_in_y(&rt, 1.0, 0.0, 600.0);
         assert!(count > 100, "expected painted glyphs, got {count}");
-        assert!(min_x >= -1.5, "glyphs must stay inside left edge: min_x={min_x}");
+        // Apple hvgl CoreText glyph bitmaps include a 2 px AA margin (apple_hvgl::MARGIN).
+        assert!(min_x >= -2.5, "glyphs must stay inside left edge: min_x={min_x}");
         assert!(
             max_x <= col_w + 2.0,
             "wrap_anywhere={wrap_anywhere}: CJK inline code chain must stay within {col_w} pt, got max_x={max_x}"
@@ -740,4 +741,138 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
             prev_text = inl.text.clone();
         }
     }
+}
+
+#[test]
+fn inline_code_and_hanja_keep_following_hangul_particles_attached() {
+    let parse_para = |src: &str| {
+        let blocks = parse(src);
+        let Block::Para(p) = &blocks[0] else { panic!("expected para for {src:?}") };
+        p.clone()
+    };
+
+    // Hangul directly after inline code gets no synthetic U+200B; Chinese/Japanese and
+    // Hangul-before-code still receive their break opportunity, and explicit U+200B is kept.
+    let code_ko = parse_para("이 문서에서 `file.rs`는");
+    assert!(!code_ko.text.contains('\u{200b}'), "unexpected U+200B before Hangul particle: {:?}", code_ko.text);
+    assert_eq!(unpadded(&code_ko.text), "이 문서에서 file.rs는");
+
+    let code_zh = parse_para("`file.rs`和");
+    assert!(code_zh.text.contains("\u{200b}和"), "expected U+200B before Han: {:?}", code_zh.text);
+    let code_ja = parse_para("`file.rs`は");
+    assert!(code_ja.text.contains("\u{200b}は"), "expected U+200B before Kana: {:?}", code_ja.text);
+
+    let code_chain = parse_para("`a`와`b`");
+    assert!(!code_chain.text.contains("\u{200b}와"), "particle must stay attached to `a`: {:?}", code_chain.text);
+    assert!(code_chain.text.contains("와\u{200b}"), "break opportunity must remain before `b`: {:?}", code_chain.text);
+
+    let code_zwsp = parse_para("이 문서에서 `file.rs`\u{200b}는");
+    assert_eq!(code_zwsp.text.matches('\u{200b}').count(), 1, "explicit U+200B must be preserved once: {:?}", code_zwsp.text);
+
+    let style = MarkdownStyle::neutral(true).body_text_style();
+    let opts = rune::text::RichLayoutOptions::default().word_break(rune::WordBreak::KeepHangul);
+    let wrap_before_last = |text: &str, particle: &str| -> Vec<String> {
+        let full_w = rune::text::measure(text, &[], style, None).0;
+        let particle_w = rune::text::measure(particle, &[], style, None).0;
+        assert!(particle_w > 2.0, "expected non-zero width for {particle:?}, got {particle_w}");
+        let width = full_w - particle_w * 0.5;
+        rune::text::measure_line_metrics_with(text, style, Some(width), opts)
+            .into_iter()
+            .map(|l| text[l.range].to_owned())
+            .collect()
+    };
+
+    let code_lines = wrap_before_last(&code_ko.text, "는");
+    assert_eq!(
+        code_lines,
+        vec!["이 문서에서 ", "\u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}는"],
+    );
+
+    let zwsp_lines = wrap_before_last(&code_zwsp.text, "는");
+    assert_eq!(
+        zwsp_lines,
+        vec!["이 문서에서 \u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}\u{200b}", "는"],
+    );
+
+    let hanja = parse_para("이 문서에서 韓國은");
+    let hanja_lines = wrap_before_last(&hanja.text, "은");
+    assert_eq!(hanja_lines, vec!["이 문서에서 韓", "國은"]);
+}
+
+#[test]
+fn word_break_keeps_hangul_and_invalidates_eager_and_windowed_memos() {
+    struct State {
+        doc: String,
+        mode: rune::WordBreak,
+        windowed: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = MarkdownStyle::neutral(true).text_width(180.0);
+        col()
+            .key("vp")
+            .size(180.0, 320.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(
+                Markdown::new(s.doc.clone())
+                    .windowed(s.windowed)
+                    .word_break(s.mode)
+                    .render(&style)
+                    .key("md"),
+            )
+    }
+
+    let word = "가나다라마바사아자차카타파하".repeat(4);
+
+    // 1. Eager Markdown (whole-doc memo cache).
+    let mut rt = Runtime::new(
+        State { doc: format!("{word}\n\ntail"), mode: rune::WordBreak::Normal, windowed: false },
+        view,
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let r0 = RENDERS.with(Cell::get);
+    let normal_h = find_by_suffix(&rt, "md/b0").rect[3];
+
+    rt.update(|s, tx| { tx.instant(); s.mode = rune::WordBreak::KeepHangul; });
+    rt.frame(1.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > r0, "toggling word_break must miss whole-doc memo cache");
+    let keep_h = find_by_suffix(&rt, "md/b0").rect[3];
+    assert!(keep_h * 1.5 < normal_h, "KeepHangul must keep unbroken Hangul word on one line: normal={normal_h} keep={keep_h}");
+
+    rt.update(|s, tx| { tx.instant(); s.mode = rune::WordBreak::Normal; });
+    rt.frame(1.0 / 60.0);
+    assert!((find_by_suffix(&rt, "md/b0").rect[3] - normal_h).abs() < 0.5, "toggling back to Normal must restore wrapped height");
+
+    // 2. Windowed Markdown (> WINDOW_BLOCKS_MIN blocks, lazily built via `vblocks` + settled-block memo).
+    let mut win_doc = format!("{word}\n\n");
+    for i in 1..=(render::WINDOW_BLOCKS_MIN + 8) {
+        win_doc.push_str(&format!("Paragraph {i} filler text.\n\n"));
+    }
+    let mut wrt = Runtime::new(
+        State { doc: win_doc, mode: rune::WordBreak::Normal, windowed: true },
+        view,
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    reset_block_builds();
+    wrt.frame(0.0);
+    wrt.settle_all();
+    wrt.frame(0.0);
+    assert!(wrt.elements().iter().any(|e| e.key.as_deref() == Some("vblocks")), "expected windowed vblocks");
+    let win_builds = block_builds();
+    let win_normal_h = find_by_suffix(&wrt, "vblocks/b0").rect[3];
+
+    wrt.update(|s, tx| { tx.instant(); s.mode = rune::WordBreak::KeepHangul; });
+    wrt.frame(1.0 / 60.0);
+    wrt.settle_all();
+    wrt.frame(0.0);
+    assert!(block_builds() > win_builds, "toggling word_break must invalidate windowed settled-block memo");
+    let win_keep_h = find_by_suffix(&wrt, "vblocks/b0").rect[3];
+    assert!(
+        win_keep_h * 1.5 < win_normal_h,
+        "windowed KeepHangul must reflow prose block: normal={win_normal_h} keep={win_keep_h}"
+    );
 }

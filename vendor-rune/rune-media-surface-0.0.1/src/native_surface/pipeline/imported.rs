@@ -51,6 +51,12 @@ pub(crate) struct Imported {
     /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
     /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).
     pub(super) _lease: Option<Arc<()>>,
+    /// Diagnostic GPU import path taken when producing `textures`.
+    pub(super) import_path: SurfaceImportPath,
+    /// Present when `textures[0]` is a direct-sampled Android YCbCr / `VkExternalFormatANDROID`
+    /// `AHardwareBuffer` requiring an immutable-sampler `COMBINED_IMAGE_SAMPLER` pipeline.
+    #[cfg(target_os = "android")]
+    pub(super) ycbcr: Option<android::DirectYcbcrBinding>,
     /// Explicit `wasm32` GPU texture owner destroyed when zero strong holders remain (unless
     /// exported to an external caller via `ImportedSurface`).
     #[cfg(target_arch = "wasm32")]
@@ -126,11 +132,20 @@ impl ImportedSurface {
     /// - [`Format::P010Video`] / [`Format::P010Full`]: 2 planes: plane 0 is 10-bit left-aligned
     ///   luma (`R16Unorm`, `size()`) and plane 1 is interleaved chroma (`Rg16Unorm`, half width
     ///   and height).
+    /// - [`Format::AyuvVideo`] / [`Format::AyuvFull`]: 1 packed 4:4:4 plane (`AYUV` on DX12 shared
+    ///   imports, `Rgba8Unorm` for `ByteFrame` and Linux dmabuf; sampled as `[V, U, Y, A]`).
+    /// - [`Format::Y410Video`] / [`Format::Y410Full`]: 1 packed 4:4:4 plane (`Y410` on DX12 shared
+    ///   imports, `Rgb10a2Unorm` for `ByteFrame` and Linux dmabuf; sampled as `[U, Y, V, A]`).
     pub fn planes(&self) -> &[rune_gpu::Texture] {
         match self.imported.frame.format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => {
-                &self.imported.textures[..1]
-            }
+            Format::Bgra
+            | Format::Rgbx
+            | Format::Bgrx
+            | Format::Rgba16Float
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => &self.imported.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
                 &self.imported.textures[..2]
             }
@@ -148,7 +163,14 @@ impl ImportedSurface {
     /// or `None` for single-plane RGB formats.
     pub fn chroma(&self) -> Option<&rune_gpu::Texture> {
         match self.imported.frame.format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => None,
+            Format::Bgra
+            | Format::Rgbx
+            | Format::Bgrx
+            | Format::Rgba16Float
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => None,
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
                 Some(&self.imported.textures[1])
             }
@@ -242,6 +264,20 @@ impl ImportedSurface {
         self.imported.logical_plane_bytes().0
     }
 
+    /// Optional HDR peak luminance in nits carried by the underlying frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn hdr_peak_nits(&self) -> Option<f32> {
+        self.imported.frame.hdr_peak_nits
+    }
+
+    /// Whether the underlying frame's RGB channels are premultiplied by alpha.
+    #[doc(hidden)]
+    #[inline]
+    pub fn premultiplied_alpha(&self) -> bool {
+        self.imported.frame.premultiplied_alpha
+    }
+
     /// Returns a non-owning token matching this exact imported frame while it remains alive.
     #[doc(hidden)]
     #[inline]
@@ -282,10 +318,34 @@ impl ImportedSurface {
 pub use rune_image::place::ImportResidency;
 
 impl Imported {
+    #[inline]
+    pub(super) fn is_direct_ycbcr(&self) -> bool {
+        #[cfg(target_os = "android")]
+        { self.ycbcr.is_some() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    }
+
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
+    #[inline]
+    pub(super) fn ycbcr_id(&self) -> Option<u64> {
+        #[cfg(target_os = "android")]
+        { self.ycbcr.as_ref().map(android::DirectYcbcrBinding::id) }
+        #[cfg(not(target_os = "android"))]
+        { None }
+    }
+
     /// Exact logical mip-chain texel bytes and plane count for this imported frame.
     pub(super) fn logical_plane_bytes(&self) -> (u64, u32) {
         let planes: &[rune_gpu::Texture] = match self.frame.format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => &self.textures[..1],
+            Format::Bgra
+            | Format::Rgbx
+            | Format::Bgrx
+            | Format::Rgba16Float
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => &self.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => &self.textures[..2],
         };
         let mut total = 0u64;
@@ -330,6 +390,10 @@ pub(super) fn needs_submit_tracking(imported: &Imported) -> bool {
     }
     #[cfg(target_os = "windows")]
     if matches!(imported.frame.source, Source::Decoded(..)) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if let Source::Shared(t) = &imported.frame.source && t.is_direct_sampled() {
         return true;
     }
     #[cfg(target_os = "linux")]

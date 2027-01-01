@@ -510,7 +510,7 @@ fn rigid_translate_damage_and_scroll_blit_exclusion() {
 
         let card_id = node_id_of(&rt, "card");
         set_scroll(&mut rt, "vp", 20.0);
-        rt.core_mut().scene.land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
+        rt.core_mut().scene_land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
         rt.core_mut().scene.present();
         assert!(!rt.core_mut().try_spatial_pure_scroll(1.0));
     });
@@ -646,4 +646,351 @@ fn rigid_reconcile_moving_active_parent_and_scratch_rest_cleanup() {
     sp.rigid.rest(true);
     assert_eq!(sp.rigid.from_scene_scratch.capacity(), 0);
     assert!(sp.heap_bytes() < with_scratch);
+}
+
+#[test]
+fn sliding_pane_keeps_rigid_scope_after_slot_scattering_edits() {
+    struct State {
+        w: Live<f32>,
+        rows: Vec<usize>,
+        note: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = s.rows.iter().map(|&i| {
+            el().key(format!("r{i}"))
+                .size(176.0, 16.0)
+                .shrink_by(0.0)
+                .fill(palette(i))
+                .child(el().absolute(4.0 + i as f32, 4.0).size(20.0, 8.0).fill(rgb(1.0, 1.0, 1.0)))
+        });
+        let pane = col().key("pane").size(200.0, 200.0).shrink_by(0.0).fill(rgb(0.12, 0.14, 0.18)).children(rows);
+        let region = el().key("region").w(40.0).min_w(0.0).h_full().shrink_by(0.0).live_width(&s.w).clip_soft(0.0).motion_snaps().child(pane);
+        let note = s.note.then(|| {
+            el().key("note").absolute(4.0, 4.0).size(30.0, 10.0).fill(rgb(1.0, 0.4, 0.4))
+                .child(el().size(5.0, 5.0).fill(rgb(1.0, 1.0, 1.0)))
+        });
+        row().size(400.0, 200.0).fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("main").grow(1.0).min_w(0.0).h_full().fill(rgb(0.08, 0.09, 0.12)).children(note))
+            .child(region)
+    }
+    let mk = |en: bool| with_spatial_nodes_enabled(en, || {
+        let mut rt = Runtime::new(State { w: Live::new(40.0), rows: (0..6).collect(), note: false }, view, (400.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    });
+    type Edit = fn(&mut State);
+    let cases: [(&str, &[Edit]); 7] = [
+        ("none", &[]),
+        ("add_last", &[|s| s.rows.push(6)]),
+        ("add_first", &[|s| s.rows.insert(0, 7)]),
+        ("remove", &[|s| { s.rows.remove(3); }]),
+        ("swap", &[|s| s.rows.swap(1, 4)]),
+        ("elsewhere", &[|s| s.note = true]),
+        ("elsewhere_removed", &[|s| s.note = true, |s| s.note = false]),
+    ];
+    for (name, edits) in cases {
+        let (mut off, mut on) = (mk(false), mk(true));
+        for (en, rt) in [(false, &mut off), (true, &mut on)] {
+            with_spatial_nodes_enabled(en, || {
+                for edit in edits {
+                    rt.update(|s, tx| { tx.instant(); edit(s); });
+                }
+                for _ in 0..130 {
+                    rt.frame(1.0 / 60.0);
+                }
+            });
+        }
+        let mut open = 0usize;
+        for w in [87.3_f32, 131.7, 164.6, 189.2, 200.0, 171.1] {
+            for (en, rt) in [(false, &mut off), (true, &mut on)] {
+                with_spatial_nodes_enabled(en, || {
+                    rt.state.w.set(w);
+                    rt.frame(1.0 / 60.0);
+                });
+            }
+            open += on.core().paint.spatial.entries.iter().filter(|e| e.kind == SpatialKind::RigidTranslate).count();
+            assert_pixels_eq(&render_cpu(&on, 400, 200), &render_cpu(&off, 400, 200), 400, &format!("{name} w={w}"));
+        }
+        assert!(open >= 5, "pane lost its RigidTranslate scope after {name}: open {open}/6");
+    }
+}
+#[test]
+fn live_offset_subtree_opens_rigid_scope_with_cpu_parity() {
+    struct State {
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..6).map(|i| {
+            el().key(format!("r{i}"))
+                .size(180.0, 18.0)
+                .shrink_by(0.0)
+                .fill(palette(i))
+                .child(el().absolute(6.0 + i as f32, 4.0).size(24.0, 10.0).fill(rgb(1.0, 1.0, 1.0)))
+        });
+        let list = col().key("list").size(180.0, 108.0).live_offset(&s.off).children(rows);
+        el().size(240.0, 160.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().absolute(20.0, 20.0).size(200.0, 120.0).clip_y().child(list))
+    }
+    for scale in [1.0_f32, 2.0] {
+        let (pw, ph) = ((240.0 * scale) as u32, (160.0 * scale) as u32);
+        let mk = |en: bool| with_spatial_nodes_enabled(en, || {
+            let mut rt = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 160.0), Env::new(true, scale));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        });
+        let (mut off, mut on) = (mk(false), mk(true));
+        let mut opened = 0usize;
+        for pos in [[0.0, -7.3], [3.2, -19.8], [3.2, -31.5], [-2.4, -12.1], [0.0, 0.0]] {
+            for (en, rt) in [(false, &mut off), (true, &mut on)] {
+                with_spatial_nodes_enabled(en, || {
+                    rt.state.off.set(pos);
+                    rt.frame(1.0 / 60.0);
+                });
+            }
+            if entry_sid_of(&on, "list").is_some_and(|(_, k, _)| k == SpatialKind::RigidTranslate) {
+                opened += 1;
+            }
+            assert_pixels_eq(&render_cpu(&on, pw, ph), &render_cpu(&off, pw, ph), pw, &format!("s={scale} pos={pos:?}"));
+        }
+        assert!(opened >= 4, "expected live_offset list to open RigidTranslate at scale {scale}, got {opened}/5");
+    }
+}
+
+#[test]
+fn live_offset_spring_glides_with_outline_and_stays_closed_for_atlas_text() {
+    struct State {
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..5).map(|i| {
+            el().key(format!("r{i}")).size(200.0, 20.0).child(crate::text(format!("row {i} harbor")))
+        });
+        let list = col().key("list").size(200.0, 100.0).live_offset(s.off.smooth(Spring::new(0.4, 0.0))).children(rows);
+        el().size(240.0, 140.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().absolute(10.0, 10.0).size(220.0, 120.0).clip_y().child(list))
+    }
+    with_spatial_nodes_enabled(true, || {
+        // Outline-gliding mode (`WindfoilChromium`) promotes with fractional `outline_glide`.
+        let mut rt = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 140.0), Env::new(true, 2.0));
+        rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+        rt.frame(0.0);
+        rt.state.off.set([0.0, -40.0]);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sid, kind, _) = entry_sid_of(&rt, "list").expect("outline-gliding live_offset opens scope");
+        assert_eq!(kind, SpatialKind::RigidTranslate);
+        let e = rt.core().paint.spatial.entries[usize::from(sid)];
+        assert!(e.outline_glide && e.snap_int == [false, false]);
+
+        // Atlas-mask mode (`FontSmoothing::On`) promotes with whole-pixel snapping (matching scroll)
+        // so glyphs keep their exact rasterized phase and stay eligible for off-thread stall redraw.
+        let mut atlas = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (240.0, 140.0), Env::new(true, 2.0));
+        atlas.set_font_smoothing(crate::FontSmoothing::On);
+        atlas.frame(0.0);
+        atlas.state.off.set([0.0, -40.0]);
+        atlas.frame(1.0 / 60.0);
+        atlas.frame(1.0 / 60.0);
+        let (asid, akind, _) = entry_sid_of(&atlas, "list").expect("atlas-mask gliding live_offset opens snapped scope");
+        assert_eq!(akind, SpatialKind::RigidTranslate);
+        let ae = atlas.core().paint.spatial.entries[usize::from(asid)];
+        assert!(!ae.outline_glide && ae.snap_int == [true, true]);
+    });
+}
+
+#[test]
+fn live_offset_spring_text_free_card_opens_rigid_scope_under_atlas_smoothing() {
+    struct State {
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(400.0, 200.0).fill(rgb(0.0, 0.0, 0.0)).child(
+            el().absolute(0.0, 60.0)
+                .key("card")
+                .size(72.0, 48.0)
+                .fill(rgb(0.3, 0.7, 0.6))
+                .live_offset(s.off.smooth(Spring::new(0.65, 0.0))),
+        )
+    }
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (400.0, 200.0), Env::new(true, 2.0));
+        rt.set_font_smoothing(crate::FontSmoothing::On);
+        rt.frame(0.0);
+        rt.state.off.set([300.0, 0.0]);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sid, kind, _) = entry_sid_of(&rt, "card").expect("text-free gliding card opens scope");
+        assert_eq!(kind, SpatialKind::RigidTranslate);
+        let e = rt.core().paint.spatial.entries[usize::from(sid)];
+        assert!(!e.outline_glide && e.snap_int == [false, false]);
+    });
+}
+
+#[test]
+fn rigid_translate_glyph_panel_matches_fresh_draw_across_live_resize() {
+    static TRI: crate::Icon = crate::Icon {
+        name: "rigid_translate_glyph_tri",
+        view: 16.0,
+        body: r#"<path d="M2 14 L8 2 L14 14 Z" fill="currentColor"/>"#,
+    };
+    struct State {
+        w: Live<f32>,
+        self_origin: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let card = col()
+            .key("card")
+            .size(160.0, 64.0)
+            .shrink_by(0.0)
+            .child(crate::text("Calm water").key("words").color(Color::WHITE))
+            .child(col().w_full().center().child(crate::text("Centered label").color(Color::WHITE)))
+            .child(crate::icon(&TRI, 13.0).color(Color::WHITE))
+            .child(el().size(40.0, 10.0).fill(rgb(0.92, 0.94, 0.98)));
+        let card = if s.self_origin { card.paint_contained_self() } else { card };
+        let pane = col().key("pane").grow(1.0).min_w(0.0).h_full().center().child(card);
+        row()
+            .size(360.0, 80.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(&s.w))
+            .child(pane)
+    }
+    let mk = |scale: f32, w: f32, self_origin: bool, copies: bool| {
+        with_spatial_nodes_enabled(true, || {
+            let mut rt = Runtime::new(State { w: Live::new(w), self_origin }, view, (360.0, 80.0), Env::new(true, scale));
+            rt.set_paint_keep_copies(copies);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    // `card.x` shifts by `dw / 2`; `dw = 8.0` is a whole device pixel at 1.0, 1.25, 1.5, and 2.0.
+    let widths = [48.0_f32, 56.0, 57.0, 58.3, 61.7, 68.0, 76.0, 84.0, 83.0, 71.2, 40.0];
+    for self_origin in [false, true] {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let (pw, ph) = ((360.0 * scale) as u32, (80.0 * scale) as u32);
+            let mut live = mk(scale, 40.0, self_origin, true);
+            let mut dbg = mk(scale, 40.0, self_origin, false);
+            let mut translated = 0usize;
+            for w in widths {
+                for rt in [&mut live, &mut dbg] {
+                    with_spatial_nodes_enabled(true, || {
+                        rt.state.w.set(w);
+                        rt.frame(1.0 / 60.0);
+                    });
+                }
+                if live.core().paint.spatial.rigid.scopes.iter().any(|rs| rs.delta_px != [0.0, 0.0]) {
+                    translated += 1;
+                }
+                let label = format!("self_origin={self_origin} scale={scale} w={w}");
+                assert_eq!(dbg.core().paint.keep_check_mismatches(), 0, "keep_check {label}");
+                assert_pixels_eq(&render_cpu(&live, pw, ph), &render_cpu(&mk(scale, w, self_origin, true), pw, ph), pw, &label);
+            }
+            assert!(translated > 0, "whole-pixel moves must still slide via RigidTranslate (self_origin={self_origin} scale={scale})");
+        }
+    }
+}
+
+#[test]
+fn rigid_translate_glyph_panel_matches_fresh_draw_after_slowing_to_rest() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let card = col()
+            .key("card")
+            .size(160.0, 48.0)
+            .shrink_by(0.0)
+            .child(crate::text("Settled sidebar text").color(Color::WHITE))
+            .child(el().size(32.0, 10.0).fill(rgb(0.85, 0.90, 0.95)));
+        row()
+            .size(360.0, 64.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(w))
+            .child(col().grow(1.0).min_w(0.0).h_full().center().child(card))
+    }
+    let mk = |scale: f32, w: f32| {
+        with_spatial_nodes_enabled(true, || {
+            let mut rt = Runtime::new(Live::new(w), view, (360.0, 64.0), Env::new(true, scale));
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    // Whole-pixel drag decelerating through sub-pixel and sub-1/64 px steps into quiet rest.
+    let steps = [48.0_f32, 56.0, 56.5, 56.75, 56.875, 56.92, 56.95, 56.97, 56.98, 56.98, 56.98, 56.98];
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let (pw, ph) = ((360.0 * scale) as u32, (64.0 * scale) as u32);
+        let mut live = mk(scale, 40.0);
+        for (idx, w) in steps.into_iter().enumerate() {
+            with_spatial_nodes_enabled(true, || {
+                live.state.set(w);
+                live.frame(1.0 / 60.0);
+            });
+            let label = format!("settle scale={scale} step={idx} w={w}");
+            assert_pixels_eq(&render_cpu(&live, pw, ph), &render_cpu(&mk(scale, w), pw, ph), pw, &label);
+        }
+    }
+}
+
+#[test]
+fn resting_offsets_do_not_set_offset_motion_during_unrelated_animation() {
+    struct State {
+        moved: bool,
+        alpha: Live<f32>,
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let aside = el()
+            .key("aside")
+            .size(8.0, 8.0)
+            .fill(Color::WHITE)
+            .offset(if s.moved { 3.0 } else { 0.0 }, 0.0)
+            .offset_motion(Spring::new(0.08, 0.0));
+        let dot = el()
+            .key("dot")
+            .size(8.0, 8.0)
+            .fill(Color::WHITE)
+            .opacity(if s.moved { 1.0 } else { 0.1 })
+            .opacity_motion(Spring::new(60.0, 0.0));
+        let live = el().key("live").size(8.0, 8.0).fill(Color::WHITE).live_opacity(&s.alpha);
+        let rows = (0..5).map(|i| el().key(format!("r{i}")).size(120.0, 12.0).fill(palette(i)));
+        let list = col().key("list").size(120.0, 60.0).live_offset(&s.off).children(rows);
+        col().size(200.0, 160.0).fill(rgb(0.05, 0.06, 0.08)).child(aside).child(dot).child(live).child(list)
+    }
+    with_spatial_nodes_enabled(true, || {
+        let init = State { moved: false, alpha: Live::new(0.5), off: Live::new([0.0, 0.0]) };
+        let mut rt = Runtime::new(init, view, (200.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.core().paint.spatial.rigid.offset_motion);
+
+        rt.update(|s, tx| {
+            s.moved = true;
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().paint.spatial.rigid.offset_motion, "active offset spring sets offset_motion");
+
+        // Let the short offset spring settle and any promoted scope's TTL expire while opacity keeps running.
+        for step in 0..(usize::from(RIGID_PROMOTE_TTL) + 40) {
+            rt.state.alpha.set(if step % 2 == 0 { 0.3 } else { 0.7 });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.core().scene.store().has_prop_bucket(rune_motion::prop::OFFSET.id));
+        assert!(rt.animating(), "unrelated opacity spring should still be running");
+        assert!(!rt.core().paint.spatial.rigid.offset_motion, "resting offset must not keep offset_motion set");
+        assert!(!rt.core().paint.spatial.needs_promoted_scope_check(), "no per-node promoted-scope check at rest");
+
+        // A subsequent direct live_offset change re-enables offset_motion and promotes the list.
+        rt.state.off.set([0.0, -12.0]);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().paint.spatial.rigid.offset_motion);
+        assert!(entry_sid_of(&rt, "list").is_some_and(|(_, k, _)| k == SpatialKind::RigidTranslate));
+
+        // Next frame with only live_opacity changing clears offset_motion while keeping the promoted scope.
+        rt.state.alpha.set(0.4);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.core().paint.spatial.rigid.offset_motion);
+        assert!(entry_sid_of(&rt, "list").is_some_and(|(_, k, _)| k == SpatialKind::RigidTranslate));
+    });
 }

@@ -8,6 +8,12 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)]
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_runtime::*;
@@ -24,7 +30,7 @@ pub mod runtime;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, AccessibilityLink};
+pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation, AccessibilityLink};
 
 /// Extension traits exposing typed `A11yTree` downcasts over `rune-runtime`'s type-erased
 /// [`A11yTreeSlot`](rune_runtime::runtime::semantic::A11yTreeSlot) without introducing `E0116`
@@ -174,6 +180,7 @@ mod a11y_bootstrap {
             a11y_edit_set_value: crate::a11y::actions::edit_set_value,
             a11y_edit_replace: crate::a11y::actions::edit_replace,
             a11y_edit_select: crate::a11y::actions::edit_select,
+            a11y_edit_op: crate::a11y::actions::edit_op,
             a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
             a11y_field_display_misspelled_in_bands:
                 crate::a11y::text::field_display_misspelled_in_bands,

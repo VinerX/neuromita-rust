@@ -104,7 +104,7 @@ impl X11KeyboardMapping {
     // Declared FIRST so `Watch::drop` stops and joins its `poll(2)` thread strictly BEFORE
     // `conn` closes the underlying XCB socket FD.
     watch: Option<Watch>,
-    conn: XcbConn,
+    pub(super) conn: XcbConn,
     screen: usize,
     root: u32,
     visual: u32,
@@ -116,6 +116,7 @@ impl X11KeyboardMapping {
     atoms: X11PopupAtoms,
     keymap: X11KeyboardMapping,
     observed_parent: Option<u32>,
+    pub(super) dnd: Option<Box<super::dnd::X11PopupDnd>>,
 }
 
 impl X11PopupConnection {
@@ -188,6 +189,7 @@ impl X11PopupConnection {
             atoms,
             keymap,
             observed_parent: None,
+            dnd: None,
         })
     }
 
@@ -437,4 +439,19 @@ impl Drop for X11PopupConnection {
         NotifyDetail::NONE => 7,
         _ => 255,
     }
+}
+
+/// Reads the latest monotonic pointer, touch, or key press recorded by `rune-window` on `parent`.
+pub(super) fn read_parent_press(
+    parent: Option<&crate::WindowHandle>,
+) -> Option<(u32, crate::popup::PopupInputKind)> {
+    use winit::platform::x11::{WindowExtX11, X11PressKind};
+    let window = parent?.native_window()?;
+    let (serial, kind) = window.x11_last_press_serial()?;
+    let kind = match kind {
+        X11PressKind::Pointer => crate::popup::PopupInputKind::Pointer,
+        X11PressKind::Touch => crate::popup::PopupInputKind::Touch,
+        X11PressKind::Keyboard => crate::popup::PopupInputKind::Keyboard,
+    };
+    Some((serial, kind))
 }

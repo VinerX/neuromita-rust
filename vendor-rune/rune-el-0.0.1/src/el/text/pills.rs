@@ -344,16 +344,45 @@ impl El {
             })
             .collect();
     }
+    /// Like [`El::spans`], except on a [`text_input`] byte offsets are relative to
+    /// [`TextEdit::text_with_preedit`] so ranges can style an active IME composition (for example,
+    /// a hashtag or syntax token while an Android keyboard is still composing the word).
+    ///
+    /// Equal styles that meet across the edge of the preedit are merged into a single [`Span`] so
+    /// shaping (such as cursive Arabic joining) is not split. On static text elements, or when no
+    /// preedit is active, behaves identically to [`El::spans`].
+    #[inline]
+    pub fn spans_with_preedit(self, spans: impl Into<Vec<Span>>) -> Self {
+        self.spans_with_preedit_inner(spans.into())
+    }
+
+    fn spans_with_preedit_inner(mut self, spans: Vec<Span>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decorations = SharedSpans::from_vec(spans);
+            inp.decorations_with_preedit = true;
+            self.sync_input_rich();
+            self
+        } else {
+            self.spans(spans)
+        }
+    }
+
     #[doc(hidden)] pub fn sync_input_rich(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
-        t.cold.rich_style = Some(inp.rich_style);
-        t.cold.code_block_style = inp.code_block_style;
+        let next_rich = (inp.rich_style != crate::edit::RichStyle::default()).then_some(inp.rich_style);
+        if t.cold.rich_style != next_rich {
+            t.cold.rich_style = next_rich;
+        }
+        if t.cold.code_block_style != inp.code_block_style {
+            t.cold.code_block_style = inp.code_block_style;
+        }
         let only_decorations = inp.edit.is_plain()
             && inp.decoration_strikes.is_empty()
             && inp.decoration_double_strikes.is_empty()
             && inp.decoration_double_underlines.is_empty()
             && inp.decoration_overlines.is_empty()
             && inp.decoration_lines.is_empty()
+            && inp.decoration_span_boxes.is_empty()
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
@@ -376,31 +405,49 @@ impl El {
                 }
                 t.spans = SharedSpans::from_vec(flat);
             }
-            t.cold.strikes.clear();
-            t.cold.double_strikes.clear();
-            t.cold.double_underlines.clear();
-            t.cold.overlines.clear();
-            t.cold.text_decorations.clear();
-            t.cold.line_fills.clear();
-            t.cold.line_widgets.clear();
-            t.cold.line_layouts.clear();
-            if !t.cold.no_wrap_ranges.is_empty() {
-                t.cold.no_wrap_ranges.clear();
+            let mut cleared_shape = false;
+            if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if !rare.no_wrap_ranges.is_empty() {
+                    rare.no_wrap_ranges.clear();
+                    cleared_shape = true;
+                }
+                if !rare.span_styles.is_empty() {
+                    rare.span_styles.clear();
+                    cleared_shape = true;
+                }
+                if let Some(extra) = rare.extra.get_mut_if_some() {
+                    extra.strikes.clear();
+                    extra.double_strikes.clear();
+                    extra.double_underlines.clear();
+                    extra.overlines.clear();
+                    extra.text_decorations.clear();
+                    if !extra.span_boxes.is_empty() {
+                        extra.span_boxes.clear();
+                        cleared_shape = true;
+                    }
+                    extra.line_fills.clear();
+                    extra.line_widgets.clear();
+                    extra.line_layouts.clear();
+                    extra.blocks.clear();
+                    extra.soft_breaks.clear();
+                    extra.pills.clear();
+                }
+            }
+            if cleared_shape {
                 t.clear_shape();
             }
-            if t.cold.get().is_some_and(|c| !c.span_styles.is_empty()) {
-                t.cold.span_styles.clear();
-                t.clear_shape();
-            }
-            t.cold.blocks.clear();
-            t.cold.soft_breaks.clear();
-            t.cold.pills.clear();
             self.sync_input_highlights();
             return;
         }
         #[cfg(feature = "text-edit")]
+        let code_box = inp.inline_code_box.map(|sb| {
+            if sb.bg_color().is_some() { sb } else { sb.bg(inp.rich_style.code_bg) }
+        });
+        #[cfg(feature = "text-edit")]
+        let mut code_ranges = Vec::new();
+        #[cfg(feature = "text-edit")]
         let (mut base_spans, mut strikes, rich_links, blocks) =
-            inp.edit.rich_display_specs_for_el(t.style, inp.rich_style);
+            inp.edit.rich_display_specs_for_el(t.style, inp.rich_style, code_box.is_some().then_some(&mut code_ranges));
         #[cfg(not(feature = "text-edit"))]
         let (mut base_spans, mut strikes, rich_links, blocks) =
             inp.edit.rich_display_specs(t.style, inp.rich_style);
@@ -411,6 +458,7 @@ impl El {
                 || !inp.decoration_double_underlines.is_empty()
                 || !inp.decoration_overlines.is_empty()
                 || !inp.decoration_lines.is_empty()
+                || !inp.decoration_span_boxes.is_empty()
                 || !inp.line_fills.is_empty()
                 || !inp.no_wrap_ranges.is_empty()
                 || !inp.span_styles.is_empty());
@@ -423,22 +471,83 @@ impl El {
         let mut double_underlines = Vec::new();
         let mut overlines = Vec::new();
         let mut text_decorations = Vec::new();
+        let mut span_boxes = Vec::new();
         let mut line_fills = Vec::new();
         let mut no_wrap_ranges = Vec::new();
         let mut span_styles = Vec::new();
         if has_mapped_ranges && let Some(map) = dmap.as_deref() {
-            for d in inp.decorations.iter_spans() {
-                inp.edit.for_each_display_range_in(
-                    map,
-                    d.start as usize,
-                    d.end as usize,
-                    |ds, de| {
-                        let mut sp = d.as_ref().clone();
-                        sp.start = ds;
-                        sp.end = de;
-                        base_spans.push(sp);
-                    },
-                );
+            if inp.decorations_with_preedit
+                && let Some((pre, _)) = inp.edit.preedit()
+            {
+                let (sel_a, sel_b) = inp.edit.range();
+                let pre_end = sel_a.saturating_add(pre.len());
+                let disp_pre = inp.edit.display_preedit_start();
+                let push_merged = |out: &mut Vec<Span>, src: &Span, ds: u32, de: u32| {
+                    if ds >= de {
+                        return;
+                    }
+                    if let Some(prev) = out.last_mut()
+                        && prev.end == ds
+                    {
+                        let mut cmp = src.clone();
+                        cmp.start = prev.start;
+                        cmp.end = prev.end;
+                        if *prev == cmp {
+                            prev.end = de;
+                            return;
+                        }
+                    }
+                    let mut sp = src.clone();
+                    sp.start = ds;
+                    sp.end = de;
+                    out.push(sp);
+                };
+                for d in inp.decorations.iter_spans() {
+                    let (s, e) = (d.start as usize, d.end as usize);
+                    if s >= e {
+                        continue;
+                    }
+                    let src = d.as_ref();
+                    let (bs, be) = (s.min(sel_a), e.min(sel_a));
+                    if bs < be {
+                        inp.edit.for_each_display_range_in(map, bs, be, |ds, de| {
+                            push_merged(&mut base_spans, src, ds, de);
+                        });
+                    }
+                    let ps = pre.floor_char_boundary(s.max(sel_a).min(pre_end) - sel_a);
+                    let pe = pre.floor_char_boundary(e.max(sel_a).min(pre_end) - sel_a);
+                    if ps < pe {
+                        push_merged(
+                            &mut base_spans,
+                            src,
+                            (disp_pre + ps) as u32,
+                            (disp_pre + pe) as u32,
+                        );
+                    }
+                    if e > pre_end {
+                        let as_ = sel_b.saturating_add(s.saturating_sub(pre_end));
+                        let ae = sel_b.saturating_add(e - pre_end);
+                        if as_ < ae {
+                            inp.edit.for_each_display_range_in(map, as_, ae, |ds, de| {
+                                push_merged(&mut base_spans, src, ds, de);
+                            });
+                        }
+                    }
+                }
+            } else {
+                for d in inp.decorations.iter_spans() {
+                    inp.edit.for_each_display_range_in(
+                        map,
+                        d.start as usize,
+                        d.end as usize,
+                        |ds, de| {
+                            let mut sp = d.as_ref().clone();
+                            sp.start = ds;
+                            sp.end = de;
+                            base_spans.push(sp);
+                        },
+                    );
+                }
             }
             for &(start, end, color) in &inp.decoration_strikes {
                 inp.edit.for_each_display_range_in(map, start as usize, end as usize, |ds, de| {
@@ -515,6 +624,27 @@ impl El {
                     },
                 );
             }
+            span_boxes.reserve(inp.decoration_span_boxes.len());
+            for b in &inp.decoration_span_boxes {
+                let (mut pending, mut had_prev) = (None, false);
+                inp.edit.for_each_display_range_in(map, b.start as usize, b.end as usize, |ds, de| {
+                    if let Some((ps, pe)) = pending.replace((ds, de)) {
+                        let pl = if had_prev { 0.0 } else { b.style.pad_left() };
+                        insert_span_box(&mut span_boxes, ps, pe, b.style.pad_x(pl, 0.0).with_open_edges(had_prev, true));
+                        had_prev = true;
+                    }
+                });
+                if let Some((ps, pe)) = pending {
+                    let style = if had_prev { b.style.pad_x(0.0, b.style.pad_right()).with_open_edges(true, false) } else { b.style };
+                    insert_span_box(&mut span_boxes, ps, pe, style);
+                }
+            }
+        }
+        #[cfg(feature = "text-edit")]
+        if let Some(cb) = code_box.filter(crate::text::SpanBox::has_effect) {
+            for (ds, de) in code_ranges {
+                insert_span_box(&mut span_boxes, ds, de, cb);
+            }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
         base_spans.extend(t.cold.pills.iter().filter(|p| p.bare.is_none()).filter_map(|p| {
@@ -566,6 +696,10 @@ impl El {
             t.cold.span_styles = span_styles;
             t.clear_shape();
         }
+        if t.cold.span_boxes != span_boxes {
+            t.cold.span_boxes = span_boxes;
+            t.clear_shape();
+        }
         if blocks.is_empty() {
             if t.cold.get().is_some_and(|c| !c.blocks.is_empty()) {
                 t.cold.blocks.clear();
@@ -613,6 +747,14 @@ impl El {
             }
         }
         t.cold.highlights = highlights;
+    }
+}
+
+fn insert_span_box(out: &mut Vec<crate::text::SpanBoxRun>, start: u32, end: u32, style: crate::text::SpanBox) {
+    if start < end
+        && let Some(at) = crate::el::pills::disjoint_insert_at(out, start, end, |b| (b.start, b.end))
+    {
+        crate::el::pills::insert_at(out, at, crate::text::SpanBoxRun { start, end, style });
     }
 }
 

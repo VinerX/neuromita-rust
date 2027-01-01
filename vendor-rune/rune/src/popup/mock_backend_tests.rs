@@ -83,11 +83,14 @@ pub(super) struct MockShared {
     pub(super) last_instances: usize,
     pub(super) last_first_rect: Option<[f32; 4]>,
     pub(super) drop_grab_on_open: bool,
+    pub(super) compositor_manages_grab_dismiss: bool,
     pub(super) reposition_error: Option<PopupFallbackReason>,
     pub(super) waker_set_count: usize,
     pub(super) has_waker: bool,
     pub(super) serial_guard_held: bool,
     pub(super) serial_guard_releases: usize,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub(super) drop_interests: Vec<(PopupId, super::super::host::backend::PopupDropInterest)>,
 }
 
 pub(super) struct MockBackend {
@@ -288,6 +291,9 @@ impl PopupBackend for MockBackend {
         }
         Ok(())
     }
+    fn compositor_manages_grab_dismiss(&self) -> bool {
+        self.shared.borrow().compositor_manages_grab_dismiss
+    }
     fn is_frame_pending(&self, id: PopupId) -> bool {
         let s = self.shared.borrow();
         s.frame_pending.contains(&id) || s.defer_for_frame_cb
@@ -303,6 +309,15 @@ impl PopupBackend for MockBackend {
             .get(&id)
             .copied()
             .unwrap_or(0.0)
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: super::super::host::backend::PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+        self.shared.borrow_mut().drop_interests.push((id, interest));
     }
     fn destroy(&mut self, id: PopupId) {
         let mut s = self.shared.borrow_mut();

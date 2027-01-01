@@ -184,7 +184,7 @@ impl RuntimeCore {
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
-        if commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
+        if commit::retained::retained_splice_enabled() && commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
             if self.commit.state_unchanged
                 && !self.commit.relayout
                 && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
@@ -243,6 +243,7 @@ impl RuntimeCore {
     /// (`prop::FRAME`, `prop::OFFSET`, `prop::OPACITY`, colours, etc.) interpolate presentation
     /// without altering committed target layout boxes, so `LayoutBoundary` stays bit-exact while
     /// `apply` preserves their running tracks on unchanged reused nodes.
+    #[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
     fn remount_spine_motion_scrolls(&self) -> Vec<NodeId> {
         let store = self.scene.store();
         if store.active_len() == 0 && self.motion.grows.is_empty() { return Vec::new(); }
@@ -289,6 +290,7 @@ impl RuntimeCore {
     /// Node and virtual-list paths currently referenced by an active, armed, dragging, or
     /// collapsed caret-browsing text selection so `LayoutBoundary` only blocks when selection
     /// touches or spans the remounting scrollport.
+    #[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
     fn remount_selection_paths(&self, selection: &[layout_read::SelectedRange]) -> Vec<String> {
         fn push_unique(paths: &mut Vec<String>, p: &str) {
             if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
@@ -335,7 +337,7 @@ impl RuntimeCore {
 
     fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
-        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.shortcuts_inhibit_status_read, self.host.blur_allowed_read, self.host.system_screen_reader_read, self.host.clock_generation_read, self.host.keyboard_inset_read);
+        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, input_source_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.input_source_read, self.host.shortcuts_inhibit_status_read, self.host.blur_allowed_read, self.host.system_screen_reader_read, self.host.clock_generation_read, self.host.keyboard_inset_read);
         let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
         let view_wall_wake = self.host.base_view_wall_wake;
         let (mut m, text) = self.measurement(app, true);
@@ -345,7 +347,7 @@ impl RuntimeCore {
             m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
             m.edr_headroom_read = edr_headroom_read;
             m.shader_status_reads = shader_status_reads; if !m.shader_status_reads.is_empty() { m.shader_reads_epoch.set(crate::runtime::commit::measure::scratch::shader_status_reads_epoch()); }
-            m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read; m.blur_allowed_read = blur_allowed_read; m.system_screen_reader_read = system_screen_reader_read;
+            m.network_status_read = network_status_read; m.input_source_read = input_source_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read; m.blur_allowed_read = blur_allowed_read; m.system_screen_reader_read = system_screen_reader_read;
             m.clock_generation_read = clock_generation_read; m.keyboard_inset_read = keyboard_inset_read;
             m.view_wall_wake = view_wall_wake;
         }
@@ -404,6 +406,7 @@ impl RuntimeCore {
         }
         self.commit.reuse.pending_relayout_scan = None;
         self.commit.reuse.layout_scan = None;
+        #[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
@@ -449,7 +452,7 @@ impl RuntimeCore {
                 }
             });
         }
-        if commit::retained::retained_region_active() && kind == CommitKind::Retained {
+        if commit::retained::retained_splice_enabled() && commit::retained::retained_region_active() && kind == CommitKind::Retained {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
                 let ingress_order = this.commit.retained.drain_live_order();
@@ -502,6 +505,10 @@ impl RuntimeCore {
                         self.retained_global_blocker(tx).unwrap_or(Reason::GlobalBlocked)
                     };
                     self.commit.retained.note_fallback(reason);
+                } else if !self.commit.state_dirty && self.kbd.focus_request.is_some() {
+                    // `Tx::focus` / `Tx::blur` marks `commit.dirty` when latched, clearing
+                    // `state_unchanged` even during a retained-only update.
+                    self.commit.retained.note_fallback(Reason::FocusOrIme);
                 }
             }
             self.commit.set_state_unchanged(false);

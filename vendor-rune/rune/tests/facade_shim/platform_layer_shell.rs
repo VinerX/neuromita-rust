@@ -89,6 +89,8 @@ mod shortcuts_inhibit_tests;
 mod pinch_tests;
 #[path = "../../src/platform/layer_shell/pointer_tests.rs"]
 mod pointer_tests;
+#[path = "../../src/platform/layer_shell/tablet_tests.rs"]
+mod tablet_tests;
 #[path = "../../src/platform/layer_shell/touch_tests.rs"]
 mod touch_tests;
 #[path = "../../src/platform/layer_shell/watch_tests.rs"]
@@ -150,8 +152,10 @@ pub mod globals {
     use rune_wayland::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
     #[allow(unused_imports)]
     use rune_wayland::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+    #[cfg(feature = "kde-blur")]
     #[allow(unused_imports)]
     use rune_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+    #[cfg(feature = "kde-blur")]
     #[allow(unused_imports)]
     use rune_wayland::plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
     #[allow(unused_imports)]

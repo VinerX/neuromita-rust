@@ -10,7 +10,7 @@ use super::*;
 #[path = "keep_scan/records.rs"]
 #[doc(hidden)] pub mod records;
 
-#[doc(hidden)] pub use invalidation::{PaintStateKeepScanExt, mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
+#[doc(hidden)] pub use invalidation::{PaintStateKeepScanExt, cascade_origin_moved, mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
 #[doc(hidden)] pub use records::{classify_unfit_node, unmark_after};
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
@@ -55,6 +55,8 @@ fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
     shift::contain::mix_growth_bottom(c.growth_bottom)
         ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr)
         ^ inh::mix_eff_opacity(p.opacity, m.hit_opacity)
+        ^ inh::mix_round_mask(c.rounded)
+        ^ inh::mix_scale_anchors(c)
 }
 
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
@@ -69,7 +71,7 @@ fn inh_keys_for_parent(parent: Option<usize>, has_sticky: bool, sticky_frame: &i
     let xor_mix = inh_xor_mix(p, m, c);
     let mut base = fold_layer_snap(inh::inh_base_key(p, m, c, is_default_cold) ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky { base = fold_sticky_band(base, parent, sticky_frame); }
-    base ^= xor_mix;
+    base ^= xor_mix ^ pixel_snap.layer_snap_y_mix(c.snap_layer);
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
@@ -128,7 +130,7 @@ impl InhBaseKey {
                 let base = inh::inh_base_key(p, pmod, pcold, is_default);
                 let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
-                let base = (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix;
+                let base = (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix ^ pixel_snap.layer_snap_y_mix(pcold.snap_layer);
                 *cache = Some((key, base));
                 base
             }
@@ -136,7 +138,7 @@ impl InhBaseKey {
     } else {
         let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
         let raw_base = fold_layer_snap(inh::inh_base_key(p, pmod, pcold, is_default) ^ xor_mix, pixel_snap, pcold.snap_layer);
-        (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix
+        (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix ^ pixel_snap.layer_snap_y_mix(pcold.snap_layer)
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
@@ -616,6 +618,12 @@ use super::topo::FIT_MASK;
                     };
                     if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
                     if node.vis.screen_box() { k.prev_any_screen_box = true; }
+                    let slot = i as u32;
+                    match (node.virtual_list(), k.virtual_list_nodes.binary_search(&slot)) {
+                        (true, Err(pos)) => k.virtual_list_nodes.insert(pos, slot),
+                        (false, Ok(pos)) => { k.virtual_list_nodes.remove(pos); }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -639,6 +647,8 @@ use super::topo::FIT_MASK;
         k.virtual_list_nodes.clear();
         k.prev_any_screen_box = false;
         for i in crate::runtime::paint::helpers::iter_all_slots(tree) { update_node(k, i); }
+        // `iter_all_slots` walks preorder when synced; `clamp_clean_chunk_end` requires slot order.
+        if k.virtual_list_nodes.len() > 1 { rune_core::sort::sort_u32(&mut k.virtual_list_nodes); }
     }
     k.subtree_unfit.clear();
     let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(tree);
@@ -680,7 +690,7 @@ fn node_may_read_modal(rt: &RuntimeCore, i: usize) -> bool {
         || n.text().is_some_and(|t| {
             (t.selectable && !t.redacted)
                 || t.cold.get().is_some_and(|c| {
-                    !c.links.is_empty()
+                    !c.links.is_empty() || !c.span_hovers.is_empty()
                         || c.on_hover_offset.is_some()
                         || (rt.tree.has_text_help && !c.helps.is_empty())
                         || (rt.tree.has_icon_help && !c.pills.is_empty())
@@ -715,10 +725,11 @@ fn own_key_with(
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
+    let wheel_through_only = !modal && rt.wheel_modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let screen_box = rt.tree.node(i).vis.screen_box();
     let exiting_sub = !rt.scene.exiting().is_empty() && rt.subtree_exiting(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4) | ((exiting_sub as u8) << 5));
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4) | ((exiting_sub as u8) << 5) | ((wheel_through_only as u8) << 6));
     if has_versioned_shape
         && let Some(sb) = rt.tree.node(i).vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
@@ -820,7 +831,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch
 /// or a scene value.
 #[inline]
-#[doc(hidden)] pub fn static_ok(n: &Node) -> bool { n.live.is_empty() && static_ok_ignoring_live(n) }
+#[doc(hidden)] pub fn static_ok(n: &Node) -> bool { invalidation::live_bindings_static_ok(n) && static_ok_ignoring_live(n) }
 /// Like [`static_ok`], omitting `n.live.is_empty()` for direct `live_fill` patch validation.
 #[doc(hidden)] pub fn static_ok_ignoring_live(n: &Node) -> bool {
     let node_cold_ok = n.cold.get().is_none_or(|c| {
@@ -838,7 +849,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
             && vc.effect.is_none_or(|e| !e.backdrop_bounded)
-            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
+            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.render_effect.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {

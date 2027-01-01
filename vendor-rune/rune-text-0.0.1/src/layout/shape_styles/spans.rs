@@ -29,12 +29,21 @@ pub(crate) fn resized_span_ranges(
     {
         return Vec::new();
     }
-    spans
+    let mut out: Vec<Range<usize>> = spans
         .iter()
         .filter(|s| s.start < s.end && s.size.is_some())
         .map(|s| (s.start as usize).min(text.len())..(s.end as usize).min(text.len()))
         .filter(|r| !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
-        .collect()
+        .collect();
+    if out.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (a.start, a.end) < (b.start, b.end));
+        out.dedup_by(|next, prev| {
+            let merge = next.start <= prev.end;
+            if merge { prev.end = prev.end.max(next.end); }
+            merge
+        });
+    }
+    out
 }
 
 pub(in crate::layout) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
@@ -204,12 +213,16 @@ pub(crate) struct ResolvedSpanStyles {
     /// Per-`SpanStyle` family overrides `(clamped_range, stack)`.
     pub(crate) families: Vec<(Range<usize>, FamilyStack)>,
     pub(crate) family_primary_lens: Vec<usize>,
+    /// Originating index in `flat_styles` for each entry in [`Self::families`].
+    pub(crate) family_style_indices: Vec<usize>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
     /// Per-`SpanStyle` non-zero baseline offsets `(clamped_range, offset_pt, expand_line_height)`.
     pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
     /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
     pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
+    pub(crate) word_spacings: Vec<(Range<usize>, f32)>,
+    pub(crate) widths: Vec<(Range<usize>, crate::FontWidth)>,
     /// Per-`SpanStyle` content language overrides `(clamped_range, language)`.
     pub(crate) locales: Vec<(Range<usize>, crate::Language)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
@@ -226,9 +239,12 @@ impl ResolvedSpanStyles {
     pub(crate) fn clear(&mut self) {
         clear_vec(&mut self.families);
         clear_vec(&mut self.family_primary_lens);
+        clear_vec(&mut self.family_style_indices);
         clear_vec(&mut self.features);
         clear_vec(&mut self.baselines);
         clear_vec(&mut self.letter_spacings);
+        clear_vec(&mut self.word_spacings);
+        clear_vec(&mut self.widths);
         clear_vec(&mut self.locales);
         clear_vec(&mut self.scripts);
         clear_vec(&mut self.script_primary_lens);
@@ -239,9 +255,12 @@ impl ResolvedSpanStyles {
     pub(super) fn total_capacity(&self) -> usize {
         self.families.capacity()
             + self.family_primary_lens.capacity()
+            + self.family_style_indices.capacity()
             + self.features.capacity()
             + self.baselines.capacity()
             + self.letter_spacings.capacity()
+            + self.word_spacings.capacity()
+            + self.widths.capacity()
             + self.locales.capacity()
             + self.scripts.capacity()
             + self.script_primary_lens.capacity()
@@ -406,7 +425,7 @@ impl TextSystem {
         let mut synced_stacks = false;
 
         // 1. Per-span family & feature overrides.
-        for s in flat_styles {
+        for (style_idx, s) in flat_styles.iter().enumerate() {
             let start = (s.start() as usize).min(len);
             let end = (s.end() as usize).min(len);
             if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
@@ -422,6 +441,7 @@ impl TextSystem {
                 let primary_len = stack.primary_len();
                 resolved.families.push((range.clone(), stack));
                 resolved.family_primary_lens.push(primary_len);
+                resolved.family_style_indices.push(style_idx);
             }
             let prose_base = ligated_base.unwrap_or(base_features);
             if let Some(fam) = s.span_family() {
@@ -450,6 +470,8 @@ impl TextSystem {
             if let Some(ls) = s.span_letter_spacing() {
                 resolved.letter_spacings.push((range.clone(), ls));
             }
+            if let Some(ws) = s.span_word_spacing() { resolved.word_spacings.push((range.clone(), ws)); }
+            if let Some(fw) = s.span_font_width() { resolved.widths.push((range.clone(), fw)); }
             if let Some(slang) = s.span_lang() {
                 resolved.locales.push((range, slang));
             }
@@ -495,6 +517,9 @@ impl TextSystem {
                 .filter(|(_, s)| s.start() < s.end() && s.span_family().is_some())
                 .map(|(i, _)| i)
                 .collect();
+            let fam_disjoint = family_styles
+                .windows(2)
+                .all(|w| flat_styles[w[0]].end() <= flat_styles[w[1]].start());
             let mut script_cache: SmallBuf<ScriptStackEntry<'_>, 8> = SmallBuf::new();
             let mut mono_cursor = 0usize;
             let mut prev_script_start = 0usize;
@@ -519,9 +544,15 @@ impl TextSystem {
                     if r.end < rs_end { cuts.push(r.end); }
                 }
                 if !family_styles.is_empty() {
-                    for &idx in family_styles.iter() {
+                    let first = if fam_disjoint {
+                        family_styles.partition_point(|&idx| (flat_styles[idx].end() as usize).min(len) <= rs_start)
+                    } else {
+                        0
+                    };
+                    for &idx in &family_styles[first..] {
                         let s = &flat_styles[idx];
                         let (fs, fe) = ((s.start() as usize).min(len), (s.end() as usize).min(len));
+                        if fam_disjoint && fs >= rs_end { break; }
                         if fs < rs_end && fe > rs_start {
                             if fs > rs_start { cuts.push(fs); }
                             if fe < rs_end { cuts.push(fe); }
@@ -546,6 +577,13 @@ impl TextSystem {
                     }
                     let span_fam = if family_styles.is_empty() {
                         None
+                    } else if fam_disjoint {
+                        let pos = family_styles.partition_point(|&idx| (flat_styles[idx].end() as usize) <= a);
+                        family_styles
+                            .get(pos)
+                            .map(|&idx| &flat_styles[idx])
+                            .filter(|s| (s.start() as usize) <= a && b <= (s.end() as usize))
+                            .and_then(SpanStyle::span_family)
                     } else {
                         family_styles
                             .iter()

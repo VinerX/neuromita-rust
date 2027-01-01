@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rune_alloc::SmallVec;
 
-use crate::types::{Color, IndexFormat};
+use crate::types::{Color, DeviceType, IndexFormat};
 
 use super::VulkanCommandEncoder;
 use crate::vulkan::buffer::VulkanBuffer;
@@ -185,7 +185,7 @@ pub(crate) fn validate_graphics_group_views(
         let (bm, mc, bl, lc) = view_subresource_range(view);
         for mip in bm..bm.saturating_add(mc) {
             for layer in bl..bl.saturating_add(lc) {
-                if let Some((_, _, current, _, _)) = encoder.local_images.get(&(key, mip, layer)) {
+                if let Some((_, _, current, _, _, _)) = encoder.local_images.get(&(key, mip, layer)) {
                     if current.layout != *req_layout {
                         return Err(VulkanError::InvalidArgument(
                             "bound texture subresource is in an incompatible layout for render pass",
@@ -227,12 +227,105 @@ pub(crate) fn record_graphics_view(
     for mip in range.0..range.0.saturating_add(range.1) {
         for layer in range.2..range.2.saturating_add(range.3) {
             let entry = encoder.local_images.entry((key, mip, layer))
-                .or_insert_with(|| (tex.clone(), req, req, false, false));
+                .or_insert_with(|| (tex.clone(), req, req, false, false, false));
             entry.2.stage |= req.stage;
             entry.2.access |= req.access;
         }
     }
     queue_general_post_pass_transition(encoder, tex, range, req_layout);
+}
+
+/// `VK_VENDOR_ID_MESA` (Khronos-assigned vendor ID reported by Mesa Lavapipe).
+pub(crate) const MESA_VENDOR_ID: u32 = 0x10005;
+
+/// Returns `true` on Mesa Lavapipe, where binding a graphics pipeline with zero color attachments
+/// zeroes `pipe_blend_state` without restoring `independent_blend_enable` for the remainder of the
+/// `VkCommandBuffer` (fixed upstream in Mesa MR !47201 / `ab63088beb`).
+#[inline]
+#[must_use]
+pub(crate) const fn needs_lavapipe_mrt_split(vendor_id: u32, device_type: DeviceType) -> bool {
+    vendor_id == MESA_VENDOR_ID && matches!(device_type, DeviceType::Cpu)
+}
+
+/// Returns `true` when an encoder must rotate to a fresh primary `VkCommandBuffer` before starting
+/// a render pass with `color_attachment_count` color slots (including sparse `[None, Some(..)]`).
+#[inline]
+#[must_use]
+pub(crate) const fn should_split_before_render_pass(
+    needs_split: bool,
+    color_attachment_count: usize,
+) -> bool {
+    needs_split && color_attachment_count > 1
+}
+
+/// Begins `next`, ends `*active`, and appends the ended buffer to `uses.prefix_cbs`.
+///
+/// On `begin` failure `*active` stays recording and `next` is pushed to `discarded`. On `end`
+/// failure `next` is ended and pushed to `discarded`, and `*recording` is cleared so callers do not
+/// end `*active` a second time.
+pub(crate) fn rotate_command_buffer_with(
+    active: &mut vk::CommandBuffer,
+    recording: &mut bool,
+    uses: &mut super::scratch::EncoderUses,
+    discarded: &mut Vec<vk::CommandBuffer>,
+    next: vk::CommandBuffer,
+    begin: impl FnOnce(vk::CommandBuffer) -> vk::VkResult<()>,
+    mut end: impl FnMut(vk::CommandBuffer) -> vk::VkResult<()>,
+) -> Result<(), VulkanError> {
+    if !*recording {
+        discarded.push(next);
+        return Err(VulkanError::InvalidArgument("command encoder is no longer recording"));
+    }
+    if let Err(err) = begin(next) {
+        discarded.push(next);
+        return Err(VulkanError::from_vk("vkBeginCommandBuffer", err));
+    }
+    let prev = *active;
+    if let Err(err) = end(prev) {
+        end(next).ok();
+        discarded.push(next);
+        *recording = false;
+        return Err(VulkanError::from_vk("vkEndCommandBuffer", err));
+    }
+    uses.prefix_cbs.push(prev);
+    uses.needs_mrt_cb_split = false;
+    *active = next;
+    Ok(())
+}
+
+impl VulkanCommandEncoder {
+    /// Ends the active primary `VkCommandBuffer` and begins a fresh one from the same pool so
+    /// Mesa Lavapipe reinitializes its per-command-buffer `rendering_state` (including
+    /// `blend_state.independent_blend_enable`) before a subsequent MRT render pass.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn split_command_buffer(&mut self) -> Result<(), VulkanError> {
+        if !self.recording {
+            return Err(VulkanError::InvalidArgument("command encoder is no longer recording"));
+        }
+        let Some(pool) = self.pool.as_mut() else {
+            return Err(VulkanError::InvalidArgument("command encoder has no active command pool"));
+        };
+        let raw = &self.shared.raw;
+        let next = pool.allocate_one(raw)?;
+        let begin_info = vk::CommandBufferBeginInfo {
+            flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+            ..Default::default()
+        };
+        rotate_command_buffer_with(
+            &mut self.active,
+            &mut self.recording,
+            &mut self.uses,
+            &mut pool.discarded,
+            next,
+            // SAFETY: `next` was freshly allocated or reset from `pool` on `raw`.
+            |cb| unsafe { raw.begin_command_buffer(cb, &begin_info) },
+            // SAFETY: `cb` is currently recording on `raw` outside any render pass.
+            |cb| unsafe { raw.end_command_buffer(cb) },
+        )?;
+        self.record_cmd(1);
+        Ok(())
+    }
 }
 
 pub struct VulkanRenderPass<'a> {
@@ -245,9 +338,31 @@ pub struct VulkanRenderPass<'a> {
 impl VulkanRenderPass<'_> {
     pub fn set_pipeline(&mut self, pipeline: &VulkanRenderPipeline) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &pipeline.inner.shared)?;
+        if let Err(err) = crate::vulkan::multiview::validate_pipeline_view_mask(
+            self.encoder.pass_binds.active_view_mask,
+            pipeline.inner.view_mask,
+        ) {
+            self.encoder.pass_binds.clear_pipeline_layout();
+            return Err(err);
+        }
+        if let Err(err) = crate::vulkan::exports::density_map::check_pipeline_compatibility(
+            self.encoder.pass_binds.fragment_density_map,
+            pipeline.inner.fragment_density_map,
+        ) {
+            self.encoder.pass_binds.clear_pipeline_layout();
+            return Err(err);
+        }
         self.encoder.pass_binds.set_graphics_pipeline(Arc::clone(pipeline.layout()), pipeline.required_vertex_slots());
         // SAFETY: `self.encoder.active` is inside an active render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::GRAPHICS, pipeline.raw()) };
+        if !pipeline.inner.has_color_targets
+            && needs_lavapipe_mrt_split(
+                self.encoder.shared.physical_properties.vendor_id,
+                self.encoder.shared.adapter_info.device_type,
+            )
+        {
+            self.encoder.uses.needs_mrt_cb_split = true;
+        }
         self.encoder.pass_binds.dedup.retain_render_pipeline(&mut self.encoder.uses.render_pipelines, pipeline);
         self.encoder.record_cmd(1);
         Ok(())

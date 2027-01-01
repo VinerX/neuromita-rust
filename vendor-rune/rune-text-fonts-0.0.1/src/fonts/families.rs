@@ -155,7 +155,8 @@ pub fn chosen_for_window(
         let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
         let (_, scripts) = super::script_fonts::chosen_snapshot();
         let (_, family_feats) = super::family_features::chosen_snapshot();
-        measure_scope::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
+        let (_, family_sizes) = super::family_size_adjust::chosen_snapshot();
+        measure_scope::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats, &family_sizes);
         (
             (families.0.to_owned(), families.1.to_owned()),
             emoji.map(str::to_owned),
@@ -308,6 +309,7 @@ impl FontState {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
+        self.follow_family_size_adjust();
     }
 
     /// Single-load check across all global font/language/feature/fallback epochs and active TLS
@@ -330,6 +332,7 @@ impl FontState {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
+        self.follow_family_size_adjust();
         self.follow_lazy_pua_registration();
         self.follow_on_demand();
         // Only cache `raw` when no scoped TLS override was active (high 16 bits == 0); otherwise
@@ -347,6 +350,7 @@ impl FontState {
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
             || self.family_features_behind()
+            || self.family_size_adjust_behind()
             || self.full_faces_behind()
             || (self.lazy_pua_behind() && self.has_unresolved_fallback)
             || self.on_demand_behind()
@@ -376,6 +380,7 @@ impl FontState {
         });
         changed |= self.follow_script_fonts();
         changed |= self.follow_family_features();
+        changed |= self.follow_family_size_adjust();
         changed |= self.follow_lazy_pua_registration();
         changed |= self.follow_on_demand();
         changed
@@ -421,6 +426,14 @@ impl FontState {
 /// The OpenType family name of the first visible shaped run in `layout` (`TypographicFamily`,
 /// falling back to `Family`), or `None` when `layout` has no visible glyph runs.
 pub fn layout_resolved_family(layout: &impl ShapedLayoutRuns) -> Option<String> {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        let mut any = false;
+        layout.for_each_visible_run(|_, _, _, _| {
+            any = true;
+            ControlFlow::Break(())
+        });
+        return any.then(|| super::web_fallback::PLATFORM_FAMILY_NAME.to_owned());
+    }
     let mut resolved = None;
     layout.for_each_visible_run(|_, _, blob, index| {
         if let Some(name) = FontRef::from_index(blob.as_ref(), index).ok().and_then(|f| font_family_name(&f)) {

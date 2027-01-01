@@ -4,7 +4,7 @@ Generic, themable components for Rune matching the names, variants, sizes, and s
 `@opencode/ui`. Components read only semantic tokens from a `Kit`; nothing in this crate is
 OpenCode-specific.
 
-Try every component live in your browser at [anoma.ly/rune/components/](https://anoma.ly/rune/components/) (compiled from `examples/kit-gallery` to WebAssembly), or browse locally with `cargo run -p kit-gallery -- --explorer`.
+Browse every component interactively with `cargo run -p kit-gallery -- --explorer` (from [`examples/kit-gallery`](../../examples/kit-gallery)), and see the [component API index](../../docs/kit-api-index.md) for a flat list of builders and types.
 
 ![gallery, light](../../demo/kit/index-light.png) ![gallery, dark](../../demo/kit/index-dark.png)
 
@@ -41,7 +41,9 @@ rune_kit::root(body, layer)
 
 - **Custom palettes & metrics:** `Kit::from_palette(PaletteSeed { bg, fg, accent })` derives
   accessible semantic tokens in OKLab; `k.metrics` overrides per-component heights, padding, radii,
-  flat switch chrome, and `PopupBackdrop::frosted(sigma, alpha)` across menus and popovers.
+  flat switch chrome, and `PopupBackdrop::frosted(sigma, alpha)` across menus and popovers. See the
+  [Theming and sizing guide](../../docs/kit-theming.md) for linear `Color` constructors, `Palette`
+  roles, `k.metrics` defaults per `ControlSize`, and a full dark/light theme example.
 - **Conventions:** non-overlay builders end in `.build(&k)`; overlays take `.build(&k, &mut layer)`
   and return their trigger element. Disabled controls drop attached handlers automatically;
   `.state(State::Hover | Pressed | Focus | Disabled)` forces visual story states.
@@ -93,6 +95,11 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   `rune_kit::syntax` (default feature `syntax`, `rune-highlights`), and 17 native diagram types via
   `mermaid` fences (feature `mermaid`,
   `rune-mermaid`).
+- **Subtitles (feature `subtitles`, opt-in outside `default`/`studio`):** `SubtitleOverlay` and
+  `SubtitleOverlayStyle` render active `rune::SubtitleCue` slices (ASS/SSA and WebVTT) over
+  `El::video` with `PlayRes` scaling, layer ordering, alignment/margins, `\pos`/`\move`, `\fad`,
+  `\k` syllable-step karaoke, per-run stroke/shadow, and opaque boxes without an internal timer
+  (enables `rune/media`).
 - **Diff (`rune_kit::diff`):** `diff::parse` and `FileDiff::from_texts` feed a virtualized
   `DiffView` supporting unified and split modes (wrapped via `set_wrap(true)` or unwrapped with
   horizontal `scroll_bar(true)`), word-level highlights, syntax colouring, expandable context

@@ -29,31 +29,51 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
 /// Translates a host-neutral wheel input (window points) into runtime pinch-wheel, `WheelEvent`,
 /// or pointer-less phase begin/end notifications, scaled into view points.
 #[doc(hidden)] pub fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcome {
+    wheel_core_with_inverted(rt, input, None)
+}
+
+/// Variant of [`wheel_core`] carrying optional OS direction-inversion metadata
+/// ([`crate::WheelEvent::inverted`]) without growing [`WheelInput`].
+#[doc(hidden)] pub fn wheel_core_with_inverted(
+    rt: &mut RuntimeCore,
+    input: WheelInput,
+    inverted: Option<bool>,
+) -> WheelOutcome {
+    wheel_core_with_meta(rt, input, inverted, None)
+}
+
+/// Variant of [`wheel_core`] carrying optional OS direction-inversion and explicit momentum
+/// metadata without growing [`WheelInput`].
+#[doc(hidden)] pub fn wheel_core_with_meta(
+    rt: &mut RuntimeCore,
+    input: WheelInput,
+    inverted: Option<bool>,
+    momentum: Option<bool>,
+) -> WheelOutcome {
     match rt.pointer() {
         // Off macOS a trackpad pinch is a Ctrl + wheel; exclude Alt/Option so Ctrl+Option+wheel
         // stays an ordinary scroll/pan.
-        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks.get()) => WheelOutcome::Pinched,
+        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && momentum != Some(true) && rt.pinch_wheel(x, y, input.dy, input.ticks.get()) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
-            rt.wheel_event_with_source(
-                crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
-                    .at(x, y)
-                    .mods(input.mods)
-                    .phase(input.phase)
-                    .cancelled(input.cancelled)
-                    .precise(input.precise)
-                    .notch(input.notch)
-                    .ticks(input.ticks.get())
-                    .ticks_x(input.ticks_x.get())
-                    .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
-                    .page(input.page),
-                input.source.is_known(),
-                input.source.is_sub_detent(),
-            );
+            let mut ev = crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
+                .at(x, y)
+                .mods(input.mods)
+                .phase(input.phase)
+                .cancelled(input.cancelled)
+                .precise(input.precise)
+                .notch(input.notch)
+                .ticks(input.ticks.get())
+                .ticks_x(input.ticks_x.get())
+                .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
+                .page(input.page)
+                .inverted(inverted);
+            if let Some(m) = momentum { ev = ev.momentum(m); }
+            rt.wheel_event_with_source(ev, input.source.is_known(), input.source.is_sub_detent());
             WheelOutcome::Scrolled
         }
         None if input.phase == crate::GesturePhase::Began => {
-            rt.wheel_began();
+            rt.wheel_began_with_momentum(momentum);
             WheelOutcome::Scrolled
         }
         None if input.phase == crate::GesturePhase::Ended => {
@@ -296,7 +316,46 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     document: bool,
     fit_height: bool,
 ) -> (bool, Option<bool>) {
-    let Some((x, y)) = rt.pointer() else {
+    web_wheel_with_inverted(rt, input, document, fit_height, None)
+}
+
+/// Variant of [`web_wheel`] carrying optional OS direction-inversion metadata
+/// ([`crate::WheelEvent::inverted`]).
+#[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn web_wheel_with_inverted(
+    rt: &mut RuntimeCore,
+    input: WheelInput,
+    document: bool,
+    fit_height: bool,
+    inverted: Option<bool>,
+) -> (bool, Option<bool>) {
+    web_wheel_at(rt, input, document, fit_height, inverted, None)
+}
+
+/// Variant of [`web_wheel_with_inverted`] routing at an explicit view-space `point` sampled from
+/// the browser `WheelEvent` (`clientX`/`clientY`), falling back to `rt.pointer()` when absent (and
+/// keeping the locked pointer while pointer lock is active).
+///
+/// Browsers on macOS deliver `wheel` events to inactive windows without dispatching
+/// `pointermove`/`pointerover`, so `rt.pointer()` can be `None` or stale across panes after blur.
+/// Routing at `point` scrolls the viewport under the cursor without leaving persistent hover state
+/// on an inactive window.
+#[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn web_wheel_at(
+    rt: &mut RuntimeCore,
+    input: WheelInput,
+    document: bool,
+    fit_height: bool,
+    inverted: Option<bool>,
+    point: Option<(f32, f32)>,
+) -> (bool, Option<bool>) {
+    let point = point.filter(|(x, y)| x.is_finite() && y.is_finite());
+    let target = if rt.pointer_locked() {
+        rt.pointer().or(point)
+    } else {
+        point.or_else(|| rt.pointer())
+    };
+    let Some((x, y)) = target else {
         return (false, (!fit_height).then_some(false));
     };
     // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel (without Alt/Option)
@@ -307,26 +366,28 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     }
     // On a content-sized embedded canvas, vertical wheel belongs to the page unless a
     // horizontal strip is being scrolled.
-    if fit_height {
-        if input.dx.abs() <= input.dy.abs() {
-            return (false, None);
-        }
-        let outcome = wheel_core(rt, WheelInput { pinch: false, ..input });
-        return (outcome != WheelOutcome::Ignored, None);
+    if fit_height && input.dx.abs() <= input.dy.abs() {
+        return (false, None);
     }
     let zoom = rt.zoom();
+    let ev = crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
+        .at(x, y)
+        .mods(input.mods)
+        .phase(input.phase)
+        .cancelled(input.cancelled)
+        .precise(input.precise)
+        .notch(input.notch)
+        .ticks(input.ticks.get())
+        .ticks_x(input.ticks_x.get())
+        .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
+        .page(input.page)
+        .inverted(inverted);
+    if fit_height {
+        rt.wheel_event_with_source(ev, input.source.is_known(), input.source.is_sub_detent());
+        return (true, None);
+    }
     let (redraw, claimed) = rt.web_wheel_event_with_source(
-        crate::WheelEvent::new(input.dx / zoom, input.dy / zoom)
-            .at(x, y)
-            .mods(input.mods)
-            .phase(input.phase)
-            .cancelled(input.cancelled)
-            .precise(input.precise)
-            .notch(input.notch)
-            .ticks(input.ticks.get())
-            .ticks_x(input.ticks_x.get())
-            .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
-            .page(input.page),
+        ev,
         input.source.is_known(),
         input.source.is_sub_detent(),
     );
@@ -427,6 +488,39 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     scale: f32,
     mods: crate::Mods,
 ) -> WheelOutcome {
+    wheel_from_delta_with_inverted(rt, delta, source, phase, cancelled, scale, mods, None)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn wheel_from_delta_with_inverted(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: crate::Mods,
+    inverted: Option<bool>,
+) -> WheelOutcome {
+    wheel_from_delta_with_meta(rt, delta, source, phase, cancelled, scale, mods, inverted, None)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn wheel_from_delta_with_meta(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: crate::Mods,
+    inverted: Option<bool>,
+    momentum: Option<bool>,
+) -> WheelOutcome {
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
     // Shift turns mouse-wheel line deltas horizontal; pixel-precise touchpad deltas keep their
     // axes in `on_wheel` (matching macOS and Wayland layer-shell), while unhandled deltas still
@@ -475,7 +569,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             pinch: delta_pinch_enabled(cfg!(target_os = "macos")),
         },
     );
-    wheel_core(rt, input)
+    wheel_core_with_meta(rt, input, inverted, momentum)
 }
 
 
@@ -556,7 +650,44 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     scale: f32,
     mods: ModifiersState,
 ) {
-    let _ = wheel_from_delta_with_source(rt, delta, source, phase, cancelled, scale, map_mods(mods));
+    wheel_step_with_inverted(rt, delta, source, phase, cancelled, scale, mods, None);
+}
+
+/// Translates a winit `MouseWheel` event with its physical [`MouseScrollSource`], `cancelled`
+/// flag, and optional OS direction-inversion metadata ([`crate::WheelEvent::inverted`]).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn wheel_step_with_inverted(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: ModifiersState,
+    inverted: Option<bool>,
+) {
+    wheel_step_with_meta(rt, delta, source, phase, cancelled, scale, mods, inverted, None);
+}
+
+/// Translates a winit `MouseWheel` event with its physical [`MouseScrollSource`], `cancelled`
+/// flag, optional OS direction-inversion metadata, and optional explicit OS momentum flag.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn wheel_step_with_meta(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    source: MouseScrollSource,
+    phase: crate::GesturePhase,
+    cancelled: bool,
+    scale: f32,
+    mods: ModifiersState,
+    inverted: Option<bool>,
+    momentum: Option<bool>,
+) {
+    let _ = wheel_from_delta_with_meta(rt, delta, source, phase, cancelled, scale, map_mods(mods), inverted, momentum);
 }
 
 /// Translates a phased, pixel-precise OS touchpad scroll delta (physical pixels) with an
@@ -608,7 +739,7 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             WheelOutcome::Scrolled
         }
         None if phase == crate::GesturePhase::Began => {
-            rt.wheel_began();
+            rt.wheel_began_with_momentum(Some(momentum));
             WheelOutcome::Scrolled
         }
         None if phase == crate::GesturePhase::Ended => {

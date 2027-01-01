@@ -194,7 +194,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let mut rt = crate::app::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_window_key(Some(&window_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
-        rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
+        rt.core_mut().apply_trackpad_momentum(shared_defaults.trackpad_momentum, crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
         rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
         let mut rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, waker.clone(), shared_defaults.clone()),
@@ -513,6 +513,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         drain_window_dyn(self, shortcuts, menus)
     }
 
+    fn run_window_tx(&mut self, f: Box<dyn FnOnce(&mut Tx)>) -> bool {
+        self.rt.update_if(move |_, tx| { f(tx); false })
+    }
+
     fn has_updates(&self) -> bool {
         self.shared.has_updates()
             || self.rt.is_shared_stale()
@@ -538,6 +542,9 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         }
         self.shared.close_host();
     }
+    fn has_live_shared_peers(&self) -> bool { self.has_live_shared_peers_impl() }
+    fn set_menu_focus(&self, focused: bool) { self.set_menu_focus_impl(focused); }
+    fn clear_menu_focus(&self) { self.clear_menu_focus_impl(); }
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 
@@ -712,7 +719,7 @@ const _: Option<&dyn TypedDrainOps> = None;
 impl<S: 'static> TypedDrainOps for TypedWindowApp<S> {
     fn shared_core(&self) -> &crate::app::SharedCore { &self.shared.core }
     fn rt_core_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
-    fn drain_startup_updates(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) { crate::window::host::events::startup_updates(&self.shared, shortcuts, |f| { self.rt.update_if(f); menus.drain(); }); }
+    fn drain_startup_updates(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) { let _receiving = shortcuts.receiving(); self.shared.drain_startup_queued(&mut self.rt, || menus.drain()); }
     fn has_open_args(&self) -> bool { self.on_open_args.is_some() }
     fn dispatch_open_args(&mut self, launch: crate::app::shell_hooks::LaunchArgs) { if let Some(hook) = self.on_open_args.as_ref() { self.rt.update(|s, tx| hook(s, launch, tx)); } }
     fn has_spotlight_open(&self) -> bool { self.on_spotlight_open.is_some() }

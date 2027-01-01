@@ -27,8 +27,11 @@ fn canonical_type_ids_match_rune_headless() {
     assert_eq!(TypeId::of::<crate::GraphEdge>(), TypeId::of::<rune_headless::GraphEdge>());
     assert_eq!(TypeId::of::<crate::PortSpec>(), TypeId::of::<rune_headless::PortSpec>());
     assert_eq!(TypeId::of::<crate::NodeRenderCtx>(), TypeId::of::<rune_headless::NodeRenderCtx>());
+    assert_eq!(TypeId::of::<crate::NodeGraphLabel<'static>>(), TypeId::of::<rune_headless::NodeGraphLabel<'static>>());
+    assert_eq!(TypeId::of::<crate::NodeGraphLabelsFn>(), TypeId::of::<rune_headless::NodeGraphLabelsFn>());
     assert_eq!(TypeId::of::<crate::NodeGraphLook>(), TypeId::of::<rune_headless::NodeGraphLook>());
     assert_eq!(TypeId::of::<crate::ArrowKeys>(), TypeId::of::<rune_headless::ArrowKeys>());
+    assert_eq!(TypeId::of::<crate::MarqueeAction>(), TypeId::of::<rune_headless::MarqueeAction>());
     assert_eq!(TypeId::of::<crate::NodeGraphChange>(), TypeId::of::<rune_headless::NodeGraphChange>());
     assert_eq!(TypeId::of::<crate::NodeGraphPhase>(), TypeId::of::<rune_headless::NodeGraphPhase>());
     assert_eq!(TypeId::of::<crate::HitSpace>(), TypeId::of::<rune_headless::HitSpace>());
@@ -550,4 +553,102 @@ fn kit_reexports_and_struct_literal_locks() {
     assert!(graph.connect(edge.from, edge.to).is_ok());
     assert!(graph.edge_routing().is_multigraph());
     assert!(!graph.default_edge_markers().is_empty());
+}
+
+#[test]
+fn kit_node_graph_forwards_marquee_action_zoom() {
+    struct App {
+        graph: NodeGraphState,
+        kit: Kit,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("kg")
+                .marquee_action(MarqueeAction::Zoom)
+                .build(&s.graph, [800.0, 600.0], &s.kit),
+        )
+    }
+    let mut rt = Runtime::new(
+        App { graph: NodeGraphState::new(), kit: Kit::neutral(true) },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let root = find_a11y(&tree, "kg").expect("graph a11y node");
+    let desc = root["description"].as_str().unwrap_or_default();
+    assert!(desc.contains("Shift+drag to box zoom"), "unexpected description: {desc}");
+}
+
+#[test]
+fn kit_node_graph_forwards_labels_and_labels_rc() {
+    struct App {
+        graph: NodeGraphState,
+        kit: Kit,
+        use_rc: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let base = NodeGraph::new(|a: &mut App| &mut a.graph).key("kit-lbl");
+        let built = if s.use_rc {
+            let f: NodeGraphLabelsFn = std::rc::Rc::new(|l| {
+                matches!(l, NodeGraphLabel::Canvas).then(|| "Graphe RC".into())
+            });
+            base.labels_rc(Some(f))
+        } else {
+            base.labels(|l| matches!(l, NodeGraphLabel::Canvas).then(|| "Graphe".into()))
+        };
+        col().size(400.0, 300.0).child(built.build(&s.graph, [400.0, 300.0], &s.kit))
+    }
+
+    let mut rt = Runtime::new(
+        App { graph: NodeGraphState::new(), kit: Kit::neutral(true), use_rc: false },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(find_a11y(&rt.accessibility_json(), "kit-lbl").unwrap()["name"], "Graphe");
+
+    rt.update(|s, _| s.use_rc = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(find_a11y(&rt.accessibility_json(), "kit-lbl").unwrap()["name"], "Graphe RC");
+}
+
+#[test]
+fn kit_node_graph_forwards_show_ports() {
+    struct App {
+        graph: NodeGraphState,
+        kit: Kit,
+        show_ports: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let g = NodeGraph::new(|a: &mut App| &mut a.graph)
+            .key("kit-sp")
+            .show_ports(s.show_ports)
+            .build(&s.graph, [400.0, 300.0], &s.kit);
+        col().size(400.0, 300.0).child(g)
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(
+        GraphNode::new("a", "Alpha", [-80.0, -40.0])
+            .port(PortSpec::output("out", "Out")),
+    );
+    let mut rt = Runtime::new(
+        App { graph, kit: Kit::neutral(true), show_ports: false },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let out_key = port_el_key("kit-sp", &"a".into(), &"out".into());
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(out_key.as_str())));
+
+    rt.update(|s, _| s.show_ports = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(out_key.as_str())));
 }

@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_bar;
 pub mod color_picker;
 mod combobox;
 mod controls;
@@ -24,9 +25,11 @@ pub mod dock;
 pub mod drawer;
 mod floating;
 pub mod grip;
+pub mod hover_gate;
 pub mod list_nav;
 pub mod listbox;
 pub mod markdown;
+pub mod menu;
 pub mod menu_aim;
 pub mod navigation_stack;
 #[cfg(feature = "node-graph")]
@@ -35,6 +38,7 @@ pub mod number_field;
 pub mod number_pad;
 mod overlay;
 mod popover;
+pub mod pull_to_refresh;
 mod radio;
 mod roving;
 pub mod scroll_bar;
@@ -56,6 +60,17 @@ mod tooltip;
 pub mod tree;
 pub mod zoom_pan;
 
+pub use app_bar::AppBarConfig;
+pub use app_bar::AppBarEffect;
+pub use app_bar::AppBarEvent;
+pub use app_bar::AppBarMode;
+pub use app_bar::AppBarState;
+pub use app_bar::DEFAULT_APP_BAR_HEIGHT;
+pub use app_bar::DEFAULT_HIDE_THRESHOLD;
+pub use app_bar::DEFAULT_SHOW_THRESHOLD;
+pub use app_bar::DEFAULT_SNAP_THRESHOLD;
+pub use app_bar::attach_app_bar_header;
+pub use app_bar::attach_app_bar_scroll;
 pub use color_picker::ColorFormat;
 pub use color_picker::ColorOutcome;
 pub use color_picker::ColorPicker;
@@ -175,10 +190,10 @@ pub use floating::DEFAULT_MARGIN;
 pub use floating::FloatingPlacement;
 pub use floating::FloatingRect;
 pub use grip::Grip;
+pub use hover_gate::HoverGate;
 pub use listbox::Listbox;
 pub use listbox::ListboxItem;
 pub use listbox::ListboxItemState;
-pub use listbox::Menu;
 pub use listbox::MenuItem;
 pub use listbox::aria_listbox;
 pub use listbox::aria_option;
@@ -209,6 +224,17 @@ pub use markdown::aria_markdown_heading;
 pub use markdown::aria_markdown_task;
 pub use markdown::find_source_ranges;
 pub use markdown::markdown_highlight_key;
+pub use menu::Menu;
+pub use menu::MenuEntry;
+pub use menu::MenuEvent;
+pub use menu::MenuPhase;
+pub use menu::MenuState;
+pub use menu::SubmenuKeyAction;
+pub use menu::context_menu;
+pub use menu::decode_submenu_key;
+pub use menu::is_submenu_close_key;
+pub use menu::is_submenu_open_key;
+pub use menu::submenu_arrows;
 pub use menu_aim::AimMoveIntent;
 pub use menu_aim::MenuAimConfig;
 pub use menu_aim::MenuAimTracker;
@@ -240,9 +266,9 @@ pub use node_graph::{
     DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx, EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter,
     EdgeRouting, EdgeStroke, EdgeStyle, ErasedNodeGraph, GraphEdge, GraphEdgeId, GraphNode,
     GraphNodeId, GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace,
-    NodeGraph, NodeGraphChange, NodeGraphChangeHandler, NodeGraphConnectionValidator,
+    MarqueeAction, NodeGraph, NodeGraphChange, NodeGraphChangeHandler, NodeGraphConnectionValidator,
     NodeGraphEdgeLabelPressHandler, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction,
-    NodeGraphLook, NodeGraphNodeActivateHandler, NodeGraphPhase, NodeGraphReparentValidator,
+    NodeGraphLabel, NodeGraphLabelsFn, NodeGraphLook, NodeGraphNodeActivateHandler, NodeGraphPhase, NodeGraphReparentValidator,
     NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
     PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
     cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
@@ -316,6 +342,15 @@ pub use overlay::scrim_key;
 pub use overlay::scrim_tx;
 pub use overlay::trigger_key;
 pub use popover::Popover;
+pub use pull_to_refresh::DEFAULT_PULL_THRESHOLD;
+pub use pull_to_refresh::DEFAULT_REFRESH_ACTION_ID;
+pub use pull_to_refresh::DEFAULT_REFRESH_ACTION_LABEL;
+pub use pull_to_refresh::PullToRefreshConfig;
+pub use pull_to_refresh::PullToRefreshEffect;
+pub use pull_to_refresh::PullToRefreshEvent;
+pub use pull_to_refresh::PullToRefreshPhase;
+pub use pull_to_refresh::PullToRefreshState;
+pub use pull_to_refresh::attach_pull_to_refresh;
 pub use radio::RadioGroup;
 pub use radio::RadioItem;
 pub use radio::RadioItemState;
@@ -326,6 +361,7 @@ pub use roving::RovingOutcome;
 pub use rune::A11yAuditOptions;
 pub use rune::A11yAuditRule;
 pub use rune::A11yIssue;
+pub use rune::A11ySourceLocation;
 pub use scroll_bar::ScrollBarAria;
 pub use scroll_bar::ThumbGeometry;
 pub use scroll_bar::TrackPressAction;
@@ -435,6 +471,7 @@ pub use split_drag::clamp_ratio;
 pub use split_drag::clamp_value;
 pub use split_drag::is_primary_click;
 pub use split_drag::ratio_bounds;
+pub use split_drag::snap_value;
 pub use split_drag::step as step_split_drag;
 pub use split_drag::step_key as step_split_key;
 pub use swipe_row::DEFAULT_ACTION_WIDTH;

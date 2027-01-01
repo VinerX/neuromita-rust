@@ -90,6 +90,19 @@ fn bump_atlas_page(
         ],
     );
     bounds = union_bounds(bounds, info.rect_pt.map(|v| v * s));
+    if info.visible
+        && let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4])
+    {
+        bounds = union_bounds(
+            bounds,
+            [
+                (info.rect_pt[0] - slop[3]) * s,
+                (info.rect_pt[1] - slop[0]) * s,
+                (info.rect_pt[2] + slop[1]) * s,
+                (info.rect_pt[3] + slop[2]) * s,
+            ],
+        );
+    }
 
     let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
     let inh_i = rt.paint.inh_scratch[i];
@@ -115,7 +128,7 @@ fn bump_atlas_page(
         && info.unmasked
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
-        && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
+        && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none() && c.render_effect.is_none())
         && n.growth.is_none()
         && !(n.virtual_list()
             && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
@@ -143,7 +156,7 @@ fn bump_atlas_page(
     let mut layout_vis = base_common_ok
         && base_vis_ok
         && !n.vis_flags.no_pixel_snap()
-        && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
+        && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(crate::runtime::paint::keep::scan::invalidation::has_size_frac))
         && !(n.vis.tracks_press() && rt.scene_get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
         && (rt.scene.store().active_len() == 0 || !rt.scene.store().is_node_animating(n.id));
     let mut shift_off = common_ok
@@ -161,17 +174,18 @@ fn bump_atlas_page(
             .iter()
             .filter_map(|sp| sp.size)
             .fold(spec.style.size.max(spec.style.line_px()), f32::max);
-        let bleed = spec.paint_bleed_pt() * s;
+        let sc = if info.sc.is_finite() && info.sc > 0.0 { info.sc } else { 1.0 };
+        let bleed = spec.paint_bleed_pt() * sc * s;
         let pad_x = 2.0 + bleed;
-        let pad_y = 2.0 * em * s + 2.0 + bleed;
+        let pad_y = 2.0 * em * sc * s + 2.0 + bleed;
         let flow = laid.view();
-        let full_w = flow.full_width();
-        let full_h = text_height(spec, flow, s);
+        let full_w = flow.full_width() * sc;
+        let full_h = text_height(spec, flow, s) * sc;
         let er = crate::runtime::paint::content::clip::expand_text_line_layout_x(
             n,
             rt.node_inset(n),
             info.r,
-            1.0,
+            sc,
             s,
         );
         let tb = [
@@ -285,6 +299,20 @@ fn bump_atlas_page(
                 }
             } else if kind == Some(Kind::BackdropBlur) {
                 inst_keep_ok = false;
+            } else if kind == Some(Kind::Shadow)
+                && q.uv[2] >= 96.0
+                && q.uv[3] >= 96.0
+                && q.fade == [0; 4]
+                && (q.clip[0] > info.r[0] - 1.0
+                    || q.clip[1] > info.r[1] - 1.0
+                    || q.clip[2] < info.r[2] + 1.0
+                    || q.clip[3] < info.r[3] + 1.0)
+            {
+                // Clip-framed cutout shadows (`bands::push_shadow_hole`) encode whole-pixel frame
+                // edges in `q.clip`; repaint on shift so those edges stay aligned with `q.rect`.
+                has_clipped_shadow = true;
+                shift_vis = false;
+                layout_vis = false;
             } else if (kind == Some(Kind::Shadow)
                 || (has_outer_shadow
                     && kind == Some(Kind::Rect)

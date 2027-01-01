@@ -1,6 +1,5 @@
 //! Look up the hosting window, display HDR headroom, and drawable occlusion for a Metal layer.
 
-#[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -49,14 +48,38 @@ impl std::fmt::Debug for CachedWindow {
     }
 }
 
+/// Default host occlusion state: consult AppKit `NSWindow.occlusionState` on the main thread
+/// (or treat as non-occluded while an off-main-thread lease is active).
+pub(super) const HOST_OCCLUSION_AUTO: u8 = 0;
+/// Host explicitly marked the surface visible via `set_metal_surface_occluded(surface, false)`.
+pub(super) const HOST_OCCLUSION_VISIBLE: u8 = 1;
+/// Host explicitly marked the surface occluded via `set_metal_surface_occluded(surface, true)`.
+pub(super) const HOST_OCCLUSION_OCCLUDED: u8 = 2;
+
+/// Resolves an explicit host occlusion override or active off-main-thread lease without touching
+/// AppKit, returning `None` when the caller should fall back to `-[NSWindow occlusionState]`.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(super) const fn resolve_host_occlusion(host: u8, off_main_lease: bool) -> Option<bool> {
+    match host {
+        HOST_OCCLUSION_VISIBLE => Some(false),
+        HOST_OCCLUSION_OCCLUDED => Some(true),
+        _ if off_main_lease => Some(false),
+        _ => None,
+    }
+}
+
 impl MetalSurface {
     /// Whether the window hosting this surface's layer is fully covered or hidden, where
     /// `nextDrawable` would wait out its timeout for a vsync that never comes. On iOS the host
     /// stops its display link while the app is in the background, so there is nothing to check.
     #[cfg(target_os = "macos")]
     pub(super) fn is_occluded(&self) -> bool {
-        if self.off_main_lease.load(Ordering::Acquire) {
-            return self.host_occluded.load(Ordering::Acquire);
+        if let Some(occluded) = resolve_host_occlusion(
+            self.host_occluded.load(Ordering::Acquire),
+            self.off_main_lease.load(Ordering::Acquire),
+        ) {
+            return occluded;
         }
         let Some(_mtm) = occlusion_main_thread() else {
             return false;
@@ -150,7 +173,7 @@ fn require_main_thread(
         return Some(mtm);
     }
     warn_once.call_once(|| {
-        eprintln!(
+        rune_core::eprintln_lossy!(
             "rune: MetalSurface::{method}() was called off the main thread ({:?}); {effect}.",
             std::thread::current().id(),
         );
@@ -415,4 +438,121 @@ pub(in crate::metal) fn occluded(layer: &CALayer) -> bool {
         };
         read_ns_window_occluded(&window)
     })
+}
+
+#[cfg(target_os = "macos")]
+impl MetalSurface {
+    /// Lowers `CAMetalLayer.maximumDrawableCount` and evicts idle full-size back-buffer
+    /// `IOSurface`s without redrawing or touching the currently displayed front buffer.
+    ///
+    /// Core Animation keeps previously allocated `IOSurface`s in the layer's pool and image queue
+    /// after `setMaximumDrawableCount:2` alone, after cycling `drawableSize` without acquiring, and
+    /// after acquiring at the unchanged size without presenting. Cycling `drawableSize` through
+    /// `1×1`, acquiring and immediately dropping (never presenting) one `1×1` drawable, and
+    /// restoring the original `drawableSize` inside one action-disabled `CATransaction` collects
+    /// the idle full-size back buffers while keeping the last presented frame on screen intact.
+    ///
+    /// Caller must hold `self.layer_lock` and have verified `acquired_drawables == 0` with no GPU
+    /// submission in flight for this surface.
+    pub(super) fn demote_layer_drawables(&self, shared: &super::Shared, count: usize) {
+        let can_trim = !shared.is_lost()
+            && !shared.error_hub.is_destroyed_or_lost()
+            && !(self.off_main_lease.load(Ordering::Acquire)
+                && self.layer.presents_with_transaction());
+        super::in_disabled_transaction(|| {
+            self.layer.set_maximum_drawable_count(count);
+            if !can_trim {
+                return;
+            }
+            let size = self.layer.drawable_size();
+            if size.width.is_finite()
+                && size.height.is_finite()
+                && size.width >= 1.0
+                && size.height >= 1.0
+                && (size.width > 1.0 || size.height > 1.0)
+            {
+                self.layer.set_drawable_size(rune_objc::CGSize::new(1.0, 1.0));
+                autoreleasepool(|| {
+                    drop(self.layer.next_drawable());
+                });
+                self.layer.set_drawable_size(size);
+                self.post_evict.arm();
+            }
+        });
+    }
+}
+
+impl MetalSurface {
+    /// Releases `CAMetalLayer` drawables while the hosting window is hidden or minimised.
+    ///
+    /// Suppresses new acquires and unsubmitted `presentDrawable:` calls, shrinks `drawableSize` to
+    /// `1×1` inside an action-disabled `CATransaction` (without touching `CALayer.contents`, which
+    /// `CAMetalLayer` owns for its private `CAImageQueue`, and without flushing synchronously
+    /// while holding `layer_lock`), reaps completed submissions, and lowers `maximumDrawableCount`
+    /// to `2` once idle. Returns `true` when a drawable is still checked out or in flight on the
+    /// GPU so the caller can re-run after retirement drains.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(super) fn release_hidden_drawables(&self) -> bool {
+        let _layer_guard = self.layer_lock.lock();
+        let _ = self.present_gate.suppress_and_bump();
+        self.post_evict.reset();
+        self.drawables_released.store(true, Ordering::Release);
+        let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+        if let Some(shared) = &shared {
+            shared.reap();
+            shared.cancel_pace_wake(self.id);
+        }
+        self.wake_armed.store(false, Ordering::Release);
+        let still_busy = self.acquired_drawables.load(Ordering::Acquire) != 0
+            || shared.as_ref().is_some_and(|s| s.oldest_in_flight_surface(self.id).is_some());
+        super::in_disabled_transaction(|| {
+            self.layer.set_drawable_size(rune_objc::CGSize::new(1.0, 1.0));
+            if !still_busy && shared.is_some() {
+                // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
+                // safe here because `acquired_drawables == 0` and no GPU frame is in flight.
+                self.layer.set_maximum_drawable_count(2);
+            }
+        });
+        still_busy
+    }
+
+    /// Restores `CAMetalLayer.maximumDrawableCount` and `drawableSize` to the configured dimensions
+    /// and re-enables drawable acquisition and presentation.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(super) fn restore_hidden_drawables(&self, width: u32, height: u32) {
+        let _layer_guard = self.layer_lock.lock();
+        let was_shrunk = self.present_gate.is_suppressed()
+            || self.drawables_released.load(Ordering::Acquire);
+        let (shared, target_count) = match self.configured.lock().as_ref() {
+            Some(cfg) => (Some(cfg.shared.clone()), Some((cfg.max_in_flight + 1).clamp(2, 3))),
+            None => (None, None),
+        };
+        let can_lower = target_count == Some(2)
+            && self.acquired_drawables.load(Ordering::Acquire) == 0
+            && shared.as_ref().is_none_or(|s| {
+                s.reap();
+                s.oldest_in_flight_surface(self.id).is_none()
+            });
+        let (restored_w, restored_h) = (width.max(1), height.max(1));
+        let count_applied = target_count.is_none_or(|count| count > 2 || can_lower);
+        super::in_disabled_transaction(|| {
+            if let Some(count) = target_count
+                && (count > 2 || can_lower)
+            {
+                self.layer.set_maximum_drawable_count(count);
+            }
+            self.layer.set_drawable_size(rune_objc::CGSize::new(
+                f64::from(restored_w),
+                f64::from(restored_h),
+            ));
+        });
+        if let Some(cfg) = self.configured.lock().as_mut() {
+            (cfg.config.width, cfg.config.height) = (restored_w, restored_h);
+        }
+        if was_shrunk && (restored_w > 1 || restored_h > 1) {
+            self.post_evict.arm();
+        }
+        self.drawables_released.store(!count_applied, Ordering::Release);
+        self.present_gate.allow();
+    }
 }

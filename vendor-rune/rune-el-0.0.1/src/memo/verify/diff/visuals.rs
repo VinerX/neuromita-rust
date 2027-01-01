@@ -150,6 +150,7 @@ fn diff_visual_rare_extra(
         grid_caret_color,
         grid_color,
         dot_cycle,
+        glyph_run,
         pixels,
         pixels_fit,
         pixels_wrap,
@@ -169,12 +170,14 @@ fn diff_visual_rare_extra(
         group_motion,
         cache_key,
         scale_motion,
+        text_color_motion,
         rotate_motion,
         rotate_y_motion,
         rotate_x_motion,
         child_exit,
         child_exit_motion,
         child_exit_opacity_motion,
+        keep_own_exit,
         enter_delay,
         exit_delay,
         flight_fit,
@@ -196,9 +199,11 @@ fn diff_visual_rare_extra(
         brightness_motion,
         color_matrix,
         ignores_invert_colors,
+        font_smoothing,
         blend_mode,
         layer_filter,
         layer_mips,
+        layer_isolated,
         paint_contain,
         motion_snaps,
         reflow_motion,
@@ -212,11 +217,13 @@ fn diff_visual_rare_extra(
         rotate_y,
         rotate_x,
         perspective,
+        perspective_origin,
         slant,
         affine,
         transform_3d,
         mask,
         motion_blur,
+        render_effect,
         mark,
         screen_units,
         screen_box,
@@ -262,6 +269,7 @@ fn diff_visual_rare_extra(
     cmp_opt_eq!(a.grid_caret_color, grid_caret_color, "grid_caret_color");
     cmp_opt_eq!(a.grid_color, grid_color, "grid_color");
     cmp_opt_box!(a.dot_cycle, dot_cycle, "dot_cycle");
+    cmp_opt_box!(a.glyph_run, glyph_run, "glyph_run");
     let same_pixels = match (&a.pixels, pixels) {
         (None, None) => true,
         (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
@@ -298,6 +306,7 @@ fn diff_visual_rare_extra(
     cmp_opt_rc_eq!(a.group_motion, group_motion, "group_motion");
     cmp_opt_eq!(a.cache_key, cache_key, "cache_key", is_secure);
     cmp_opt_box!(a.scale_motion, scale_motion, "scale_motion");
+    cmp_opt_box!(a.text_color_motion, text_color_motion, "text_color_motion");
     cmp_opt_box!(a.rotate_motion, rotate_motion, "rotate_motion");
     cmp_opt_box!(a.rotate_y_motion, rotate_y_motion, "rotate_y_motion");
     cmp_opt_box!(a.rotate_x_motion, rotate_x_motion, "rotate_x_motion");
@@ -308,6 +317,7 @@ fn diff_visual_rare_extra(
         child_exit_opacity_motion,
         "child_exit_opacity_motion"
     );
+    cmp_eq!(a.keep_own_exit, keep_own_exit, "keep_own_exit");
     cmp_f32!(a.enter_delay, enter_delay, "enter_delay");
     cmp_f32!(a.exit_delay, exit_delay, "exit_delay");
     cmp_eq!(a.flight_fit, flight_fit, "flight_fit");
@@ -329,9 +339,11 @@ fn diff_visual_rare_extra(
     cmp_opt_box!(a.brightness_motion, brightness_motion, "brightness_motion");
     cmp_opt_box!(a.color_matrix, color_matrix, "color_matrix");
     cmp_opt_eq!(a.ignores_invert_colors, ignores_invert_colors, "ignores_invert_colors");
+    cmp_opt_eq!(a.font_smoothing, font_smoothing, "font_smoothing");
     cmp_eq!(a.blend_mode, blend_mode, "blend_mode");
     cmp_eq!(a.layer_filter, layer_filter, "layer_filter");
     cmp_eq!(a.layer_mips, layer_mips, "layer_mips");
+    cmp_eq!(a.layer_isolated, layer_isolated, "layer_isolated");
     cmp_opt_eq!(a.paint_contain, paint_contain, "paint_contain");
     cmp_eq!(a.motion_snaps, motion_snaps, "motion_snaps");
     cmp_eq!(a.reflow_motion, reflow_motion, "reflow_motion");
@@ -345,11 +357,13 @@ fn diff_visual_rare_extra(
     cmp_f32!(a.rotate_y, rotate_y, "rotate_y");
     cmp_f32!(a.rotate_x, rotate_x, "rotate_x");
     cmp_f32!(a.perspective, perspective, "perspective");
+    cmp_opt_eq!(a.perspective_origin, perspective_origin, "perspective_origin");
     cmp_f32!(a.slant, slant, "slant");
     cmp_opt_box!(a.affine, affine, "affine");
     cmp_opt_box!(a.transform_3d, transform_3d, "transform_3d");
     cmp_opt_box!(a.mask, mask, "mask");
     cmp_opt_box!(a.motion_blur, motion_blur, "motion_blur");
+    cmp_opt_box!(a.render_effect, render_effect, "render_effect");
     cmp_eq!(a.mark, mark, "mark");
     cmp_eq!(a.screen_units, screen_units, "screen_units");
     cmp_eq!(a.screen_box, screen_box, "screen_box");

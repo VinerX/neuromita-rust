@@ -49,6 +49,7 @@ path = '..\rune-hunspell'
 
 [dev-dependencies.rune-unicode]
 path = '..\rune-unicode'
+default-features = false
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
@@ -77,6 +78,7 @@ optional = true
 [target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.rune-unicode]
 path = '..\rune-unicode'
 optional = true
+default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.rune-hunspell]
 path = '..\rune-hunspell'
@@ -131,4 +133,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

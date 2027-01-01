@@ -4,7 +4,7 @@ use super::*;
 
 mod batch;
 pub(in crate::markdown) use batch::CodeCellTplCache;
-use batch::RowReq;
+pub(super) use batch::RowReq;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
@@ -104,9 +104,9 @@ pub(super) struct Columns {
 
 /// One row's unpadded `natural` and `fit` widths per column, cached so adding or editing a row
 /// measures only that row rather than every settled row in the table.
-struct RowWidths {
-    natural: Box<[f32]>,
-    fit: Box<[f32]>,
+pub(super) struct RowWidths {
+    pub(super) natural: Box<[f32]>,
+    pub(super) fit: Box<[f32]>,
 }
 
 /// Water-filling widths for [`TableShrink::WidestFirst`]: finds the common cap `t` so each column
@@ -189,7 +189,7 @@ pub(in crate::markdown) fn auto_layout(
             let k = (avail - narrowest) / (widest - narrowest);
             natural.iter().zip(fit).map(|(w, f)| f + (w - f).max(0.0) * k).collect()
         }
-        TableShrink::WidestFirst => widest_first_widths(natural, fit, avail),
+        TableShrink::WidestFirst | TableShrink::Optimal => widest_first_widths(natural, fit, avail),
     }
 }
 
@@ -203,7 +203,7 @@ struct PrefixWidths {
     fit: Box<[f32]>,
 }
 
-struct TableMetricCaches {
+pub(super) struct TableMetricCaches {
     widths: Budget<(u64, u64), Rc<Columns>>,
     row_widths: Budget<(u64, u64), Rc<RowWidths>>,
     prefix_widths: Budget<(u64, u64), PrefixWidths>,
@@ -231,7 +231,7 @@ impl TableMetricCaches {
     }
 }
 
-fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
+pub(super) fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
     rune::runtime_slot_with_trim(
         TableMetricCaches::new,
         Some(TableMetricCaches::rest),
@@ -342,7 +342,8 @@ impl Renderer<'_> {
             && self.can_use_pre(pb.flags, pb.links())
             && (pb.links().is_empty()
                 || (self.link_look.is_none()
-                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())))
+                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())
+                    && (self.link_mark.is_none() || self.link_keys.link_mark.is_some())))
         {
             let head_rkey = self.table_row_width_key(
                 &t.head,
@@ -352,24 +353,30 @@ impl Renderer<'_> {
                 inline_code_key,
                 mk,
             );
-            let mut kh = super::memo::PairHasher::new();
-            (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, head_rkey, body, self.s.text)
-                .hash(&mut kh);
-            (
-                inline_code_key,
-                mk,
-                self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
-                cap.to_bits(),
-                self.s.table_pad.map(f32::to_bits),
-                head_pad.map(f32::to_bits),
-                self.s.table_flush_left,
-            )
-                .hash(&mut kh);
-            if self.inline_text.is_some() {
-                let flow = self.flow.get();
-                (self.base_hash(), flow.lists, flow.quoted).hash(&mut kh);
-            }
-            let prefix_key = kh.finish128();
+            let make_prefix_key = |key_mk: crate::MetricsKey, key_head_rkey| {
+                let mut kh = super::memo::PairHasher::new();
+                (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, key_head_rkey, body, self.s.text)
+                    .hash(&mut kh);
+                (
+                    inline_code_key,
+                    key_mk,
+                    self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+                    self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
+                    self.s.link_icon.map(|v| v.map(f32::to_bits)),
+                    cap.to_bits(),
+                    self.s.table_pad.map(f32::to_bits),
+                    head_pad.map(f32::to_bits),
+                    self.s.table_flush_left,
+                    self.word_break,
+                )
+                    .hash(&mut kh);
+                if self.inline_text.is_some() {
+                    let flow = self.flow.get();
+                    (self.base_hash(), flow.lists, flow.quoted, flow.alert).hash(&mut kh);
+                }
+                kh.finish128()
+            };
+            let prefix_key = make_prefix_key(mk, head_rkey);
             let cached = caches.borrow_mut().prefix_widths.get(&prefix_key).cloned().filter(|c| {
                 c.measured <= rows.len()
                     && c.natural.len() == n
@@ -412,6 +419,7 @@ impl Renderer<'_> {
                 color: self.s.table_head_text,
                 store: true,
             });
+            let pre_inv = (start_idx == 0).then(rune::text::metrics_invalidation_epoch).flatten();
             let measured = self.measure_rows_batched(&reqs, n, head, body, true, &caches, &mut is_settled);
             for rw in &measured[..delta] {
                 if rw.natural.len() == n && rw.fit.len() == n {
@@ -436,7 +444,37 @@ impl Renderer<'_> {
                 fit: padded(&head_rw.fit, &body_fit),
             });
             let prefix_hash = pt.prefix_hash(rows.len());
-            if (prefix_hash.is_some() || fast_key.is_some()) && is_settled() {
+            // Keep a cold full prefix pass (`start_idx == 0`) under `post_mk` when only purely
+            // additive lazy font-slot loads (such as bundled Inter header weights) bumped
+            // `metrics_stamp` without advancing `metrics_invalidation_epoch`.
+            let store_mk = if !(prefix_hash.is_some() || fast_key.is_some()) {
+                None
+            } else if is_settled() {
+                Some(mk)
+            } else {
+                crate::settled_metrics_key(pre_epoch).filter(|_| {
+                    pre_inv.is_some() && pre_inv == rune::text::metrics_invalidation_epoch()
+                })
+            };
+            if let Some(store_mk) = store_mk {
+                let (store_prefix_key, store_fast_key) = if store_mk == mk {
+                    (prefix_key, fast_key)
+                } else {
+                    let post_head_rkey = self.table_row_width_key(
+                        &t.head,
+                        Some(&pt.head),
+                        (n, true, self.s.table_head_text),
+                        head,
+                        inline_code_key,
+                        store_mk,
+                    );
+                    let post_fk = fast_key.and_then(|_| {
+                        self.table_widths_fast_key(
+                            pb, n, sampled, rows.len(), head, body, inline_code_key, store_mk, cap, head_pad,
+                        )
+                    });
+                    (make_prefix_key(store_mk, post_head_rkey), post_fk)
+                };
                 let mut guard = caches.borrow_mut();
                 if let Some(prefix_hash) = prefix_hash {
                     let entry = PrefixWidths {
@@ -445,9 +483,9 @@ impl Renderer<'_> {
                         natural: body_natural.into_boxed_slice(),
                         fit: body_fit.into_boxed_slice(),
                     };
-                    guard.prefix_widths.insert(prefix_key, entry, 8 * n + 64);
+                    guard.prefix_widths.insert(store_prefix_key, entry, 8 * n + 64);
                 }
-                if let Some(fk) = fast_key {
+                if let Some(fk) = store_fast_key {
                     guard.widths.insert(fk, cols.clone(), 12 * n + 64);
                 }
             }
@@ -591,11 +629,22 @@ pub(super) struct Geometry {
     pub(super) inset: f32,
     pub(super) fixed: Option<(Vec<f32>, bool)>,
     pub(super) dir: Option<rune::Direction>,
+    pub(super) optimal: Option<Box<optimal::OptimalGeom>>,
 }
 
 impl Geometry {
     pub(super) fn widths(&self) -> Option<&[f32]> {
         self.fixed.as_ref().map(|(w, _)| w.as_slice())
+    }
+
+    #[inline]
+    pub(super) fn row_digest(&self) -> u64 {
+        self.optimal.as_deref().map_or(0, |o| o.digest)
+    }
+
+    #[inline]
+    pub(super) fn live_cols(&self, r: &Renderer<'_>) -> bool {
+        r.has_streaming_motion() || (self.optimal.is_some() && r.streaming_motion)
     }
 }
 
@@ -620,8 +669,29 @@ impl Renderer<'_> {
         // Sized exactly in the known text width, the rows scroll inside a frame that stays put,
         // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
         // inside it scrolls.
+        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
+        if s.table_shrink == TableShrink::Optimal
+            && self.scroll_wide
+            && let Some(w) = s.text_width
+        {
+            let col_w = if top_level { w } else { s.nested_wide_column_width(w) };
+            let text = (col_w - self.flow.get().inset).max(0.0);
+            let out = self.solve_optimal(data, n, text, inset, top_level, center, dir);
+            return Geometry {
+                cols,
+                total,
+                center,
+                nudge: out.nudge,
+                ring,
+                fill,
+                inset,
+                fixed: Some((out.widths, out.over)),
+                dir,
+                optimal: Some(out.geom),
+            };
+        }
         let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
-            let col_w = if top_level { w } else { s.prose_cap().map_or(w, |pw| pw.min(w)) };
+            let col_w = if top_level { w } else { s.nested_wide_column_width(w) };
             let text = (col_w - self.flow.get().inset).max(0.0);
             // In a wider column, a table that fits the prose measure keeps that measure (or hugs
             // its content at the measure's start edge, see `start_at_measure`) so it lines up with
@@ -637,18 +707,20 @@ impl Renderer<'_> {
             let card = widths.iter().sum::<f32>() + 2.0 * inset;
             (widths, over, text, card)
         });
-        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
         let nudge = match (fixed.as_ref(), s.prose_width.filter(|_| center)) {
             (Some(&(_, _, text, card)), Some(pw)) => {
                 let hang = if s.table_hang_text { inset + self.pad_left(0, s.table_pad[0]) } else { 0.0 };
-                let off = start_at_measure(text, pw, card, hang);
+                let off = match s.table_bleed {
+                    TableBleed::Symmetric => start_at_measure(text, pw, card, hang),
+                    TableBleed::EndFirst => optimal::end_first_nudge(text, pw, card, hang, None),
+                };
                 if dir == Some(rune::Direction::Rtl) { -off } else { off }
             }
             _ => 0.0,
         };
         let fixed = fixed.map(|(widths, over, _, _)| (widths, over));
 
-        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir }
+        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir, optimal: None }
     }
 }
 

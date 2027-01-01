@@ -45,7 +45,6 @@ pub use chunks::DrawChunkRef;
 #[doc(hidden)]
 pub use compressed::{BlockGpuTexture, BlockImageState};
 pub use compressed::ImageSlotTexture;
-#[cfg(any(target_os = "macos", target_os = "android"))]
 pub use head_control::PlainSubmitPinGuard;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use head_control::on_wasm_device_teardown;
@@ -194,6 +193,7 @@ impl Renderer {
         if self.uploads.disable_plain_image_view != disabled {
             self.uploads.disable_plain_image_view = disabled;
             self.uploads.srgb = None;
+            self.uploads.dither_mask = None;
         }
     }
 
@@ -640,6 +640,10 @@ impl Renderer {
                 || self.uploads.run_bounds.capacity() != rb_cap_before
             {
                 self.uploads.sync_gauge();
+            }
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            if !was_batched {
+                self.note_vulkan_pinned_kinds(device);
             }
         }
         let unchanged_len = if buffer_reallocated || self.uploads.buffer_gen != gen_before {

@@ -190,7 +190,8 @@ impl RuntimeCore {
             for &(a, end, p, bg_pad, _) in &lfx.0 {
                 let has_bg = p.bg.is_some_and(|c| c.a > 0.0) || p.ring.is_some_and(|(c, w)| c.a > 0.0 && w > 0.0);
                 let ul = p.underline.filter(|c| c.a > 0.0);
-                if !has_bg && ul.is_none() { continue; }
+                let rep = p.replacement_decoration().map(|d| (d, d.decoration_color().or(p.color).or(text_color).unwrap_or(spec.color))).filter(|&(_, c)| c.a > 0.0);
+                if !has_bg && ul.is_none() && rep.is_none() { continue; }
                 let pad = bg_pad.max(0.0) * s * tk;
                 let bg_fill = has_bg.then(|| premul(p.bg.unwrap_or(Color::TRANSPARENT), b.o, srgb));
                 let ring = p.ring.filter(|&(c, w)| c.a > 0.0 && w > 0.0).map(|(c, w)| (premul(c, b.o, srgb), w * s * tk));
@@ -215,10 +216,24 @@ impl RuntimeCore {
                         }
                     }
                     if let Some(fill) = ul_fill {
-                        let ul_h = base_ul_h.min(pr[3]);
-                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h, pr[2], ul_h];
+                        let ul_h = p.underline_thickness.map_or(base_ul_h, |t| (t * s * tk).max(1.0)).min(pr[3]);
+                        let ul_off = p.underline_offset.unwrap_or(0.0) * s * tk;
+                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h + ul_off, pr[2], ul_h];
                         if super::visibility::rect_in_clip(ul_rect, b.clip) {
                             self.instances.push(rect_inst(ul_rect, fill, 0.0, b.clip, b.fade));
+                        }
+                    }
+                    if let Some((d, c)) = rep {
+                        let h = d.decoration_thickness().map_or(base_ul_h, |t| (t * s * tk).max(1.0)).min(pr[3]);
+                        let off = d.decoration_offset().unwrap_or(0.0) * s * tk;
+                        let y = match d.decoration_line() {
+                            crate::text::DecorationLine::Underline => pr[1] + pr[3] - h + off,
+                            crate::text::DecorationLine::Strikethrough => pr[1] + (pr[3] - h) * 0.5 + off,
+                            crate::text::DecorationLine::Overline => pr[1] + off,
+                        };
+                        let r = [pr[0], y, pr[2], h];
+                        if super::visibility::rect_in_clip(r, b.clip) {
+                            self.instances.push(rect_inst(r, premul(c, b.o, srgb), 0.0, b.clip, b.fade));
                         }
                     }
                 });
@@ -249,7 +264,7 @@ impl RuntimeCore {
         if let Some((a, end)) = range_in(sel_ranges, i) {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
-            let radius = 2.0 * s * tk;
+            let radius = crate::SelectionStyle::radius_of(spec.cold.selection_style) * s * tk;
             let (instances, sel_rects) = (&mut self.instances, &mut self.paint.selection_rect_indices);
             pt.for_each_range_box(a, end, |r| {
                 let mut pr = tf.pixel_rect(r);

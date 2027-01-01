@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub(super) mod charset;
 mod samples;
 
 pub use samples::{SCRIPT_SAMPLES, script_sample};
@@ -18,7 +19,7 @@ use std::sync::OnceLock;
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 use crate::fonts::locale::{FallbackKey, Language, Script};
 
-use samples::preferred_otlayout_tag;
+pub(crate) use samples::{default_script_lang, preferred_otlayout_tag};
 
 #[repr(C)]
 struct FcConfig(c_void);
@@ -364,15 +365,15 @@ fn fc_weight_to_css(fc: f32) -> f32 {
 
 pub(super) struct FcFaceEntry {
     pub(super) path: PathBuf,
-    index: u32,
-    weight: f32,
-    weight_range: Option<(f32, f32)>,
-    slant: i32,
-    spacing: Option<i32>,
+    pub(super) index: u32,
+    pub(super) weight: f32,
+    pub(super) weight_range: Option<(f32, f32)>,
+    pub(super) slant: i32,
+    pub(super) spacing: Option<i32>,
 }
 
 pub(super) struct FcFamilyEntry {
-    name: String,
+    pub(super) name: String,
     pub(super) faces: Vec<FcFaceEntry>,
 }
 
@@ -515,13 +516,14 @@ impl FontconfigSystem {
         with_lowercase(name, |lower| self.by_lower.get(lower).copied())
     }
 
-    fn unique_paths(entry: &FcFamilyEntry) -> Vec<PathBuf> {
+    pub(super) fn unique_paths(entry: &FcFamilyEntry) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for face in &entry.faces {
             if !out.contains(&face.path) {
                 out.push(face.path.clone());
             }
         }
+        super::loaded_files::dedup_paths_by_inode(&mut out);
         out
     }
 
@@ -681,7 +683,8 @@ impl FontconfigSystem {
         let Some(mut pat) = PatternGuard::new(lib) else {
             return Vec::new();
         };
-        let lang_guard = key.locale_str().and_then(|loc| LangSetGuard::new(lib, loc));
+        let lang = key.locale_str().or_else(|| default_script_lang(script));
+        let lang_guard = lang.and_then(|loc| LangSetGuard::new(lib, loc));
         let char_guard = script_sample(script).and_then(|s| CharSetGuard::from_sample(lib, s));
         if let Some(ref ls) = lang_guard {
             pat.add_langset(ls);

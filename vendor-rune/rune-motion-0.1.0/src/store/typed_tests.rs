@@ -114,16 +114,16 @@ fn pre_compaction_dead_track_ids_never_alias_survivors_or_fresh_allocations() {
     let survivor = NodeId(500);
     let box_rect = Rect::new(0.0, 0.0, 20.0, 20.0);
     scene.insert(stay, NodeSpec::new(box_rect), Mount::Initial);
-    scene.set(stay, prop::OPACITY, 0.25);
+    scene.seed_track(stay, prop::OPACITY, 0.25);
     scene.insert(dead, NodeSpec::new(box_rect), Mount::Initial);
-    scene.set(dead, prop::OPACITY, 0.35);
+    scene.seed_track(dead, prop::OPACITY, 0.35);
     for i in 10..210u64 {
         let id = NodeId(i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
     scene.insert(survivor, NodeSpec::new(box_rect), Mount::Initial);
-    scene.set(survivor, prop::OPACITY, 0.75);
+    scene.seed_track(survivor, prop::OPACITY, 0.75);
     scene.set(survivor, prop::SCALE, 1.25);
     scene.frame_at(0.0);
 
@@ -230,7 +230,7 @@ fn idle_shrink_to_live_preserves_live_external_and_phase_animator_track_ids() {
     for i in 1000..1200u64 {
         let id = NodeId(i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
 
     let ext_node = NodeId(1);
@@ -261,7 +261,7 @@ fn idle_shrink_to_live_preserves_live_external_and_phase_animator_track_ids() {
     for i in 2000..2200u64 {
         let id = NodeId(i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
     let trailing_dead = scene.store().track_id(NodeId(2199), prop::OPACITY).expect("trailing track");
 
@@ -585,7 +585,7 @@ fn release_flushes_due_sanitizes_bounds_sets_logical_end_and_clears_scene_owned(
     let mut scene = Scene::new();
     let sn = NodeId(30);
     scene.insert(sn, NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)), Mount::Initial);
-    scene.set(sn, prop::OPACITY, 0.5);
+    scene.seed_track(sn, prop::OPACITY, 0.5);
     let stid = scene.store().track_id(sn, prop::OPACITY).unwrap();
     assert!(scene.store().is_scene_owned(stid));
     let rtid = scene.store_mut().release(sn, prop::OPACITY, 0.0, Release::Decay(Decay::IOS_NORMAL));
@@ -896,4 +896,88 @@ fn is_node_animating_and_fused_fingerprint_match_across_active_counts() {
     assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (true, fp));
     store.remove(frame_only, prop::FRAME);
     assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (false, fp));
+}
+
+#[test]
+fn pending_tail_keeps_keyframes_linear_and_preserves_order_drain_cancel_and_compact() {
+    use crate::keyframes::Keyframes;
+    use crate::value::Rect;
+
+    let mut store = AnimationStore::new();
+    let n = NodeId(1);
+    let end_rect = Rect::new(10.0, 20.0, 30.0, 40.0);
+    let kf = Keyframes::new()
+        .linear(Rect::new(1.0, 2.0, 3.0, 4.0), 0.01)
+        .linear(end_rect, 0.01)
+        .repeat(2_048);
+
+    lanes::reset_pending_push_hops();
+    let id = store.play_keyframes(n, prop::FRAME, &kf).unwrap();
+    assert_eq!(lanes::pending_push_hops(), 0, "monotonic keyframe scheduling must append at tail in O(K)");
+    assert_eq!(store.target(n, prop::FRAME), Some(end_rect));
+    let l0 = store.t_lane0[id.index_usize()] as usize;
+    for l in l0..l0 + 4 {
+        let tail = store.l_pending_tail[l];
+        assert_ne!(tail, NONE);
+        assert_eq!(store.pending[tail as usize].next, NONE);
+    }
+    let pool_len = store.pending.len();
+    assert_eq!(pool_len, 4_096 * 4);
+
+    // Re-scheduling splices all 4_096 * 4 nodes back onto `pending_free` and reuses them in place.
+    let kf2 = Keyframes::new().linear(Rect::new(5.0, 6.0, 7.0, 8.0), 0.01).repeat(4_096);
+    lanes::reset_pending_push_hops();
+    store.play_keyframes(n, prop::FRAME, &kf2).unwrap();
+    assert_eq!(lanes::pending_push_hops(), 0);
+    assert_eq!(store.pending.len(), pool_len, "cancel_pending must recycle all spliced nodes");
+    assert_eq!(store.target(n, prop::FRAME), Some(Rect::new(5.0, 6.0, 7.0, 8.0)));
+    store.tick_at(100.0);
+    assert!(store.is_settled(id));
+    assert_eq!(store.get(n, prop::FRAME), Some(Rect::new(5.0, 6.0, 7.0, 8.0)));
+    for l in l0..l0 + 4 {
+        assert_eq!(store.l_pending[l], NONE);
+        assert_eq!(store.l_pending_tail[l], NONE);
+    }
+
+    // Out-of-order insertion (head, middle, equal-time tie, tail), partial/full drain, and active compact.
+    let mut store = AnimationStore::new();
+    let n2 = NodeId(2);
+    let id2 = store.set(n2, TEST_X, 0.0);
+    let t2 = id2.index_usize();
+    store.schedule(t2, 0, 2.0, 20.0, Curve::Instant, Blend::Merge, None);
+    store.schedule(t2, 0, 5.0, 50.0, Curve::Instant, Blend::Merge, None);
+    store.schedule(t2, 0, 5.0, 55.0, Curve::Instant, Blend::Merge, None); // equal-time tie stays after 50.0
+    store.schedule(t2, 0, 1.0, 10.0, Curve::Instant, Blend::Merge, None); // head insert
+    store.schedule(t2, 0, 3.0, 30.0, Curve::Instant, Blend::Merge, None); // middle insert
+    store.schedule(t2, 0, 6.0, 60.0, Curve::Instant, Blend::Merge, None); // tail append after out-of-order
+    store.commit_scheduled(t2, 6.0, 0);
+    assert_eq!(store.target(n2, TEST_X), Some(60.0));
+
+    // Trigger active-lane compaction (`compact_active_lanes`) while pending nodes are live.
+    for k in 10..200_u64 {
+        store.set(NodeId(k), TEST_X, k as f32);
+    }
+    for k in 10..200_u64 {
+        store.remove_node(NodeId(k));
+    }
+    assert_eq!(store.compact_with_remap(), None);
+    let l = store.t_lane0[t2] as usize;
+    let tail = store.l_pending_tail[l];
+    assert_ne!(tail, NONE);
+    assert_eq!(store.pending[tail as usize].next, NONE);
+    assert_eq!(store.target(n2, TEST_X), Some(60.0));
+
+    // Partial drains preserve tail; final drain clears both head and tail.
+    for (at, expected) in [(1.0, 10.0), (2.0, 20.0), (3.0, 30.0), (5.0, 55.0)] {
+        store.tick_at(at);
+        assert_eq!(store.get(n2, TEST_X), Some(expected));
+        assert_ne!(store.l_pending[l], NONE);
+        assert_ne!(store.l_pending_tail[l], NONE);
+        assert_eq!(store.target(n2, TEST_X), Some(60.0));
+    }
+    store.tick_at(6.0);
+    assert_eq!(store.get(n2, TEST_X), Some(60.0));
+    assert!(store.is_settled(id2));
+    assert_eq!(store.l_pending[l], NONE);
+    assert_eq!(store.l_pending_tail[l], NONE);
 }

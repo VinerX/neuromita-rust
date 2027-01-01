@@ -18,6 +18,7 @@ use winit::window::Window;
 
 #[doc(hidden)] pub mod controller;
 #[doc(hidden)] pub mod dispatch;
+#[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod keymap;
 #[doc(hidden)] pub mod present;
@@ -68,16 +69,18 @@ use crate::runtime::RuntimeCore;
         crate::platform::wayland::teardown::DisplayDeadSlot::Popup,
         mark_display_dead,
     );
+    ensure_event_hooks();
     register_shutdown();
 }
 
-/// Publishes the two host-side Wayland popup event hooks (`register_display_thread` and
-/// `consumes_parent_window_event`) into `platform::wayland::popup`.
+/// Publishes the host-side Wayland popup event hooks into `platform::wayland::popup`.
 #[doc(hidden)] pub fn ensure_event_hooks() {
     crate::platform::wayland::popup::register_event_hooks(
         crate::platform::wayland::popup::EventHooks {
             register_display_thread,
             consumes_parent_window_event,
+            destroy_for_parent_window,
+            destroy_for_parent_surface,
         },
     );
 }
@@ -366,6 +369,60 @@ thread_local! {
                 passive,
                 shadow_insets,
             },
+            None,
+            parent_surface_id,
+            SurfaceMode::Wgpu,
+        )
+    }
+}
+
+/// Opens a Wayland `xdg_popup` parented to a live `zwlr_layer_surface_v1` via
+/// `xdg_surface.get_popup(None, ...)` followed by `zwlr_layer_surface_v1.get_popup`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[doc(hidden)] pub fn open_for_layer_surface(
+    key: WirePopupKey,
+    parent: rune_host::platform::layer_shell::role::LayerPopupParent,
+    parent_popup: Option<PopupId>,
+    placement: &PopupPlacement,
+    scale_factor: f32,
+    grab: Option<WireGrabRequest>,
+    passive: bool,
+    shadow_insets: f32,
+) -> Result<OpenWireResult, PopupFallbackReason> {
+    verify_display_thread(parent.display_ptr, true)?;
+    if !surface::has_live_gpu() {
+        return Err(PopupFallbackReason::NoSurfaceRenderer);
+    }
+    let display_nn = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(parent.display_ptr))
+        .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_nn));
+    let (parent_layer_surface, parent_geometry, parent_surface_id) = if parent_popup.is_none() {
+        let layer_nn = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(parent.layer_surface_ptr))
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let geom = ParentGeometry::zero_origin(parent.logical_size.0, parent.logical_size.1);
+        (Some(layer_nn), Some(geom), Some(parent.surface_id))
+    } else {
+        (None, None, None)
+    };
+    // SAFETY: `verify_display_thread` confirmed this thread owns `display`'s `wl_display`, and
+    // `LayerSurface::drop` clears the published `LayerPopupParent` slot and calls
+    // `destroy_for_parent_surface` on this same UI thread before destroying the
+    // `zwlr_layer_surface_v1` or `wl_surface`.
+    unsafe {
+        open_raw_inner(
+            display,
+            RawOpenParams {
+                key,
+                parent_xdg_surface: None,
+                parent_geometry,
+                parent_popup,
+                placement,
+                scale_factor,
+                grab,
+                passive,
+                shadow_insets,
+            },
+            parent_layer_surface,
             parent_surface_id,
             SurfaceMode::Wgpu,
         )
@@ -381,6 +438,7 @@ thread_local! {
 #[doc(hidden)] pub unsafe fn open_raw_inner(
     display: RawDisplayHandle,
     req: RawOpenParams<'_>,
+    parent_layer_surface: Option<NonNull<c_void>>,
     parent_surface_id: Option<u32>,
     surface_mode: SurfaceMode,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
@@ -403,7 +461,7 @@ thread_local! {
             ),
             // SAFETY: guaranteed by `open_raw_inner` caller contract.
             DisplaySlot::Live(controller) => unsafe {
-                controller.open_popup(req, parent_surface_id, surface_mode)
+                controller.open_popup(req, parent_layer_surface, parent_surface_id, surface_mode)
             },
         }
     });
@@ -422,7 +480,7 @@ thread_local! {
     req: RawOpenParams<'_>,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     // SAFETY: forwarded from caller.
-    unsafe { open_raw_inner(display, req, None, SurfaceMode::NoneForWireTest) }
+    unsafe { open_raw_inner(display, req, None, None, SurfaceMode::NoneForWireTest) }
 }
 
 /// Test-only raw socket entry point with an injected spy [`PopupSurfaceFactory`].
@@ -437,7 +495,7 @@ thread_local! {
     factory: PopupSurfaceFactory,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     // SAFETY: forwarded from caller.
-    unsafe { open_raw_inner(display, req, None, SurfaceMode::Factory(factory)) }
+    unsafe { open_raw_inner(display, req, None, None, SurfaceMode::Factory(factory)) }
 }
 
 #[doc(hidden)] pub fn commit_configured(
@@ -636,6 +694,32 @@ thread_local! {
         return false;
     };
     consume_parent_event_inner(display_ptr, surface_id, kind)
+}
+
+/// Destroys all live Wayland `xdg_popup`s rooted at `(display_ptr, surface_id)` in strict
+/// topmost-first order before the parent surface is destroyed.
+#[doc(hidden)] pub fn destroy_for_parent_surface(display_ptr: usize, surface_id: u32) {
+    if !has_any_controller() {
+        return;
+    }
+    let (dropped_watch, wakers) = try_with_live_controller(display_ptr, |c| {
+        c.destroy_for_parent_surface(surface_id)
+    })
+    .unwrap_or((None, Vec::new()));
+    drop(dropped_watch);
+    invoke_wakers(wakers);
+}
+
+/// Destroys all live Wayland `xdg_popup`s rooted at `window` in strict topmost-first order before
+/// `window`'s `xdg_toplevel` / `xdg_surface` is destroyed.
+#[doc(hidden)] pub fn destroy_for_parent_window(window: &Window) {
+    if !has_any_controller() {
+        return;
+    }
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return;
+    };
+    destroy_for_parent_surface(display_ptr, surface_id);
 }
 
 #[doc(hidden)] pub fn drain_events(display_ptr: usize, host_id: u64) -> Vec<WirePopupEvent> {

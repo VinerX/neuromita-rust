@@ -54,6 +54,7 @@ pub(crate) struct Job<'a> {
     pub skew: u8,
     pub bold: bool,
     pub smooth: bool,
+    pub lum: u8,
 }
 
 #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
@@ -297,11 +298,8 @@ mod platform {
         has_hvgl
     }
 
-    fn descriptor_matches_face(desc: &CTFontDescriptor, exp: &FaceExpect) -> bool {
-        let Some(probe) = CTFont::with_font_descriptor(desc, 0.0, None) else {
-            return false;
-        };
-        if !ct_font_is_hvgl_only(&probe)
+    fn font_matches_face(probe: &CTFont, exp: &FaceExpect) -> bool {
+        if !ct_font_is_hvgl_only(probe)
             || usize::try_from(probe.glyph_count()).ok() != Some(usize::from(exp.num_glyphs))
             || probe.units_per_em() != u32::from(exp.upem)
         {
@@ -311,6 +309,10 @@ mod platform {
             let mut g = [0u16];
             probe.glyphs_for_characters(&[unit], &mut g) && g[0] == expected_gid
         })
+    }
+
+    fn descriptor_matches_face(desc: &CTFontDescriptor, exp: &FaceExpect) -> bool {
+        CTFont::with_font_descriptor(desc, 0.0, None).is_some_and(|p| font_matches_face(&p, exp))
     }
 
     /// Selects a descriptor matching `exp` and reports whether it came from an `fvar` named
@@ -366,12 +368,31 @@ mod platform {
         })
     }
 
+    fn select_direct_from_url(url: &CfRef<CFURL>, want: &str, exp: &FaceExpect) -> Option<CfRef<CTFontDescriptor>> {
+        let cf_name = CFString::from_str(want);
+        let vals = [url.as_type_ref(), cf_name.as_type_ref()];
+        // SAFETY: `kCTFontURLAttribute` and `kCTFontNameAttribute` are static CoreText attribute
+        // keys expecting `CFURL` and `CFString`; both values stay live for `from_pairs`.
+        let desc = unsafe {
+            let keys = [kCTFontURLAttribute.cast(), kCTFontNameAttribute.cast()];
+            CTFontDescriptor::with_attributes(&CFDictionary::from_pairs(&keys, &vals))
+        }?;
+        let probe = CTFont::with_font_descriptor(&desc, 0.0, None)?;
+        if probe.copy_post_script_name()?.to_string_utf8() != want { return None; }
+        // SAFETY: `probe` is live and `kCTFontURLAttribute` is a read-only attribute key.
+        let probe_url = url_from_attr(unsafe { probe.copy_attribute(kCTFontURLAttribute) })?;
+        (probe_url.cf_equal(url) && font_matches_face(&probe, exp)).then_some(desc)
+    }
+
     fn select_from_url(
-        url: &CFURL,
+        url: &CfRef<CFURL>,
         index: u32,
         exp: &FaceExpect,
         allow_index_fallback: bool,
     ) -> Option<(CfRef<CTFontDescriptor>, bool)> {
+        if let Some(desc) = exp.want_ps.as_deref().and_then(|w| select_direct_from_url(url, w, exp)) {
+            return Some((desc, false));
+        }
         let descriptors = create_font_descriptors_from_url(url)?;
         // SAFETY: `create_font_descriptors_from_url` returns `CTFontDescriptor` elements.
         unsafe { select_from_array(&descriptors, index, exp, allow_index_fallback) }
@@ -636,7 +657,7 @@ mod platform {
         })
     }
 
-    fn open_descriptor(
+    pub(super) fn open_descriptor(
         blob: &FontBlob,
         index: u32,
         font_ref: &FontRef<'_>,
@@ -734,7 +755,8 @@ mod platform {
         let Some(len) = w.checked_mul(h) else {
             return HvglRaster::Failed;
         };
-        let mut data = vec![0u8; len];
+        let (gray, bg) = crate::raster::macos::hvgl_raster_colors(job.smooth, job.lum);
+        let mut data = vec![bg; len];
         let Some(space) = CGColorSpace::new_device_gray() else {
             return HvglRaster::Failed;
         };
@@ -757,10 +779,11 @@ mod platform {
         context.set_should_antialias(true);
         context.set_allows_font_smoothing(job.smooth);
         context.set_should_smooth_fonts(job.smooth);
-        context.set_gray_fill_color(1.0, 1.0);
+        context.set_gray_fill_color(gray as CGFloat, 1.0);
         // CoreGraphics bitmap context is y-up from bottom-left; memory row 0 is the top row (`y1`).
         ct_font.draw_glyphs(&[glyph], &[CGPoint::new(-x0 + px, -y0 + py)], &context);
         drop(context);
+        crate::raster::macos::recover_hvgl_coverage(&mut data, gray, bg);
         if bold_r > 0.0 {
             data = synthetic_bold::dilate_alpha(&data, w, h, bold_r);
         }
@@ -780,6 +803,8 @@ mod platform {
     }
 }
 
+mod bounds;
+pub use bounds::average_glyph_y_midpoint_em;
 pub use platform::Faces;
 pub(crate) use platform::rasterize_alpha;
 

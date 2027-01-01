@@ -1,4 +1,4 @@
-//! Linux transient-parent and modal dialog window configuration.
+//! Transient-parent and modal dialog window configuration.
 
 use std::fmt;
 
@@ -12,8 +12,12 @@ use std::fmt;
 /// X11).
 ///
 /// Applied on Linux/BSD desktop backends (Wayland and X11) before the window maps on every native
-/// creation, including recreations after hide, close, or GPU release. Ignored on other platforms
-/// (reporting [`TransientOutcome::Unsupported`]).
+/// creation, including recreations after hide, close, or GPU release. On macOS,
+/// [`Self::Window`] is validated at creation and attached via
+/// `addChildWindow:ordered:NSWindowAbove` when shown (detached on hide, close, or release); see
+/// [`WindowHandle::place_in_parent`](crate::WindowHandle::place_in_parent) to place and show a
+/// child synchronously. Foreign handles on macOS and all variants on other platforms report
+/// [`TransientOutcome::Unsupported`].
 ///
 /// ```no_run
 /// use rune::{App, AppSpec, TransientParent, WindowOptions, el};
@@ -117,7 +121,8 @@ impl TransientParent {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TransientOutcome {
-    /// The compositor or X server accepted the transient parent before the window mapped.
+    /// The windowing system accepted the transient parent (on macOS, a live
+    /// [`TransientParent::Window`] was validated and attaches when shown).
     Applied,
     /// The requested parent no longer exists, was rejected by the compositor/server, or was
     /// invalid (for example a revoked `xdg_foreign_v2` handle, a closed
@@ -125,7 +130,7 @@ pub enum TransientOutcome {
     ParentGone,
     /// Transient parenting is unsupported on this platform, backend, or compositor, or the parent
     /// targets a different windowing backend (for example an X11 XID on Wayland, a compositor
-    /// without `zxdg_importer_v2`, or a non-Linux platform).
+    /// without `zxdg_importer_v2`, a foreign handle on macOS, or an unsupported platform).
     Unsupported,
 }
 
@@ -155,11 +160,24 @@ impl TransientOutcome {
     }
 }
 
+/// Shared callback invoked when a mapped window's imported Wayland `xdg-foreign` parent is later
+/// destroyed by the compositor.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TransientParentLostHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for TransientParentLostHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TransientParentLostHook(..)")
+    }
+}
+
 /// Per-window transient-parent and modal configuration carried across creation and recreation.
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct TransientSpec {
     #[doc(hidden)] pub parent: Option<TransientParent>,
     #[doc(hidden)] pub modal: Option<bool>,
+    #[doc(hidden)] pub on_parent_lost: Option<TransientParentLostHook>,
 }
 
 impl TransientSpec {
@@ -168,7 +186,7 @@ impl TransientSpec {
         self.modal.unwrap_or(false)
     }
 
-    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     #[doc(hidden)] pub fn has_parent(&self) -> bool {
         self.parent.is_some()
     }
@@ -180,6 +198,9 @@ impl TransientSpec {
         if let Some(modal) = other.modal {
             self.modal = Some(modal);
         }
+        if let Some(on_parent_lost) = other.on_parent_lost {
+            self.on_parent_lost = Some(on_parent_lost);
+        }
     }
 }
 
@@ -190,9 +211,11 @@ impl super::WindowOptions {
     /// `.windows(...)`, or `.resize_edges(...)` settings already configured.
     ///
     /// Applied on Linux/BSD (Wayland `zxdg_importer_v2` / `xdg_toplevel.set_parent`, X11
-    /// `WM_TRANSIENT_FOR`) before the window maps on every native creation, including recreations.
-    /// Pair with [`.modal(true)`](Self::modal) for modal dialog hints. Ignored on other
-    /// platforms (reporting [`TransientOutcome::Unsupported`]).
+    /// `WM_TRANSIENT_FOR`) before the window maps on every native creation, including recreations,
+    /// and on macOS for [`TransientParent::Window`] via `addChildWindow:ordered:NSWindowAbove`
+    /// when shown (detached on hide, close, or release). Pair with [`.modal(true)`](Self::modal)
+    /// for modal dialog hints on Linux/BSD. Ignored on other platforms (reporting
+    /// [`TransientOutcome::Unsupported`]).
     pub fn transient_for(mut self, parent: impl Into<TransientParent>) -> Self {
         self.extra_mut().transient.parent = Some(parent.into());
         self
@@ -202,6 +225,21 @@ impl super::WindowOptions {
     /// Wayland, `_NET_WM_STATE_MODAL` on X11). Ignored on other platforms.
     pub fn modal(mut self, modal: bool) -> Self {
         self.extra_mut().transient.modal = Some(modal);
+        self
+    }
+
+    /// Registers a callback invoked once on the UI thread when a successfully imported Wayland
+    /// `xdg-foreign` parent ([`TransientParent::WaylandXdgForeign`]) is later destroyed
+    /// (`zxdg_imported_v2.destroyed`) while this window remains open.
+    ///
+    /// Does not fire for initial import rejection (check
+    /// [`WindowHandle::transient_outcome`](crate::WindowHandle::transient_outcome) for
+    /// [`TransientOutcome::ParentGone`]) or after the child window is torn down. The window stays
+    /// open so the app can choose whether to close, cancel, or continue. Ignored on other
+    /// platforms and for non-foreign parents.
+    pub fn on_transient_parent_lost(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.extra_mut().transient.on_parent_lost =
+            Some(TransientParentLostHook(std::sync::Arc::new(f)));
         self
     }
 }
@@ -215,7 +253,9 @@ impl<S: 'static> crate::App<S> {
     /// `set_parent_of`, while in-process windows use `xdg_toplevel.set_parent`, before the first
     /// buffer commit. On X11, the window is created hidden so `WM_TRANSIENT_FOR` (and
     /// `_NET_WM_STATE_MODAL` when [`.modal(true)`](Self::modal) is set) is committed and synced on
-    /// the X server before `MapWindow`. Read the result from
+    /// the X server before `MapWindow`. On macOS, [`TransientParent::Window`] is validated at
+    /// creation and attached via `addChildWindow:ordered:NSWindowAbove` when shown (detached on
+    /// hide, close, or release). Read the result from
     /// [`WindowHandle::transient_outcome`](crate::WindowHandle::transient_outcome) inside
     /// `on_window`, `on_created`, or `on_ready`. Ignored on other platforms.
     pub fn transient_for(mut self, parent: impl Into<TransientParent>) -> Self {
@@ -228,6 +268,19 @@ impl<S: 'static> crate::App<S> {
     /// creation. Ignored on other platforms.
     pub fn modal(mut self, modal: bool) -> Self {
         self.transient.modal = Some(modal);
+        self
+    }
+
+    /// Registers a callback invoked once on the UI thread when a successfully imported Wayland
+    /// `xdg-foreign` parent is later destroyed (`zxdg_imported_v2.destroyed`) while this window
+    /// remains open.
+    ///
+    /// Does not fire for initial import rejection (check
+    /// [`WindowHandle::transient_outcome`](crate::WindowHandle::transient_outcome) for
+    /// [`TransientOutcome::ParentGone`]) or after the child window is torn down. Ignored on other
+    /// platforms and for non-foreign parents.
+    pub fn on_transient_parent_lost(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.transient.on_parent_lost = Some(TransientParentLostHook(std::sync::Arc::new(f)));
         self
     }
 }

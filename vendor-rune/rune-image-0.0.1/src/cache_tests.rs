@@ -647,6 +647,60 @@ fn load_resized_and_file_resized_preserve_intrinsic_size_and_clamp_target_dimens
 }
 
 #[test]
+fn load_resized_and_file_resized_round_to_nearest_drawn_pixel() {
+    use crate::place::{SurfaceFit, SurfacePlace, placement_px};
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(400, 400, [40, 140, 220, 255]);
+    let path =
+        std::env::temp_dir().join(format!("rune-file-resized-round-{}.png", std::process::id()));
+    std::fs::write(&path, &png).expect("write temp png");
+
+    // 101 pt @ 1.25x = 126.25 px, which draws at 126 px (not 127 px from ceil).
+    // 101.2 pt @ 1.25x = 126.5 px and 126.499 pt @ 1x (126.5 on the 1/64 px grid) snap to 127 px.
+    for (size_pt, scale, expected) in [
+        ([101.0, 101.0], 1.25, [126, 126]),
+        ([101.2, 101.2], 1.25, [127, 127]),
+        ([126.499, 126.499], 1.0, [127, 127]),
+    ] {
+        let mem = cache.load_resized(png.clone(), size_pt, scale, SurfaceFit::Fit);
+        let file = cache.file_resized(&path, size_pt, scale, SurfaceFit::Fit);
+        assert_eq!(mem.wait(), Ok(expected), "load_resized {size_pt:?} @ {scale}");
+        assert_eq!(file.wait(), Ok(expected), "file_resized {size_pt:?} @ {scale}");
+        let (rect, _) = placement_px(
+            Some(SurfaceFit::Fit),
+            SurfacePlace::CENTRED,
+            size_pt,
+            (expected[0], expected[1]),
+            scale,
+            1.0,
+        )
+        .expect("finite placement");
+        assert_eq!([rect[2], rect[3]], [expected[0] as f32, expected[1] as f32]);
+    }
+
+    // Fractional target deduplicates with the matching exact device-pixel target.
+    let frac = cache.file_resized(&path, [101.0, 101.0], 1.25, SurfaceFit::Fit);
+    let exact = cache.file_resized(&path, [126.0, 126.0], 1.0, SurfaceFit::Fit);
+    assert!(Arc::ptr_eq(frac.state(), exact.state()));
+
+    // Non-square Stretch and Fill also round each axis to the nearest drawn pixel (126.25 x 63.125).
+    let stretched = cache.file_resized(&path, [101.0, 50.5], 1.25, SurfaceFit::Stretch);
+    let filled = cache.file_resized(&path, [101.0, 50.5], 1.25, SurfaceFit::Fill);
+    assert_eq!(stretched.wait(), Ok([126, 63]));
+    assert_eq!(filled.wait(), Ok([126, 126]));
+
+    // Non-positive and non-finite inputs clamp safely to 1 px.
+    for (pt, scale) in [(0.0, 2.0), (-8.0, 2.0), (8.0, -2.0), (f32::NAN, 2.0), (f32::INFINITY, 2.0)]
+    {
+        let img = cache.load_resized(png.clone(), [pt, pt], scale, SurfaceFit::Fit);
+        assert_eq!(img.wait(), Ok([1, 1]), "edge {pt} @ {scale}");
+    }
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn with_default_limits_applies_to_cache_loads_without_affecting_default_caches() {
     use crate::SurfaceFit;
 
@@ -727,6 +781,15 @@ fn svg_load_resized_stretch_and_load_mime_honor_default_limits() {
     assert_eq!(stretched.wait(), Ok([60, 40]));
     assert_eq!(stretched.intrinsic_size(), Some([16.0, 8.0]));
 
+    // SurfaceFit::ScaleDown caps SVG rasterization at the default preflight raster size (2x
+    // intrinsic, matching `ImageCache::load`, rather than `Fit`'s 48x24) and shrinks when smaller.
+    let capped = cache.load_resized(&svg[..], [32.0, 12.0], 2.0, SurfaceFit::ScaleDown);
+    assert_eq!(capped.wait(), Ok([32, 16]));
+    assert_eq!(capped.intrinsic_size(), Some([16.0, 8.0]));
+    let shrunk = cache.load_resized(&svg[..], [8.0, 8.0], 1.0, SurfaceFit::ScaleDown);
+    assert_eq!(shrunk.wait(), Ok([8, 4]));
+    assert_eq!(shrunk.intrinsic_size(), Some([16.0, 8.0]));
+
     // `load_mime("image/svg+xml")` must honor `ImageCache::with_default_limits`.
     let gpu_limits = ImageLimits::new().with_gpu_only(true).with_mips(false);
     let gpu_cache = ImageCache::new(Arc::new(|| {})).with_default_limits(gpu_limits);
@@ -735,4 +798,150 @@ fn svg_load_resized_stretch_and_load_mime_honor_default_limits() {
     assert_eq!(mime_svg.intrinsic_size(), Some([16.0, 8.0]));
     assert!(matches!(mime_svg.decoded_slot(), Some(Ok(crate::DecodedSlot::GpuOnly(_)))));
     assert_eq!(mime_svg.mip_count(), 1);
+}
+
+#[test]
+fn rgba_keyed_deduplicates_in_o1_without_converting_bytes_on_hit() {
+    let (tx, rx) = mpsc::channel();
+    let caller = std::thread::current().id();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(std::thread::current().id()).ok();
+    }));
+
+    // Large RGBA (> INLINE_RGBA_PIXELS) builds mips off the calling thread.
+    let large_pixels = [30u8, 140, 210, 255].repeat(128 * 128);
+    let large_key: ImageId = [0x43; 32];
+    let conversions = Arc::new(AtomicUsize::new(0));
+
+    let first = cache.rgba_keyed(
+        large_key,
+        128,
+        128,
+        CountingBytes { bytes: large_pixels.clone(), conversions: conversions.clone() },
+    );
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "cache miss converts bytes once");
+    let worker = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_ne!(worker, caller, "large rgba_keyed decode must run off the calling thread");
+    assert_eq!(first.wait(), Ok([128, 128]));
+    assert!(first.is_ready());
+    let (w, h, out) = first.to_rgba().unwrap();
+    assert_eq!((w, h), (128, 128));
+    assert_eq!(&out[..4], &[30, 140, 210, 255]);
+
+    let sweeps_before = cache.entries.lock().unwrap().sweeps();
+    let len_before = cache.entries.lock().unwrap().len();
+
+    // Cache hit must not convert bytes, re-wake, or bump sweeps/entries.
+    let hit_counted = cache.rgba_keyed(
+        large_key,
+        128,
+        128,
+        CountingBytes { bytes: large_pixels, conversions: conversions.clone() },
+    );
+    assert!(Arc::ptr_eq(first.state(), hit_counted.state()));
+    assert_eq!(first.id(), hit_counted.id());
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "cache hit must not invoke Into<Arc<[u8]>>");
+
+    // Cache hit with a panicking Into<Arc<[u8]>> proves O(1) lookup without reading/converting bytes.
+    let hit_never = cache.rgba_keyed(large_key, 0, 0, NeverConvert);
+    assert!(Arc::ptr_eq(first.state(), hit_never.state()));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty), "cache hit must not re-wake");
+    assert_eq!(cache.entries.lock().unwrap().sweeps(), sweeps_before);
+    assert_eq!(cache.entries.lock().unwrap().len(), len_before);
+
+    // Small RGBA (<= INLINE_RGBA_PIXELS) finishes inline on the calling thread and hits in O(1).
+    let small_key: ImageId = [0x44; 32];
+    let small = cache.rgba_keyed(small_key, 4, 4, vec![200u8; 4 * 4 * 4]);
+    assert!(small.is_ready(), "small rgba_keyed must finish inline like rgba");
+    assert_eq!(small.wait(), Ok([4, 4]));
+    let small_hit = cache.rgba_keyed(small_key, 4, 4, NeverConvert);
+    assert!(Arc::ptr_eq(small.state(), small_hit.state()));
+}
+
+#[test]
+fn rgba_keyed_is_domain_separated_from_rgba_load_keyed_and_distinct_keys() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let rgba_bytes = [200u8, 50, 80, 255].repeat(12 * 10);
+    let png = encode_test_png(12, 10, [200, 50, 80, 255]);
+    let shared_key: ImageId = [0x55; 32];
+
+    let unkeyed_rgba = cache.rgba(12, 10, rgba_bytes.clone());
+    let keyed_encoded = cache.load_keyed(shared_key, png);
+    let keyed_rgba = cache.rgba_keyed(shared_key, 12, 10, rgba_bytes.clone());
+    // Even passing another method's derived ImageId as the caller key must not collide.
+    let keyed_from_rgba_id = cache.rgba_keyed(unkeyed_rgba.id(), 12, 10, rgba_bytes.clone());
+    let keyed_from_load_id = cache.rgba_keyed(keyed_encoded.id(), 12, 10, rgba_bytes.clone());
+    let keyed_other = cache.rgba_keyed([0x99; 32], 12, 10, rgba_bytes);
+
+    let all = [
+        &unkeyed_rgba,
+        &keyed_encoded,
+        &keyed_rgba,
+        &keyed_from_rgba_id,
+        &keyed_from_load_id,
+        &keyed_other,
+    ];
+    for img in all {
+        assert_eq!(img.wait(), Ok([12, 10]));
+    }
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a.id(), b.id());
+            assert!(!Arc::ptr_eq(a.state(), b.state()));
+        }
+    }
+}
+
+#[test]
+fn rgba_keyed_eviction_reload_errors_and_poison_recovery() {
+    let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+    let px_a = [255u8, 0, 0, 255].repeat(16 * 8);
+    let px_b = [0u8, 255, 0, 255].repeat(24 * 12);
+    let key_v1: ImageId = [0x61; 32];
+    let key_v2: ImageId = [0x62; 32];
+
+    let img_v1 = cache.rgba_keyed(key_v1, 16, 8, px_a);
+    assert_eq!(img_v1.wait(), Ok([16, 8]));
+    let id_v1 = img_v1.id();
+
+    let img_v2 = cache.rgba_keyed(key_v2, 24, 12, px_b.clone());
+    assert_eq!(img_v2.wait(), Ok([24, 12]));
+    assert_ne!(id_v1, img_v2.id());
+
+    // Dropping all handles for key_v1 releases the cached State so a fresh call reloads.
+    drop(img_v1);
+    let conversions = Arc::new(AtomicUsize::new(0));
+    let reloaded = cache.rgba_keyed(
+        key_v1,
+        24,
+        12,
+        CountingBytes { bytes: px_b.clone(), conversions: conversions.clone() },
+    );
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "re-load after drop must convert new bytes");
+    assert_eq!(reloaded.id(), id_v1, "derived cache id for key_v1 stays deterministic");
+    assert_eq!(reloaded.wait(), Ok([24, 12]));
+
+    // Explicit eviction removes the cached entry while keeping existing handles valid.
+    assert!(cache.evict(id_v1));
+    let after_evict = cache.rgba_keyed(key_v1, 24, 12, px_b);
+    assert_eq!(after_evict.id(), id_v1);
+    assert!(!Arc::ptr_eq(reloaded.state(), after_evict.state()));
+    assert_eq!(after_evict.wait(), Ok([24, 12]));
+
+    // Invalid buffers fail through Image::wait just like rgba.
+    let bad_len = cache.rgba_keyed([0x63; 32], 4, 4, vec![0u8; 4]);
+    assert!(bad_len.wait().is_err());
+    let bad_dim = cache.rgba_keyed([0x64; 32], crate::MAX_SIDE + 1, 1, Vec::new());
+    assert!(bad_dim.wait().is_err());
+
+    // Poisoned entries mutex still serves O(1) cache hits without panicking.
+    let cache_to_poison = cache.clone();
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = cache_to_poison.entries.lock().unwrap();
+        panic!("poison ImageCache::entries");
+    }));
+    assert!(poisoned.is_err());
+    assert!(cache.entries.lock().is_err());
+    let hit_after_poison = cache.rgba_keyed(key_v1, 0, 0, NeverConvert);
+    assert!(Arc::ptr_eq(after_evict.state(), hit_after_poison.state()));
 }

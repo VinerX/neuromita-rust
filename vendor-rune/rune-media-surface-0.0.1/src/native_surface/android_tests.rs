@@ -15,11 +15,17 @@ use abi::{
     AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM, AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT,
     AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420, AHARDWAREBUFFER_FORMAT_YCBCR_P010,
     AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-    AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT, AHardwareBufferDesc, AccessMask, AhbBarrierSpec,
-    AhbCacheKey, AhbFormatClass, AhbSlotRing, CacheLookup, ExternalQueueFamily, ImageLayout,
-    ImportCapabilities, ImportMode, MAX_CACHED_AHBS, PipelineStage, ReadTarget, TransferPhase,
-    VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT, VulkanAhbFormatInfo, plan_import_mode,
-    select_memory_type, select_ycbcr_linear_filter, validate_desc,
+    AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT, AHB_FORCE_COPY_ENV, AHardwareBufferDesc, AccessMask,
+    AhbBarrierSpec, AhbCacheKey, AhbFormatClass, AhbSlotRing, CacheLookup, ExternalQueueFamily,
+    ImageLayout, ImportCapabilities, ImportMode, ImportOptions, MAX_CACHED_AHBS, PipelineStage,
+    ReadTarget,
+    TransferPhase, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_B8G8R8A8_SRGB,
+    VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM,
+    VK_FORMAT_R16G16B16A16_SFLOAT, VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT,
+    VulkanAhbFormatInfo, direct_wgpu_format_for_vk_raw, is_powervr_adapter, normalize_ycbcr_crop,
+    plan_import_mode, plan_import_mode_with, ycbcr_sampling_dims,
+    resolve_prefer_copy, select_memory_type, select_ycbcr_linear_filter, unorm_twin_vk_format_raw,
+    validate_desc,
 };
 
 fn base_desc(format: u32) -> AHardwareBufferDesc {
@@ -44,8 +50,17 @@ fn android_contract_and_desc_abi_layout() {
     assert!(GpuFrameContract::ANDROID.oriented);
     assert!(GpuFrameContract::ANDROID.producer_acquire_fence);
 
+    let expected_align = if cfg!(all(target_arch = "x86", not(target_os = "windows"))) {
+        4
+    } else {
+        8
+    };
     assert_eq!(std::mem::size_of::<AHardwareBufferDesc>(), 40);
-    assert_eq!(std::mem::align_of::<AHardwareBufferDesc>(), 8);
+    assert_eq!(
+        std::mem::align_of::<AHardwareBufferDesc>(),
+        std::mem::align_of::<u64>()
+    );
+    assert_eq!(std::mem::align_of::<AHardwareBufferDesc>(), expected_align);
     assert_eq!(std::mem::offset_of!(AHardwareBufferDesc, width), 0);
     assert_eq!(std::mem::offset_of!(AHardwareBufferDesc, height), 4);
     assert_eq!(std::mem::offset_of!(AHardwareBufferDesc, layers), 8);
@@ -225,6 +240,7 @@ fn import_capabilities_helpers() {
         external_semaphore_fd: false,
         sampler_ycbcr_conversion: false,
         queue_family_foreign: true,
+        prefer_copy: false,
     };
     assert!(ahb_only.can_import());
     assert!(ahb_only.can_direct_sample());
@@ -235,6 +251,7 @@ fn import_capabilities_helpers() {
         external_semaphore_fd: true,
         sampler_ycbcr_conversion: true,
         queue_family_foreign: true,
+        prefer_copy: false,
     };
     assert!(full.can_import());
     assert!(full.can_direct_sample());
@@ -320,12 +337,14 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
         external_semaphore_fd: true,
         sampler_ycbcr_conversion: true,
         queue_family_foreign: true,
+        prefer_copy: false,
     };
     let no_ycbcr_caps = ImportCapabilities {
         external_memory_ahb: true,
         external_semaphore_fd: false,
         sampler_ycbcr_conversion: false,
         queue_family_foreign: true,
+        prefer_copy: false,
     };
 
     // 1. Standard RGB formats (including RGBX8 format 2 with opaque_alpha = true) pick DirectSample
@@ -434,6 +453,167 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
 }
 
 #[test]
+fn powervr_detection_and_force_copy_override() {
+    use rune_gpu::present_policy::{ARM_VENDOR_ID, IMAGINATION_VENDOR_ID, QUALCOMM_VENDOR_ID};
+
+    assert_eq!(AHB_FORCE_COPY_ENV, "RUNE_AHB_FORCE_COPY");
+    assert_eq!(IMAGINATION_VENDOR_ID, 0x1010);
+
+    assert!(is_powervr_adapter("IMG Rogue", IMAGINATION_VENDOR_ID));
+    assert!(is_powervr_adapter("PowerVR Rogue GE9215", 0));
+    assert!(is_powervr_adapter("powervr bxm-8-256", 0));
+    assert!(!is_powervr_adapter("IMG Rogue", 0x10101));
+    assert!(!is_powervr_adapter("Mali-G710", ARM_VENDOR_ID));
+    assert!(!is_powervr_adapter("Adreno (TM) 750", QUALCOMM_VENDOR_ID));
+
+    for truthy in ["1", "true", "TRUE", "on", "yes", " Yes "] {
+        assert!(resolve_prefer_copy(Some(truthy), false), "{truthy:?} should force copy");
+    }
+    for falsy in ["0", "false", "FALSE", "off", "no", " Off "] {
+        assert!(!resolve_prefer_copy(Some(falsy), true), "{falsy:?} should disable copy");
+    }
+    assert!(resolve_prefer_copy(None, true));
+    assert!(!resolve_prefer_copy(None, false));
+    assert!(resolve_prefer_copy(Some("auto"), true));
+    assert!(!resolve_prefer_copy(Some("auto"), false));
+}
+
+#[test]
+fn plan_import_mode_prefers_copy_when_requested_and_transfer_src_available() {
+    let copy_caps = ImportCapabilities {
+        external_memory_ahb: true,
+        external_semaphore_fd: true,
+        sampler_ycbcr_conversion: true,
+        queue_family_foreign: true,
+        prefer_copy: true,
+    };
+    let rgba = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM)).unwrap();
+    let rgbx = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM)).unwrap();
+    let sampled_and_transfer = VulkanAhbFormatInfo {
+        is_external: false,
+        external_format: 0,
+        direct_wgpu_format: Some(rune_gpu::TextureFormat::Rgba8Unorm),
+        is_ycbcr_format: false,
+        has_sampled_image: true,
+        has_sampled_filter_linear: true,
+        has_transfer_src: true,
+    };
+    assert_eq!(
+        plan_import_mode(rgba, sampled_and_transfer, copy_caps),
+        Ok(ImportMode::DirectCopy {
+            wgpu_format: rune_gpu::TextureFormat::Rgba8Unorm,
+            opaque_alpha: false,
+        })
+    );
+    assert_eq!(
+        plan_import_mode(rgbx, sampled_and_transfer, copy_caps),
+        Ok(ImportMode::DirectCopy {
+            wgpu_format: rune_gpu::TextureFormat::Rgba8Unorm,
+            opaque_alpha: true,
+        })
+    );
+
+    // Without TRANSFER_SRC, keep falling back to DirectSample when linear sampling is legal.
+    let sampled_only = VulkanAhbFormatInfo { has_transfer_src: false, ..sampled_and_transfer };
+    assert_eq!(
+        plan_import_mode(rgba, sampled_only, copy_caps),
+        Ok(ImportMode::DirectSample {
+            wgpu_format: rune_gpu::TextureFormat::Rgba8Unorm,
+            opaque_alpha: false,
+        })
+    );
+
+    // External/vendor YUV buffers still route through YcbcrBlit even when prefer_copy is set.
+    let vendor_yuv = validate_desc(&base_desc(0x7FA3_0C06)).unwrap();
+    let external_vk = VulkanAhbFormatInfo {
+        is_external: true,
+        external_format: 0x7FA3_0C06,
+        direct_wgpu_format: None,
+        is_ycbcr_format: false,
+        has_sampled_image: true,
+        has_sampled_filter_linear: true,
+        has_transfer_src: true,
+    };
+    assert_eq!(
+        plan_import_mode(vendor_yuv, external_vk, copy_caps),
+        Ok(ImportMode::YcbcrBlit { needs_ycbcr: true, opaque_alpha: true })
+    );
+}
+
+#[test]
+fn direct_vk_format_maps_srgb_twins_to_unorm() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rune_gpu::vk::Format as VkFormat;
+        assert_eq!(VK_FORMAT_R8G8B8A8_UNORM, VkFormat::R8G8B8A8_UNORM.as_raw());
+        assert_eq!(VK_FORMAT_R8G8B8A8_SRGB, VkFormat::R8G8B8A8_SRGB.as_raw());
+        assert_eq!(VK_FORMAT_B8G8R8A8_UNORM, VkFormat::B8G8R8A8_UNORM.as_raw());
+        assert_eq!(VK_FORMAT_B8G8R8A8_SRGB, VkFormat::B8G8R8A8_SRGB.as_raw());
+        assert_eq!(
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+            VkFormat::A2B10G10R10_UNORM_PACK32.as_raw()
+        );
+        assert_eq!(VK_FORMAT_R16G16B16A16_SFLOAT, VkFormat::R16G16B16A16_SFLOAT.as_raw());
+    }
+
+    assert_eq!(
+        direct_wgpu_format_for_vk_raw(VK_FORMAT_R8G8B8A8_UNORM),
+        Some(rune_gpu::TextureFormat::Rgba8Unorm)
+    );
+    assert_eq!(
+        direct_wgpu_format_for_vk_raw(VK_FORMAT_R8G8B8A8_SRGB),
+        Some(rune_gpu::TextureFormat::Rgba8Unorm)
+    );
+    assert_eq!(
+        direct_wgpu_format_for_vk_raw(VK_FORMAT_B8G8R8A8_UNORM),
+        Some(rune_gpu::TextureFormat::Bgra8Unorm)
+    );
+    assert_eq!(
+        direct_wgpu_format_for_vk_raw(VK_FORMAT_B8G8R8A8_SRGB),
+        Some(rune_gpu::TextureFormat::Bgra8Unorm)
+    );
+    assert_eq!(
+        direct_wgpu_format_for_vk_raw(VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+        Some(rune_gpu::TextureFormat::Rgb10a2Unorm)
+    );
+    assert_eq!(
+        direct_wgpu_format_for_vk_raw(VK_FORMAT_R16G16B16A16_SFLOAT),
+        Some(rune_gpu::TextureFormat::Rgba16Float)
+    );
+    assert_eq!(direct_wgpu_format_for_vk_raw(0), None);
+
+    assert_eq!(unorm_twin_vk_format_raw(VK_FORMAT_R8G8B8A8_SRGB), VK_FORMAT_R8G8B8A8_UNORM);
+    assert_eq!(unorm_twin_vk_format_raw(VK_FORMAT_B8G8R8A8_SRGB), VK_FORMAT_B8G8R8A8_UNORM);
+    assert_eq!(unorm_twin_vk_format_raw(VK_FORMAT_R8G8B8A8_UNORM), VK_FORMAT_R8G8B8A8_UNORM);
+    assert_eq!(unorm_twin_vk_format_raw(VK_FORMAT_B8G8R8A8_UNORM), VK_FORMAT_B8G8R8A8_UNORM);
+    assert_eq!(
+        unorm_twin_vk_format_raw(VK_FORMAT_R16G16B16A16_SFLOAT),
+        VK_FORMAT_R16G16B16A16_SFLOAT
+    );
+}
+
+#[test]
+fn ahb_cache_key_distinguishes_row_stride_without_buffer_id() {
+    let unpadded = AhbCacheKey {
+        buffer_id: None,
+        raw_ptr: 0x1000,
+        width: 1920,
+        height: 800,
+        stride: 1920,
+        ahb_format: AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+        usage: AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+    };
+    let padded = AhbCacheKey { stride: 2048, ..unpadded };
+    assert_ne!(unpadded, padded);
+
+    let mut ring: AhbSlotRing<u32> = AhbSlotRing::new();
+    let lease = ring.insert(unpadded, 1).expect("insert unpadded slot");
+    drop(lease);
+    assert_eq!(ring.lookup(padded, |_| true), CacheLookup::Miss);
+    assert!(matches!(ring.lookup(unpadded, |_| true), CacheLookup::Hit { value: 1, .. }));
+}
+
+#[test]
 fn direct_sample_barrier_plan_covers_foreign_and_external_fallback() {
     let qfi = 2;
     let acq_foreign = AhbBarrierSpec::plan_for(
@@ -503,6 +683,7 @@ fn ahb_slot_ring_reuses_idle_buffers_guards_in_flight_and_bounds_lru() {
             raw_ptr: ptr,
             width: 1220,
             height: 686,
+            stride: 1220,
             ahb_format: AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
             usage: AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
         }
@@ -593,6 +774,7 @@ fn direct_sample_release_ordering_drops_lease_then_ahb_then_on_release() {
         raw_ptr: 0x4200,
         width: 1920,
         height: 1080,
+        stride: 1920,
         ahb_format: AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
         usage: AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
     };
@@ -617,6 +799,147 @@ fn direct_sample_release_ordering_drops_lease_then_ahb_then_on_release() {
     drop(in_flight);
     assert_eq!(*events.lock().unwrap(), vec!["lease", "ahb_release", "on_release"]);
     assert!(matches!(ring.lookup(k, |_| true), CacheLookup::Hit { value: 1, .. }));
+}
+
+#[test]
+fn plan_import_mode_direct_samples_ycbcr_and_fails_closed_to_blit() {
+    use super::{NativeSurface, SurfaceImportPath};
+    let full = ImportCapabilities {
+        external_memory_ahb: true,
+        external_semaphore_fd: true,
+        sampler_ycbcr_conversion: true,
+        queue_family_foreign: true,
+        prefer_copy: false,
+    };
+    let powervr = ImportCapabilities { prefer_copy: true, ..full };
+    let no_ycbcr = ImportCapabilities { sampler_ycbcr_conversion: false, ..full };
+    let no_ahb = ImportCapabilities { external_memory_ahb: false, ..full };
+    assert!(full.can_direct_sample_ycbcr());
+    assert!(!powervr.can_direct_sample_ycbcr());
+    assert!(!no_ycbcr.can_direct_sample_ycbcr());
+    assert!(!no_ahb.can_direct_sample_ycbcr());
+
+    let direct_opts = ImportOptions { prefer_copy: false, allow_direct_ycbcr: true };
+    let export_opts = ImportOptions { prefer_copy: false, allow_direct_ycbcr: false };
+    let hint_copy = ImportOptions { prefer_copy: true, allow_direct_ycbcr: true };
+
+    let yuv8 = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420)).unwrap();
+    let p010 = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_YCBCR_P010)).unwrap();
+    let ext = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_IMPLEMENTATION_DEFINED)).unwrap();
+    let yuv_vk = VulkanAhbFormatInfo {
+        is_external: false,
+        external_format: 0,
+        direct_wgpu_format: None,
+        is_ycbcr_format: true,
+        has_sampled_image: true,
+        has_sampled_filter_linear: true,
+        has_transfer_src: false,
+    };
+    let ext_vk = VulkanAhbFormatInfo {
+        is_external: true,
+        external_format: 0x7FA3_0C06,
+        is_ycbcr_format: false,
+        ..yuv_vk
+    };
+    for (desc, vk) in [(yuv8, yuv_vk), (p010, yuv_vk), (ext, ext_vk)] {
+        let mode = plan_import_mode_with(desc, vk, full, direct_opts).unwrap();
+        assert_eq!(mode, ImportMode::DirectYcbcrSample { opaque_alpha: true });
+        assert_eq!(mode.import_path(), SurfaceImportPath::Direct);
+
+        for (caps, opts) in [(powervr, direct_opts), (full, export_opts), (full, hint_copy), (no_ahb, direct_opts)] {
+            let fb = plan_import_mode_with(desc, vk, caps, opts).unwrap();
+            assert_eq!(fb, ImportMode::YcbcrBlit { needs_ycbcr: true, opaque_alpha: true });
+            assert_eq!(fb.import_path(), SurfaceImportPath::Blit);
+        }
+        assert!(plan_import_mode_with(desc, vk, no_ycbcr, direct_opts).is_err());
+    }
+
+    // Non-YCbCr, non-wgpu RGB (e.g. R5G6B5) stays on the pooled blit even with allow_direct_ycbcr.
+    let rgb565 = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM)).unwrap();
+    let rgb565_vk = VulkanAhbFormatInfo { is_ycbcr_format: false, ..yuv_vk };
+    assert_eq!(
+        plan_import_mode_with(rgb565, rgb565_vk, full, direct_opts),
+        Ok(ImportMode::YcbcrBlit { needs_ycbcr: false, opaque_alpha: true })
+    );
+
+    // Per-frame prefer_copy is a hint for RGB: uses DirectCopy with TRANSFER_SRC, else DirectSample.
+    let rgba = validate_desc(&base_desc(AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM)).unwrap();
+    let rgba_vk = VulkanAhbFormatInfo {
+        direct_wgpu_format: Some(rune_gpu::TextureFormat::Rgba8Unorm),
+        is_ycbcr_format: false,
+        has_transfer_src: true,
+        ..yuv_vk
+    };
+    let copied = plan_import_mode_with(rgba, rgba_vk, full, hint_copy).unwrap();
+    assert_eq!(copied.import_path(), SurfaceImportPath::Copy);
+    let sampled_only = VulkanAhbFormatInfo { has_transfer_src: false, ..rgba_vk };
+    let direct = plan_import_mode_with(rgba, sampled_only, full, hint_copy).unwrap();
+    assert_eq!(direct.import_path(), SurfaceImportPath::Direct);
+
+    // Crop normalization & nearest-filter encoding for video_ycbcr.frag.
+    assert_eq!(normalize_ycbcr_crop([16.0, 8.0, 1920.0, 1080.0], [1952, 1088]), [
+        16.0 / 1952.0,
+        8.0 / 1088.0,
+        1920.0 / 1952.0,
+        1080.0 / 1088.0,
+    ]);
+    assert_eq!(ycbcr_sampling_dims([1920.0, 1080.0], false), [1920.0, 1080.0]);
+    assert_eq!(ycbcr_sampling_dims([1920.0, 1080.0], true), [-1920.0, -1080.0]);
+
+    // NativeSurface::last_import_path starts None and clears on clear().
+    let surface = NativeSurface::new();
+    assert_eq!(surface.last_import_path(), None);
+    surface.set_import_path(Some(SurfaceImportPath::Direct));
+    assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Direct));
+    surface.clear();
+    assert_eq!(surface.last_import_path(), None);
+}
+
+#[test]
+fn video_ycbcr_spirv_uses_combined_sampler_without_fetch_or_query() {
+    static VS: &rune_gpu::AlignedSpv<[u8]> =
+        &rune_gpu::AlignedSpv(*include_bytes!("../../shaders/vulkan/video_ycbcr_vs.spv"));
+    static FS: &rune_gpu::AlignedSpv<[u8]> =
+        &rune_gpu::AlignedSpv(*include_bytes!("../../shaders/vulkan/video_ycbcr_fs.spv"));
+
+    let scan = |words: &[u32], expected_exec_model: u32| {
+        assert!(words.len() >= 5);
+        assert_eq!(words[0], rune_gpu::builtin_spv::SPIRV_MAGIC);
+        assert_eq!(words[1], 0x0001_0000, "expected SPIR-V 1.0 for Vulkan 1.0/1.1+ Android");
+        assert!(words[3] > 0 && words[4] == 0);
+        let (mut i, mut entries, mut ops, mut offsets) = (5, 0usize, Vec::new(), Vec::new());
+        while i < words.len() {
+            let (wc, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+            assert!(wc >= 1 && i + wc <= words.len(), "malformed SPIR-V instruction at word {i}");
+            if op == 15 {
+                // OpEntryPoint: exec_model, id, "main\0"
+                assert_eq!(words[i + 1], expected_exec_model);
+                assert_eq!(words[i + 3], u32::from_le_bytes(*b"main"));
+                assert_eq!(words[i + 4] & 0xFF, 0);
+                entries += 1;
+            } else if op == 72 && wc >= 5 && words[i + 3] == 35 {
+                // OpMemberDecorate <struct> <member> Offset <bytes>
+                offsets.push((words[i + 2], words[i + 4]));
+            }
+            ops.push(op);
+            i += wc;
+        }
+        assert_eq!(entries, 1, "expected exactly one entry point");
+        (ops, offsets)
+    };
+
+    let (_vs_ops, vs_offsets) = scan(VS.as_words(), 0);
+    let (fs_ops, fs_offsets) = scan(FS.as_words(), 4);
+    assert!(fs_ops.contains(&27), "FS must declare OpTypeSampledImage (COMBINED_IMAGE_SAMPLER)");
+    assert!(fs_ops.contains(&88), "FS must sample with OpImageSampleExplicitLod");
+    for forbidden in [87u32, 89, 90, 95, 96, 97, 103, 104, 105] {
+        assert!(!fs_ops.contains(&forbidden), "FS must not emit forbidden SPIR-V opcode {forbidden}");
+    }
+    let expected_offsets: Vec<(u32, u32)> = (0..11).map(|m| (m, m * 16)).collect();
+    for mut offs in [vs_offsets, fs_offsets] {
+        offs.sort_unstable();
+        assert_eq!(offs, expected_offsets, "Uniforms std140 offsets must match 176-byte ABI");
+    }
 }
 #[cfg(target_os = "android")]
 mod android_target_tests {

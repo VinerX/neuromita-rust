@@ -163,7 +163,11 @@ use crate::frame::host_step::{
                 .take()
                 .is_none_or(|next| overlay.core.apply_content_resize_gpu(overlay.app, overlay.event_loop, next))
         }
-        #[cfg(any(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")), target_vendor = "apple"))]
+        #[cfg(any(
+            all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
+            target_vendor = "apple",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
         ReacquireReason::SurfaceUsage => {
             #[cfg(target_os = "macos")]
             {
@@ -206,6 +210,7 @@ use crate::frame::host_step::{
         overlay.core.sync_window_backdrop(overlay.app.rt_mut(), false);
     }
     overlay.core.take_window_requests(overlay.app.rt_mut());
+    overlay.core.begin_drag_out(overlay.app.rt_mut());
     overlay.core.sync_drop_feedback(overlay.app.rt_mut());
     overlay.core.clipboard.flush_core(overlay.app.rt_mut());
     overlay.core.sync_ime(overlay.app);
@@ -251,6 +256,8 @@ use crate::frame::host_step::{
     // copy or blit it into the drawable; otherwise record this frame's baseline for the next.
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     let present_input;
+    #[cfg(target_os = "windows")]
+    let part;
     {
         let rt = overlay.app.rt();
         let clear = [0.0; 4];
@@ -277,14 +284,35 @@ use crate::frame::host_step::{
             });
         }
         let fade_stops = rt.fade_stops();
-        let armed = !whole && overlay.looped.as_deref().is_some_and(|p| {
-            live.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas, fade_stops).is_ok()
-                && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
-        });
-        if !armed {
-            // Overlays only seed `Damage` for `can_patch_loop`; ordinary overlay frames draw whole,
-            // so skip instance diffing here (`in_place = false`).
-            let _ = live.damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, fade_stops, false);
+        #[cfg(target_os = "windows")]
+        {
+            part = super::damage::plan_and_arm_windows_overlay(
+                live,
+                renderer,
+                gpu,
+                rt,
+                overlay.looped.as_deref(),
+                size,
+                clear,
+                swap,
+                atlas,
+                fade_stops,
+                copy_dst,
+                whole,
+                overlay.prewarm,
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let armed = !whole && overlay.looped.as_deref().is_some_and(|p| {
+                live.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas, fade_stops).is_ok()
+                    && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
+            });
+            if !armed {
+                // Overlays only seed `Damage` for `can_patch_loop`; ordinary overlay frames draw whole,
+                // so skip instance diffing here (`in_place = false`).
+                let _ = live.damage.plan(renderer.last_instances(), &rt.instances, size, clear, swap, atlas, fade_stops, false);
+            }
         }
     }
     RenderPrep::Ready(PreparedOverlayFrame {
@@ -295,6 +323,10 @@ use crate::frame::host_step::{
         size,
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         present_input,
+        #[cfg(target_os = "windows")]
+        part,
+        #[cfg(target_os = "windows")]
+        present_rect: None,
         capture: None,
     })
 }
@@ -333,7 +365,14 @@ use crate::frame::host_step::{
         input.instances_only &= renderer.redraws_in_place(false).is_ok();
     }
     // Every frame, so a frame drawn whole leaves the renderer's kept frame behind.
-    renderer.damage_drawn().ok();
+    let drawn = renderer.damage_drawn();
+    #[cfg(target_os = "windows")]
+    {
+        prepared.present_rect =
+            super::damage::resolve_windows_overlay_present_rects(drawn, prepared.part.take());
+    }
+    #[cfg(not(target_os = "windows"))]
+    drawn.ok();
     let captures = overlay.app.rt_mut().take_frame_captures();
     if !captures.is_empty() {
         let (src_texture, can_copy) = match &live.alpha {
@@ -372,6 +411,8 @@ use crate::frame::host_step::{
         encoder,
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         present_input,
+        #[cfg(target_os = "windows")]
+        present_rect,
         mut capture,
         ..
     } = prepared;
@@ -508,6 +549,8 @@ use crate::frame::host_step::{
         want_present_feedback,
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         present_input,
+        #[cfg(target_os = "windows")]
+        present_rect,
         &mut overlay.core.on_materials,
     );
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

@@ -11,10 +11,23 @@ impl RuntimeCore {
         rect_pt: [f32; 4],
         (press_k, press_xy, press_anchor, press_off): (f32, Option<[f32; 2]>, [f32; 2], [f32; 2]),
     ) {
-        if !visible || effective_opacity <= 0.001 {
+        if effective_opacity <= 0.001 || (!visible && self.commit.virtuals.is_empty()) {
             return;
         }
         let n = self.tree.node(i);
+        if n.is_contents_active() {
+            return;
+        }
+        let (visible, rect_pt) = if n.virtual_list() {
+            self.virtual_list_hit_rect_cold(i, pinh_clip, visible, rect_pt)
+        } else if !visible {
+            return;
+        } else {
+            (visible, rect_pt)
+        };
+        if !visible {
+            return;
+        }
         let may_hit = n.vis_flags.hit()
             || n.vis_flags.raise()
             || n.handlers.get().is_some()
@@ -32,6 +45,7 @@ impl RuntimeCore {
             || self.is_line_widget_child(i)
             || n.text().and_then(|t| t.cold.get()).is_some_and(|c| {
                 !c.links.is_empty()
+                    || !c.span_hovers.is_empty()
                     || c.on_hover_offset.is_some()
                     || (self.tree.has_text_help && !c.helps.is_empty())
                     || (self.tree.has_icon_help && !c.pills.is_empty())
@@ -40,6 +54,81 @@ impl RuntimeCore {
             return;
         }
         self.register_node_hits_active(i, pinh_clip, (effective_opacity, visible), rect_pt, (press_k, press_xy, press_anchor, press_off));
+    }
+
+    /// Restores a growth-row virtual list container's true vertical hit span from its
+    /// `scene_origin`-shifted, possibly rebased painted `rect_pt`.
+    ///
+    /// Paint shifts a growth-row virtual list by `+virtual_growth_origin(i)` so mounted rows stay
+    /// in small scene coordinates, and rebasing omits `layout_origin` / `tail_omitted` spacers from
+    /// Taffy past `VIRTUAL_REBASE_THRESHOLD`. Without restoring both here, a rebased container's
+    /// painted box can sit entirely above the viewport (dropping `on_drag` and other container
+    /// hits), and a non-rebased container's bottom edge overshoots by `scene_origin`.
+    #[cold]
+    #[inline(never)]
+    fn virtual_list_hit_rect_cold(
+        &self,
+        i: usize,
+        pinh_clip: [f32; 4],
+        visible: bool,
+        mut rect_pt: [f32; 4],
+    ) -> (bool, [f32; 4]) {
+        const CLIP_SLACK_PT: f64 = 4_096.0;
+        let origin = self.virtual_growth_origin(i);
+        if origin == 0.0 {
+            return (visible, rect_pt);
+        }
+        let n = self.tree.node(i);
+        let (layout_origin, tail_omitted) = self
+            .commit
+            .virtuals
+            .get(n.path.as_str())
+            .filter(|v| v.uses_growth_rows() && v.is_rebased())
+            .map_or((0.0, 0.0), |v| (v.layout_origin, v.tail_omitted));
+        let sc = f64::from(self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4));
+        let y0 = f64::from(rect_pt[1]) - origin * sc;
+        // An active growth stack's `row_h` already subtracts `scene_before`
+        // (`scene_origin - layout_origin`), leaving only `tail_omitted` out of `rect_pt[3]`.
+        // Without `row_h`, `rect_pt[3]` uses Taffy's height, which omits both rebased spacers
+        // while still carrying the `+origin` shift.
+        let bottom_delta = if n.growth.is_some() && self.paint.row_h_at(i) >= 0.0 {
+            tail_omitted
+        } else {
+            layout_origin + tail_omitted - origin
+        };
+        let y1 = f64::from(rect_pt[3]) + bottom_delta * sc;
+        let s = f64::from(self.env.scale);
+        let (cx0, cy0, cx1, cy1) = if n.parent().is_some() && s > 0.0 && s.is_finite() {
+            (
+                f64::from(pinh_clip[0]) / s,
+                f64::from(pinh_clip[1]) / s,
+                f64::from(pinh_clip[2]) / s,
+                f64::from(pinh_clip[3]) / s,
+            )
+        } else {
+            (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
+        };
+        // Clamp huge restored extents near the parent clip in `f64` before narrowing so deep lists
+        // keep `f32` precision while preserving headroom for press offsets and `hit_slop`.
+        if cy0.is_finite() && cy1.is_finite() {
+            let ry1 = y1.min(cy1 + CLIP_SLACK_PT);
+            let ry0 = y0.max(cy0 - CLIP_SLACK_PT).min(ry1);
+            rect_pt[1] = ry0 as f32;
+            rect_pt[3] = ry1 as f32;
+        } else {
+            rect_pt[1] = y0 as f32;
+            rect_pt[3] = y1 as f32;
+        }
+        if visible {
+            return (true, rect_pt);
+        }
+        let now_visible = cx1 > cx0
+            && cy1 > cy0
+            && f64::from(rect_pt[2]) > cx0
+            && f64::from(rect_pt[0]) < cx1
+            && y1 > cy0
+            && y0 < cy1;
+        (now_visible, rect_pt)
     }
 
     #[inline(never)]
@@ -60,11 +149,12 @@ impl RuntimeCore {
         let drop_before = self.hit.drop_hits.len();
         let takes_overlay = n.vis_flags.hit();
         let takes_input_hit = !n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox");
+        let mut wheel_hit_behind_modal = false;
         if (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || takes_input_hit || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && !n.inert() && effective_opacity > 0.001 && visible
         {
@@ -73,6 +163,7 @@ impl RuntimeCore {
             // pointer events to the overlay for modal controls and click-outside dismissal, while
             // in-window `hits` stay gated on `modal_member(i)`.
             let modal_ok = self.modal_member(i);
+            wheel_hit_behind_modal = !modal_ok;
             if modal_ok || takes_overlay {
                 let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
                 let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
@@ -99,6 +190,9 @@ impl RuntimeCore {
                         ay + (rect_pt[3] - ay) / py,
                     ]
                 } else { rect_pt };
+                let rect_pt = if let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4]) {
+                    [rect_pt[0] - slop[3], rect_pt[1] - slop[0], rect_pt[2] + slop[1], rect_pt[3] + slop[2]]
+                } else { rect_pt };
                 let cr = [
                     rect_pt[0].max(c[0] / s),
                     rect_pt[1].max(c[1] / s),
@@ -110,7 +204,7 @@ impl RuntimeCore {
                 if modal_ok {
                     let full_text_hit = self.tree.node(i)
                         .text()
-                        .is_some_and(|t| t.cold.on_hover_offset.is_some());
+                        .is_some_and(|t| t.cold.on_hover_offset.is_some() || !t.cold.span_hovers.is_empty());
                     if full_text_hit || !self.push_link_hits(i, rect_pt, rect) {
                         self.hit.push_hit(node_id, rect);
                     }
@@ -149,13 +243,14 @@ impl RuntimeCore {
         // element with `pointer-events: none` does.
         let n = self.tree.node(i);
         if (self.hit.hits_len() > hits_before
+            || wheel_hit_behind_modal
             || n.scroll.is_some()
             || n.above.is_some()
             || n.is_portal_surface()
             || n.vis_flags.raise()
             || n.sticky.is_some()
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
-            && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
+            && !self.subtree_exiting(i) && self.wheel_allowed(i) && effective_opacity > 0.001 && visible
         {
             let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {

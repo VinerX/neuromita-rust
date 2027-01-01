@@ -19,7 +19,6 @@ mod custom;
 pub struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
 
 impl SharedWindowRequest {
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn from_any(payload: Box<dyn std::any::Any>) -> Self {
         Self(Rc::new(Cell::new(Some(payload))))
     }
@@ -190,10 +189,15 @@ tx_cold_fields! {
             scroll_offsets: Vec<crate::runtime::ScrollRequest>,
             /// Scroll viewports to release into decaying momentum (`Tx::fling` / `Tx::fling_with`): (key, velocity, options).
             scroll_flings: Vec<(String, [f32; 2], crate::el::ScrollFling)>,
+            /// Scroll viewports whose offset and active smooth-scroll target to shift (`Tx::shift_scroll_ends`):
+            /// `(key, offset_delta, target_delta, defer_upper_clamp)`.
+            scroll_shifts: Vec<(String, [f32; 2], [f32; 2], bool)>,
             /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
             scroll_stops: Vec<String>,
             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
             scroll_releases: Vec<String>,
+            /// Ordered `Tx::hold_key_at` (`Some((key, at))`) and `Tx::release_hold` (`None`) requests.
+            scroll_holds: Vec<(String, Option<(String, f64)>)>,
             /// Elements to hold where they show across this commit (`Tx::keep_on_screen`).
             keep_on_screen: Vec<String>,
             /// `Tx::fly_text`: (source, destination).
@@ -227,12 +231,16 @@ tx_cold_fields! {
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
+            auth_sessions: Vec<crate::auth_session::Call>,
             user_presence: Vec<crate::user_presence::Call>,
+            payments: Vec<crate::pay::Call>,
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,
             /// `Tx::dispatch_action`, in order.
             dispatch_actions: Vec<String>,
+            /// `Tx::point_in`, `Tx::press_in`, and `Tx::drag_in`, in order.
+            scoped_pointers: Vec<super::ScopedPointer>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
             /// `Tx::push_url` / `Tx::replace_url`, in call order.
@@ -249,8 +257,11 @@ tx_cold_fields! {
             /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
             url_schemes: Vec<crate::open_url::scheme::Request>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
+            drop_read_ops: Vec<crate::el::drop::PendingDropReadOp>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
+            /// Scoped `Tx` callbacks targeting another window key queued by [`Tx::in_window`].
+            in_window: Vec<super::WindowTxRequest>,
             /// [`Tx::recheck_held_drag`]: element selectors whose active held drag should hear a
             /// post-layout recheck tick on the next frame.
             recheck_held_drag: Vec<String>,
@@ -304,17 +315,25 @@ tx_cold_fields! {
             animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.
             font_smoothing: Option<crate::text::FontSmoothing>,
+            /// `Tx::set_text_tuning`.
+            text_tuning: Option<crate::text::TextTuning>,
             /// `Tx::set_wheel_glide`.
             wheel_glide: Option<bool>,
             /// `Tx::set_wheel_curve`.
             wheel_curve: Option<crate::WheelCurve>,
             /// `Tx::set_trackpad_momentum`.
             trackpad_momentum: Option<bool>,
+            /// `Tx::set_key_scroll`.
+            key_scroll: Option<crate::KeyScroll>,
+            /// `Tx::set_focus_reveal`.
+            focus_reveal: Option<crate::FocusReveal>,
         }
 
         replace {
             /// `Tx::offer_primary_selection`.
-            primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
+            primary_selection: Option<crate::clipboard::tx::PrimaryOfferRequest>,
+            /// `Tx::copy_find`: plain text for the macOS shared Find pasteboard (last call wins).
+            find_copy: Option<String>,
             /// `Tx::toggle_full_screen` and `Tx::set_full_screen`; the last call in a turn wins.
             full_screen: Option<FullScreenRequest>,
             title: Option<String>,
@@ -338,6 +357,8 @@ tx_cold_fields! {
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.
             document_edited: Option<bool>,
+            /// `Tx::set_standard_undo_state`: `Some(Some(state))` sets, `Some(None)` clears.
+            standard_undo_state: Option<Option<super::StandardUndoState>>,
             /// `Tx::set_confirm_leave`: opts in or out of the web `beforeunload` dirty guard.
             confirm_leave: Option<bool>,
             font_families: Option<(String, String)>,
@@ -357,10 +378,14 @@ tx_cold_fields! {
             app_hide: Option<(std::num::NonZeroU64, super::AppHideRequest)>,
             /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
             cursor_override: Option<Option<crate::Cursor>>,
+            /// `Tx::set_ime_area_override`: `Some(Some(rect))` overrides the active `El::ime_cursor` area, `Some(None)` clears.
+            ime_area_override: Option<Option<[f32; 4]>>,
             /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
             keymap_op: Option<super::KeymapTxOp>,
             /// `Tx::handoff_drag_out`: explicitly hand off the active in-app payload drag to an OS `drag_out` session.
             handoff_drag_out: Option<crate::DragItem>,
+            /// `Tx::start_drag_out`: promote a held primary `on_drag` press to an OS `drag_out` session.
+            start_drag_out: Option<crate::DragItem>,
         }
 
         custom {
@@ -390,6 +415,7 @@ tx_cold_fields! {
             /// Number of `Tx::history_back` calls queued in this transaction (saturating).
             history_backs: u32,
             clear_secret: bool,
+            clear_offer: rune_transfer::clipboard::ClearOfferRequest,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
             shell: Option<Shell>,
@@ -401,6 +427,8 @@ tx_cold_fields! {
             script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
             /// `Tx::set_family_features` / `clear_family_features`: pending `(family, features)` updates in order.
             family_feature_updates: Vec<(String, Vec<([u8; 4], u16)>)>,
+            /// `Tx::set_family_size_adjust` / `clear_family_size_adjust`: pending `(family, Option<factor>)` updates in order.
+            family_size_adjust_updates: Vec<(String, Option<f32>)>,
             /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
             select: Option<SelectRequest>,
             /// `select` came from an `El::on_selection_change` handler, so applying it must not queue
@@ -436,8 +464,6 @@ tx_cold_fields! {
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
             app_drag_pointer: Option<[f32; 2]>,
             shortcut_activation_token: Option<String>,
-            /// Focused mounted text field's layout snapshot during key dispatch, for [`Tx::input_visual_line`](super::Tx::input_visual_line) and [`Tx::input_at_visual_edge`](super::Tx::input_at_visual_edge).
-            input_visual: Option<Rc<super::InputVisualSnapshot>>,
             /// Logical endpoints (and lazy `TextSelection` materializer when covered by
             /// `El::virtual_document_copy`) for `Tx::virtual_document_selection` and
             /// `Tx::text_selection`.
@@ -446,8 +472,16 @@ tx_cold_fields! {
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
             /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
             retained_only: bool,
+            /// `Tx::defer_to_menu`: release an unclaimed key straight to the menu bar, skipping
+            /// outer `El::on_key` and `App::on_key` handlers.
+            defer_to_menu: bool,
             /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
             copy_writes: u32,
+            /// Tag of the synthetic input this handler is running for (`Tx::input_tag`).
+            input_tag: Option<Rc<str>>,
+            /// Tag attached to subsequent `Tx::point_in`, `Tx::press_in`, and `Tx::drag_in`
+            /// calls on this `Tx` (`Tx::set_input_tag`).
+            outgoing_input_tag: Option<Rc<str>>,
         }
     }
 
@@ -486,11 +520,13 @@ impl TxCold {
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
+            || !self.scroll_shifts.is_empty()
+            || self.scroll_holds.iter().any(|(_, op)| op.is_some())
     }
 
-    /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
+    /// Whether a stop, a stick-bottom release, a hold, a reveal or a destination waits for `finish_scroll_requests`.
     #[doc(hidden)] pub fn scrolls(&self) -> bool {
-        self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
+        self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty() || !self.scroll_holds.is_empty()
     }
 
     /// Whether any queued scroll request may affect `scroll_path` (fail-closed).
@@ -528,8 +564,10 @@ impl TxCold {
                 }
             })
             || self.scroll_flings.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_shifts.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
             || self.scroll_stops.iter().any(|k| scroll_selector_targets(scroll_path, k))
             || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
+            || self.scroll_holds.iter().any(|(k, _)| scroll_selector_targets(scroll_path, k))
     }
 
     /// Whether any non-reveal scroll request is queued (failing closed across selector targets).
@@ -538,8 +576,10 @@ impl TxCold {
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
+            || !self.scroll_shifts.is_empty()
             || !self.scroll_stops.is_empty()
             || !self.scroll_releases.is_empty()
+            || !self.scroll_holds.is_empty()
     }
 
     /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
@@ -560,6 +600,7 @@ impl TxCold {
             || self.field_menu_resolution.is_some()
             || self.popup_menu_resolution.is_some()
             || !self.drop_finishes.is_empty()
+            || !self.drop_read_ops.is_empty()
             || self.recover_panic
             || !self.recover_panic_at.is_empty()
             || !self.retained_invalidations.is_empty()

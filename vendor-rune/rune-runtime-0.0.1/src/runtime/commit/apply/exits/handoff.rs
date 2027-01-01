@@ -25,6 +25,42 @@ const INDEX_MASK: u32 = !REMOVED_TAG;
     }
 }
 
+/// Resolves `node`'s enter/exit transition against the view's `Cx::default_transition`.
+///
+/// An explicit `El::transition` always wins. An element that set `El::transition_motion` or
+/// `El::transition_opacity_motion` without `El::transition` keeps falling back to
+/// `Transition::opacity()` so a `Transition::none()` default does not silently disable it.
+#[inline]
+#[doc(hidden)] pub fn effective_transition(
+    node: &Node,
+    default_transition: Option<rune_motion::Transition>,
+) -> rune_motion::Transition {
+    if let Some(t) = node.transition() {
+        return t;
+    }
+    if node.transition_motion.is_some() || node.transition_opacity_motion.is_some() {
+        return rune_motion::Transition::opacity();
+    }
+    default_transition.unwrap_or_else(rune_motion::Transition::opacity)
+}
+
+/// Applies `Cx::default_transition` to a mounted node before it exits or re-enters when it
+/// declares no explicit transition or transition motion.
+#[inline]
+#[doc(hidden)] pub fn sync_default_exit_transition(
+    scene: &mut rune_motion::Scene,
+    node: &Node,
+    default_transition: Option<rune_motion::Transition>,
+) {
+    if let Some(dt) = default_transition
+        && node.transition().is_none()
+        && node.transition_motion.is_none()
+        && node.transition_opacity_motion.is_none()
+    {
+        scene.set_transition(node.id, dt);
+    }
+}
+
 #[inline]
 #[doc(hidden)] pub fn sync_transition_motion(scene: &mut rune_motion::Scene, id: NodeId, node: &Node) {
     match node.transition_motion.as_deref() {
@@ -55,9 +91,12 @@ fn carry_declarative_live(
         || scene.store().reduced_motion()
         || bound.enter.is_none_or(|a| a.is_instant());
     let snap_change = lands_all || tx.commit == Commit::Instant;
+    // A transition armed by an earlier commit that has not yet been latched by a frame is still
+    // pending: preserve its latch state across back-to-back commits with the same target.
+    let prev_pending_set = previous.is_pending_set();
     if bound.is_auto_open() {
         let measured = sanitize(local_h).unwrap_or(0.0);
-        let was_anim = scene.store().is_animating(old.id, prop);
+        let was_anim = scene.store().is_animating(old.id, prop) || prev_pending_set;
         bound.replace_target_f32(measured);
         if lands_all
             || (snap_change && !previous.is_auto_open())
@@ -81,7 +120,7 @@ fn carry_declarative_live(
         if lands_all || (snap_change && changed) {
             bound.seen = None;
         } else {
-            let was_anim = scene.store().is_animating(old.id, prop);
+            let was_anim = scene.store().is_animating(old.id, prop) || prev_pending_set;
             if (scene_access::get_custom(scene, old.id, prop).is_none() || (previous.is_auto_open() && !was_anim))
                 && let Some(cur) = old_local
             {
@@ -89,8 +128,10 @@ fn carry_declarative_live(
             }
             if changed {
                 bound.mark_pending_set();
-            } else {
+            } else if previous.is_seen_current() {
                 bound.mark_seen_current();
+            } else {
+                bound.seen = previous.seen;
             }
         }
     } else {
@@ -102,7 +143,11 @@ fn carry_declarative_live(
         } else if lands_all || (snap_change && new_bits != prev_bits) {
             bound.seen = None;
         } else if new_bits == prev_bits {
-            bound.mark_seen_current();
+            if previous.is_seen_current() {
+                bound.mark_seen_current();
+            } else {
+                bound.seen = previous.seen;
+            }
         } else {
             if scene_access::get_custom(scene, old.id, prop).is_none()
                 && let Some(cur) = old_local
@@ -296,6 +341,11 @@ fn clear_node_seen(n: &mut Node) {
                     crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
                     crate::live::Property::ConicAngle => { scene.store_mut().remove(old.id, P_CONIC_ANGLE); }
                     crate::live::Property::DashPhase => { scene.store_mut().remove(old.id, P_DASH_PHASE); }
+                    crate::live::Property::EffectData(lane) => { scene.store_mut().remove(old.id, P_EFFECT_DATA[usize::from(lane & 3)]); }
+                    crate::live::Property::ShaderF32(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_f32(off)); }
+                    crate::live::Property::ShaderVec2(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec2(off)); }
+                    crate::live::Property::ShaderVec4(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec4(off)); }
+                    crate::live::Property::ShaderColor(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_color(off)); }
                     crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
                     crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
                     crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use super::{NeedsGpu, Report, Target};
 use rune_image::pixels::ImageAtlas;
-use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, SpatialNode, SubtreeCapture};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, LayerRenderEffectDraw, SpatialNode, SubtreeCapture};
 use rune_text::{Atlas, FontSmoothing};
 
 const CPU_BOOT_DISABLED: &str =
@@ -251,6 +251,10 @@ impl<'a> Scene<'a> {
         self
     }
 
+    pub fn layer_render_effects(self, _effects: &'a [LayerRenderEffectDraw]) -> Self {
+        self
+    }
+
     pub fn effect_backdrops(self, _draws: &'a [EffectBackdropDraw]) -> Self {
         self
     }
@@ -280,7 +284,7 @@ impl<'a> Scene<'a> {
         self
     }
 
-    #[doc(hidden)]
+    /// Enables or disables element-local TPDF dithering for gradients and soft shadows (on by default).
     pub fn dither(self, _on: bool) -> Self {
         self
     }

@@ -23,9 +23,22 @@ pub(super) trait Backend {
         self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
     }
     fn primary_text(&mut self) -> Option<String> { None }
+    fn read_format_with(&mut self, mime: &str, opts: &super::ClipboardReadOptions) -> Result<Vec<u8>, super::ClipboardReadError> {
+        if opts.is_cancelled() { return Err(super::ClipboardReadError::Cancelled); }
+        opts.apply_to_bytes(self.read_format(mime))
+    }
     fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
+    fn read_primary_format_with(&mut self, mime: &str, opts: &super::ClipboardReadOptions) -> Result<Vec<u8>, super::ClipboardReadError> {
+        if opts.is_cancelled() { return Err(super::ClipboardReadError::Cancelled); }
+        opts.apply_to_bytes(self.read_primary_format(mime))
+    }
+    fn find_text(&mut self) -> Option<String> { None }
+    fn write_find_text(&mut self, _text: &str) {}
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
+    /// Clears the clipboard only if this backend still owns a non-secret selection (used when
+    /// `handles_own_lost_notice()` is true). Returns `Ok(true)` when a selection was cleared.
+    fn clear_if_owned(&mut self) -> Result<bool, String> { Ok(false) }
     /// True when `revision()` alone proves whether the clipboard still holds our last write
     /// without reading its contents back (iOS 16+, where background reads trigger the paste banner).
     fn revision_only_unchanged(&self) -> bool { false }
@@ -36,6 +49,10 @@ pub(super) trait Backend {
     fn holds_selection(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
     fn set_ownership_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_targets(&mut self, _timeout: std::time::Duration) -> super::ClipboardHandoffOutcome {
+        super::ClipboardHandoffOutcome::Skipped
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn is_alive(&self) -> bool { true }
 }

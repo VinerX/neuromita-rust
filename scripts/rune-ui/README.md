@@ -10,7 +10,7 @@ The native GUI owns an existing `DesktopRuntime` and launcher controller. `deskt
 cargo +1.100.0 build --locked --offline --bin neuromita
 .\target\debug\neuromita.exe
 .\target\debug\neuromita.exe --ui-preview --snap home.png --tree home.json --size 1440x900 --scale 1 --settle
-.\target\debug\neuromita.exe --ui-preview --script scripts/rune-ui/locale.json --snap english.png --tree english.json --size 1120x680 --scale 1 --settle --fps 10 --at 1.1
+.\target\debug\neuromita.exe --ui-preview --script scripts/rune-ui/locale.json --snap english.png --tree english.json --size 1120x680 --scale 1 --settle --fps 10 --at 2.0
 ```
 
 Semantic colors live in `theme.rs`. Declare active UI text in the sources registered in `localization/sources.json`. When retiring a declaration that still has translations, move its exact ID and source text to `localization/retained.json` as a pair. When reusing the ID in a view, remove the retained pair in the same change. Run `cargo +1.100.0 test --locked --offline --test onboarding localization::` to check the catalog. Live language changes await the Core settings persistence acknowledgement, then rebuild the view in place. Preview language changes are synchronous and exercise the same view localization without writing settings.

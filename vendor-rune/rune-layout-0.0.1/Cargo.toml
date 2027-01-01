@@ -87,6 +87,14 @@ name = "flex_column_clamp"
 path = "tests/flex_column_clamp.rs"
 
 [[test]]
+name = "flex_grow_pref_and_stretch"
+path = "tests/flex_grow_pref_and_stretch.rs"
+
+[[test]]
+name = "flex_wrap_rounding"
+path = "tests/flex_wrap_rounding.rs"
+
+[[test]]
 name = "grid"
 path = "tests/grid.rs"
 
@@ -179,4 +187,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

@@ -74,11 +74,13 @@ fn consts1() {
     check_val!(Win32::UI::WindowsAndMessaging::SM_CXDRAG);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CXFRAME);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CXPADDEDBORDER);
+    check_val!(Win32::UI::WindowsAndMessaging::SM_CXSCREEN);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CXSMICON);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CXVIRTUALSCREEN);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CYCURSOR);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CYDRAG);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CYFRAME);
+    check_val!(Win32::UI::WindowsAndMessaging::SM_CYSCREEN);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CYSMICON);
     check_val!(Win32::UI::WindowsAndMessaging::SM_CYVIRTUALSCREEN);
     check_val!(Win32::UI::WindowsAndMessaging::SM_DIGITIZER);
@@ -318,6 +320,7 @@ fn consts1() {
     check_val!(Win32::UI::Shell::TBPF_ERROR);
     check_val!(Win32::UI::Shell::TBPF_INDETERMINATE);
     check_val!(Win32::UI::Shell::TBPF_NOPROGRESS);
+    check_val!(Win32::UI::Shell::TBPF_NORMAL);
     check_val!(Win32::UI::Shell::TBPF_PAUSED);
     check_val!(Win32::UI::Input::KeyboardAndMouse::KLF_NOTELLSHELL);
     check_val!(Win32::UI::Input::KeyboardAndMouse::VK_B);

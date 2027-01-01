@@ -219,6 +219,7 @@ pub(super) struct ScaledGuard<'a> {
     caret_blink_wake_due: Option<f64>,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
+    sticky_frame: Option<inh::StickyFrameTable>,
     #[doc(hidden)] pub nodes: Option<SavedNodeScratch>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
@@ -268,6 +269,7 @@ fn store_scaled_paint_parts(dst: &mut ScaledPaint, parts: ScaledPaintParts) {
     replace_or_clear(&mut dst.layer_motion_blurs, parts.layer_motion_blurs);
     replace_or_clear(&mut dst.layer_scroll_fade_blurs, parts.layer_scroll_fade_blurs);
     replace_or_clear(&mut dst.layer_drop_shadows, parts.layer_drop_shadows);
+    replace_or_clear(&mut dst.layer_render_effects, parts.layer_render_effects);
     replace_or_clear(&mut dst.backdrop_filters, parts.backdrop_filters);
     replace_or_clear(&mut dst.effect_backdrops, parts.effect_backdrops);
 }
@@ -300,6 +302,8 @@ impl<'a> ScaledGuard<'a> {
             };
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
         let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
+        let sticky_frame = (core.tree.has_sticky && core.scroll.sticky_frame.len() == core.tree.slot_cap())
+            .then(|| core.scroll.sticky_frame.clone());
         let prev_req = core.text.font_smoothing();
         let prev_lcd = core.text.atlas.lcd;
         let prev_lcd_wanted = core.text.atlas.lcd_wanted;
@@ -350,6 +354,7 @@ impl<'a> ScaledGuard<'a> {
             caret_blink_wake_due,
             input_scroll,
             stuck,
+            sticky_frame,
             nodes: None,
             smoothing: (prev_req, prev_lcd, prev_lcd_wanted),
             switched_smoothing: false,
@@ -415,6 +420,7 @@ impl PaintBuildScaledCoreExt for RuntimeCore {
             layer_motion_blurs: Vec::new(),
             layer_scroll_fade_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
+            layer_render_effects: Vec::new(),
             backdrop_filters: Vec::new(),
             effect_backdrops: Vec::new(),
             backdrop_pad: [0; 4],
@@ -625,7 +631,7 @@ fn run_scaled_walk_inner(
         instances, marks, surfaces, size: walk_out.size, scale, srgb_blend, fade_stops,
         grayscale_text: true, element_shaders: walk_out.element_shaders, layer_masks: walk_out.layer_masks,
         layer_motion_blurs: walk_out.layer_motion_blurs, layer_scroll_fade_blurs: walk_out.layer_scroll_fade_blurs,
-        layer_drop_shadows: walk_out.layer_drop_shadows, backdrop_filters: walk_out.backdrop_filters,
+        layer_drop_shadows: walk_out.layer_drop_shadows, layer_render_effects: walk_out.layer_render_effects, backdrop_filters: walk_out.backdrop_filters,
         effect_backdrops: walk_out.effect_backdrops, backdrop_pad,
     };
     if let Some(dst) = out {

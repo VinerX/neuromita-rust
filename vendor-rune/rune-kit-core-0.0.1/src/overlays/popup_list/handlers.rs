@@ -12,8 +12,8 @@ use rune::{
 use rune_core::FxHashMap;
 
 use super::row::{PopupItemKind, PopupRows, default_item_height};
-use crate::headless::scrim_handler;
-use crate::overlays::popover::picked_matches_excluded;
+use crate::headless::{HoverGate, scrim_handler};
+use crate::overlays::popover::{is_outside_dismiss_button, picked_matches_excluded};
 
 pub(super) type RowKey = Rc<dyn Fn(usize) -> String>;
 pub(super) type RowBuild = Rc<dyn Fn(usize, &dyn Fn() -> Option<Option<f32>>, &dyn PopupBind) -> El>;
@@ -79,42 +79,11 @@ fn hovered_slot(key: &str) -> HoveredSlot {
     created
 }
 
-/// Suppresses row hover callbacks when scroll or layout moves rows under a stationary pointer,
-/// and tracks the currently reported hovered row across rebuilds so non-selectable rows do not
-/// emit redundant `None` clears when nothing is hovered.
-#[derive(Clone, Default)]
-struct HoverGate {
-    moved: Rc<Cell<bool>>,
-    last_pos: Rc<Cell<Option<(f32, f32)>>>,
-    hovered: HoveredSlot,
-}
-
-impl HoverGate {
-    fn record_move(&self, p: PointerEvent) {
-        let pos = (p.window_x, p.window_y);
-        if self.last_pos.replace(Some(pos)) != Some(pos) {
-            self.moved.set(true);
-        }
-    }
-    fn on_scroll(&self) {
-        self.moved.set(false);
-    }
-    fn clear(&self) {
-        self.moved.set(false);
-        self.last_pos.set(None);
-        self.hovered.set(None);
-    }
-    fn take(&self) -> bool {
-        self.moved.replace(false)
-    }
-}
-
 pub(crate) trait PopupBind {
     fn bind_disabled_item(&self, item: El) -> El;
     fn bind_item(&self, item: El, index: usize, id: String) -> El;
     fn bind_viewport(&self, viewport: El) -> El;
     fn scrim(&self, key: String) -> Option<El>;
-    fn bind_content(&self, content: El) -> El;
     fn has_row_heights(&self) -> bool;
     /// `list` as a virtual list of `count` rows keyed by `key` and built by `build` with these
     /// handlers, as each mounts.
@@ -160,7 +129,7 @@ impl<S> Default for PopupHandlers<S> {
 impl<S> PopupHandlers<S> {
     pub(super) fn attach_hover_slot(&mut self, key: &str) {
         if self.on_hover_change.is_some() {
-            self.gate.hovered = hovered_slot(key);
+            self.gate.set_hovered_slot(hovered_slot(key));
         }
     }
 }
@@ -265,7 +234,7 @@ fn bind_disabled_item_inner(
     // when moving off an active hovered row.
     item.on_hover_change_handler(BoolHandler::from_erased(move |s, inside, tx| {
         state.assert_state(s.as_state_ref());
-        if !inside || !gate.take() || gate.hovered.replace(None).is_none() {
+        if !inside || !gate.take() || gate.replace_hovered(None).is_none() {
             tx.live_only();
             return;
         }
@@ -295,7 +264,7 @@ fn bind_item_inner(
                 f(s.reborrow(), index, tx);
             }
             if let Some(f) = &on_hover_change {
-                gate.hovered.set(Some(index));
+                gate.set_hovered(Some(index));
                 f(s, Some(index), tx);
             }
         }));
@@ -427,10 +396,6 @@ impl PopupBind for ErasedPopupBind {
         None
     }
 
-    fn bind_content(&self, content: El) -> El {
-        content.on_press(self.state.noop_press())
-    }
-
     fn has_row_heights(&self) -> bool {
         false
     }
@@ -500,10 +465,6 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
         Some(scrim_handler(key, TxHandler::new(move |s: &mut S, _| close(s))))
     }
 
-    fn bind_content(&self, content: El) -> El {
-        content.on_press(StateCheck::of::<S>().noop_press())
-    }
-
     fn has_row_heights(&self) -> bool {
         self.row_heights.is_some()
     }
@@ -555,7 +516,9 @@ fn fire_outside_press(
     if let Some(outside) = on_outside_press {
         outside.call(s.reborrow(), btn, p, tx);
     }
-    if let Some(close) = on_close {
+    if is_outside_dismiss_button(btn)
+        && let Some(close) = on_close
+    {
         close.call(s, tx);
     }
 }
@@ -574,8 +537,10 @@ fn outside_press_observer_inner(
     if excluded.is_empty() {
         return host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
             state.assert_state(s.as_state_ref());
-            if is_outside(p) {
+            if is_outside(p) && (on_outside_press.is_some() || is_outside_dismiss_button(btn)) {
                 fire_outside_press(s, btn, p, tx, on_outside_press.as_ref(), on_close.as_ref());
+            } else {
+                tx.live_only();
             }
         }));
     }
@@ -583,7 +548,7 @@ fn outside_press_observer_inner(
     host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
         state.assert_state(s.as_state_ref());
         tx.live_only();
-        if is_outside(p) {
+        if is_outside(p) && (on_outside_press.is_some() || is_outside_dismiss_button(btn)) {
             let excluded = Rc::clone(&excluded);
             let on_outside_press = on_outside_press.clone();
             let on_close = on_close.clone();

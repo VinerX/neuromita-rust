@@ -30,15 +30,18 @@ alloc-sites = [
     "rune-render-core/alloc-sites",
 ]
 default = [
+    "dx12-backend",
     "media",
     "metal-backend",
     "metal-wgsl-compiler",
+    "sksl",
     "uber-shaders",
     "wgsl-compiler",
     "rune-render-core/default",
     "rune-gpu/effects-shaders",
 ]
 direct-dx12 = [
+    "dx12-backend",
     "rune-gpu/direct-dx12",
     "rune-render-core/direct-dx12",
 ]
@@ -47,6 +50,10 @@ direct-metal = [
     "rune-render-core/direct-metal",
 ]
 direct-vulkan = ["rune-render-core/direct-vulkan"]
+dx12-backend = [
+    "rune-gpu/dx12-backend",
+    "rune-render-core/dx12-backend",
+]
 frame-profile = ["rune-render-core/frame-profile"]
 gles = ["rune-render-core/gles"]
 media = ["rune-render-core/media"]
@@ -59,6 +66,10 @@ metal-wgsl-compiler = [
     "rune-gpu/metal-wgsl-compiler",
     "rune-render-core/metal-wgsl-compiler",
 ]
+sksl = [
+    "dep:rune-wgsl",
+    "wgsl-compiler",
+]
 test-gpu-counters = [
     "rune-gpu/test-gpu-counters",
     "rune-render-core/test-gpu-counters",
@@ -70,6 +81,7 @@ test-gpu-noop = [
 test-hooks = [
     "rune-paint/test-hooks",
     "rune-render-core/test-hooks",
+    "sksl",
     "uber-shaders",
     "wgsl-compiler",
 ]
@@ -129,6 +141,12 @@ default-features = false
 [dependencies.rune-staging]
 path = '..\rune-staging'
 
+[dependencies.rune-wgsl]
+path = '..\rune-wgsl'
+features = ["sksl"]
+optional = true
+default-features = false
+
 [dev-dependencies.rune-render-core]
 path = '..\rune-render-core'
 features = ["test-hooks"]
@@ -187,4 +205,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

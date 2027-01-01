@@ -309,3 +309,100 @@ fn magnify_event_ticks_builder_and_delivery_to_all_magnify_handlers() {
     assert_eq!(rt.state.chained, expect(50.0, 50.0));
     assert_eq!(rt.state.on_magnify, expect(70.0, 80.0));
 }
+
+#[test]
+fn wheel_event_inverted_and_cx_natural_scrolling_round_trip() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    assert_eq!(WheelEvent::new(0.0, -8.0).inverted, None);
+    assert_eq!(WheelEvent::new(0.0, -8.0).inverted(Some(true)).inverted, Some(true));
+    assert_eq!(WheelEvent::new(0.0, -8.0).inverted(Some(false)).inverted, Some(false));
+
+    struct S {
+        seen: Vec<(f32, Option<bool>)>,
+        any_seen: Rc<RefCell<Vec<Option<bool>>>>,
+        prefs: Rc<RefCell<Vec<Option<bool>>>>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        s.prefs.borrow_mut().push(cx.natural_scrolling());
+        let any_seen = s.any_seen.clone();
+        el().size(200.0, 200.0)
+            .on_wheel(|st: &mut S, ev: WheelEvent, _| {
+                st.seen.push((ev.dy, ev.inverted));
+                true
+            })
+            .child(el().size(100.0, 100.0).on_wheel_any(move |ev: WheelEvent, _| {
+                any_seen.borrow_mut().push(ev.inverted);
+                false
+            }))
+    }
+    let any_seen = Rc::new(RefCell::new(Vec::new()));
+    let prefs = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        S { seen: Vec::new(), any_seen: any_seen.clone(), prefs: prefs.clone() },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    assert_eq!(rt.natural_scrolling(), None);
+    rt.frame(0.0);
+    assert_eq!(*prefs.borrow(), vec![None]);
+
+    rt.set_natural_scrolling(Some(true));
+    assert_eq!(rt.natural_scrolling(), Some(true));
+    rt.frame(1.0 / 60.0);
+    rt.set_natural_scrolling(Some(false));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(*prefs.borrow(), vec![None, Some(true), Some(false)]);
+
+    for inv in [Some(true), Some(false), None] {
+        rt.wheel_event(WheelEvent::new(0.0, -12.0).at(50.0, 50.0).precise(true).inverted(inv));
+        rt.frame(0.2);
+    }
+    assert_eq!(rt.state.seen, vec![(-12.0, Some(true)), (-12.0, Some(false)), (-12.0, None)]);
+    assert_eq!(*any_seen.borrow(), vec![Some(true), Some(false), None]);
+}
+
+#[test]
+fn wheel_event_explicit_momentum_overrides_gap_both_ways() {
+    fn view(_: &Vec<bool>, _: &mut Cx<Vec<bool>>) -> El {
+        el().size(200.0, 200.0).on_wheel(|seen: &mut Vec<bool>, ev: WheelEvent, _| {
+            seen.push(ev.momentum);
+            true
+        })
+    }
+
+    let run = |gap: f64, second_momentum: Option<bool>| -> Vec<bool> {
+        let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(false, 1.0));
+        rt.set_trackpad_momentum(false);
+        rt.frame(0.1);
+        rt.pointer_move(100.0, 100.0);
+        let make = |phase: GesturePhase, m: Option<bool>| {
+            let ev = WheelEvent::new(-20.0, 0.0).at(100.0, 100.0).precise(true).phase(phase);
+            match m {
+                Some(flag) => ev.momentum(flag),
+                None => ev,
+            }
+        };
+        for phase in [GesturePhase::Began, GesturePhase::Moved, GesturePhase::Ended] {
+            rt.wheel_event(make(phase, Some(false)));
+            rt.frame(0.008);
+        }
+        rt.frame(gap);
+        rt.state.clear();
+        for phase in [GesturePhase::Began, GesturePhase::Moved] {
+            rt.wheel_event(make(phase, second_momentum));
+            rt.frame(0.008);
+        }
+        rt.state.clone()
+    };
+
+    // Late OS momentum (> 50 ms after lift) stays momentum.
+    assert_eq!(run(0.12, Some(true)), vec![true, true]);
+    // Quick new finger touch (< 50 ms after lift) is not misclassified as momentum.
+    assert_eq!(run(0.02, Some(false)), vec![false, false]);
+    // Unspecified momentum keeps the 50 ms inference fallback.
+    assert_eq!(run(0.02, None), vec![true, true]);
+    assert_eq!(run(0.12, None), vec![false, false]);
+}

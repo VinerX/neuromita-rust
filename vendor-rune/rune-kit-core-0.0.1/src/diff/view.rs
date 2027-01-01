@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, col, memo, row};
+use rune::{Drag, El, GrowthSpec, Icon, PointerButton, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, WordBreak, col, memo, row};
 
 use super::state::{Annotation, CompactDiffKey, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
@@ -29,6 +29,7 @@ pub use labels::DiffLabel;
 pub use line_info::FoldRow;
 pub use look::DiffLook;
 pub use marks::Mark;
+pub use rows::DiffNumbers;
 pub(crate) use rows::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line};
 #[cfg(test)]
 pub(crate) use spans::expand_tabs;
@@ -76,7 +77,7 @@ trait DiffBind {
     fn bind_list(&self, list: El, count: usize, view: Rc<View>) -> El;
     fn bind_number_drag(&self, el: El, drag: GutterDrag) -> El;
     fn bind_plus(&self, el: El, f: usize, at: LineRef) -> El;
-    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey) -> El;
+    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey, switch_on_press: bool) -> El;
     fn bind_code_tap(&self, el: El, f: usize, at: LineRef) -> El;
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El;
     fn bind_expand_both(&self, el: El, f: usize, gap: usize) -> El;
@@ -210,10 +211,20 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
             }
         })
     }
-    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey) -> El {
+    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey, switch_on_press: bool) -> El {
         let get = self.get_mut.clone();
-        el.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-            if !get(s).hover_text(side, cell, inside) {
+        let el = el.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+            let hold = tx.virtual_document_selection().is_some() || tx.text_selection().is_some();
+            if !get(s).hover_text(side, cell, inside, hold) {
+                tx.live_only();
+            }
+        });
+        if !switch_on_press {
+            return el;
+        }
+        let get = self.get_mut.clone();
+        el.on_press_within(move |s: &mut S, tx: &mut Tx| {
+            if tx.button() != PointerButton::Primary || tx.mods().shift || !get(s).press_text(side) {
                 tx.live_only();
             }
         })
@@ -279,10 +290,15 @@ pub struct DiffView<S> {
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
+    select_by_numbers: bool,
+    line_numbers: DiffNumbers,
+    wrap_indent: Option<u8>,
+    word_break: WordBreak,
     caret_browsing: bool,
     a11y_line_labels: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
+    handlers_version: u64,
     scroll_bar: DiffScrollBar,
     scroll_offset: Option<Rc<dyn Fn(ScrollPos)>>,
     handlers: DiffHandlers<S>,
@@ -302,10 +318,15 @@ impl<S: 'static> DiffView<S> {
             header_height: None,
             trailing_space_on_double_click: false,
             touch_select_code: false,
+            select_by_numbers: true,
+            line_numbers: DiffNumbers::default(),
+            wrap_indent: None,
+            word_break: WordBreak::Normal,
             caret_browsing: false,
             a11y_line_labels: true,
             look: look::LookSpec::default(),
             labels: None,
+            handlers_version: 0,
             scroll_bar: DiffScrollBar::None,
             scroll_offset: None,
             handlers: DiffHandlers::new(Rc::new(get), Rc::new(get_mut)),
@@ -403,10 +424,15 @@ impl<S: 'static> DiffView<S> {
             header_height: self.header_height,
             trailing_space_on_double_click: self.trailing_space_on_double_click,
             touch_select_code: self.touch_select_code,
+            select_by_numbers: self.select_by_numbers,
+            line_numbers: self.line_numbers,
+            wrap_indent: self.wrap_indent,
+            word_break: self.word_break,
             caret_browsing: self.caret_browsing,
             a11y_line_labels: self.a11y_line_labels,
             labels: self.labels,
             labels_version,
+            handlers_version: self.handlers_version,
             scroll_bar,
             scroll_offset: self.scroll_offset,
             find_colors,
@@ -420,8 +446,10 @@ impl<S: 'static> DiffView<S> {
 /// stack buffer with zero heap allocation per row.
 fn keys<S: 'static>(get: Get<S>) -> impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static {
     move |s, i, emit| {
-        let buf = get(s).keys[i].format_buf();
-        emit(buf.as_str());
+        if let Some(key) = get(s).keys.get(i) {
+            let buf = key.format_buf();
+            emit(buf.as_str());
+        }
     }
 }
 
@@ -457,10 +485,15 @@ struct View {
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
+    select_by_numbers: bool,
+    line_numbers: DiffNumbers,
+    wrap_indent: Option<u8>,
+    word_break: WordBreak,
     caret_browsing: bool,
     a11y_line_labels: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
+    handlers_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
     scroll_offset: Option<Rc<dyn Fn(ScrollPos)>>,
     find_colors: Option<FindHighlightColors>,
@@ -589,7 +622,7 @@ impl View {
                     let col_w = if st.single_column(f).is_some() { w } else { half_w };
                     (code_w - (col_w - self.gutter_w(st, f)).max(0.0)).max(0.0)
                 } else {
-                    BAR + 2.0 * l.number_w(st.digits(f)) + code_w
+                    self.gutter_w(st, f) + code_w
                 }
             })
             .fold(0.0f32, f32::max);
@@ -604,10 +637,12 @@ impl View {
     }
 
     fn row(&self, s: &dyn Any, st: &DiffState, i: usize) -> El {
-        let r = st.rows[i];
-        let key_buf = st.keys[i].format_buf();
+        let (Some(&r), Some(k)) = (st.rows.get(i), st.keys.get(i)) else {
+            return col();
+        };
+        let key_buf = k.format_buf();
         let key = key_buf.as_str();
-        let base_ver = (self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels);
+        let base_ver = ((self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels), self.line_numbers, self.handlers_version);
         let el = match r {
             Row::File(f) => self.file_header(s, st, f as usize, false),
             Row::Note(f) => {
@@ -630,13 +665,15 @@ impl View {
                 let version = (
                     (self.look.version, st.rev, split_w, self.labels_version, self.a11y_line_labels),
                     (st.row_selected(i, Some(Side::Old)), st.row_selected(i, Some(Side::New)), marked),
-                    (st.row_cursor(i), st.copy_side(), self.comment_sides(st, r)),
+                    (st.row_cursor(i), (!st.selects_both_sides()).then(|| st.copy_side()), self.comment_sides(st, r)),
                     (
                         self.trailing_space_on_double_click,
                         self.touch_select_code,
+                        self.select_by_numbers,
                         highlights.version(),
                         st.syntax_version(r),
                     ),
+                    (self.line_numbers, self.wrap_indent, self.word_break, self.handlers_version),
                 );
                 memo(key, version, move || self.line(s, st, i, highlights, marked))
             }
@@ -682,7 +719,7 @@ impl View {
         highlights: marks::RowHighlights,
         marked: (bool, bool),
     ) -> El {
-        let r = st.rows[i];
+        let Some(&r) = st.rows.get(i) else { return col() };
         let f = r.file();
         let (a, b) = self.cells(st, r);
         let Some(a) = a else { return col() };

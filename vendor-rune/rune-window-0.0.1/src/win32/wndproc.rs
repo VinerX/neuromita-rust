@@ -51,7 +51,7 @@ use super::hooks::{self, RecurseDepthGuard, WindowHooks};
 use super::ime::{ImeContext, handle_ime_composition};
 use super::keyboard::KeyEventBuilder;
 use super::keyboard::layout::LayoutCache;
-use super::pointer::handle_pointer_message;
+use super::pointer::{handle_pointer_message, message_time};
 use super::raw_input;
 use super::state::{ImeState, MouseProperties, WindowFlags, WindowState};
 use super::window::InitData;
@@ -155,8 +155,9 @@ pub(crate) unsafe extern "system" fn public_window_callback(
     let raw_userdata = unsafe { get_window_long(window, GWL_USERDATA) };
     match (raw_userdata, msg) {
         (0, WM_NCCREATE) => {
+            if lparam == 0 { return 0; }
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam as usize);
-            // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a valid `CREATESTRUCTW` in `WM_NCCREATE`.
             let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
             let userdata = if create_param.is_null() {
                 hooks::take_standalone_init_flags()
@@ -180,8 +181,9 @@ pub(crate) unsafe extern "system" fn public_window_callback(
         }
         (0, WM_CREATE) => return -1,
         (_, WM_CREATE) => {
+            if lparam == 0 { return -1; }
             let cs_ptr = std::ptr::with_exposed_provenance::<CREATESTRUCTW>(lparam as usize);
-            // SAFETY: Win32 guarantees `lparam` addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
+            // SAFETY: `lparam` is non-null (checked above) and addresses a valid `CREATESTRUCTW` in `WM_CREATE`.
             let create_param = unsafe { (&raw const (*cs_ptr).lpCreateParams).read() };
             if create_param.is_null() {
                 // SAFETY: standalone window has no `InitData`; forward `WM_CREATE` cleanly.
@@ -278,6 +280,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                         device_id: DEVICE_ID,
                         event: ev.event,
                         is_synthetic: ev.is_synthetic,
+                        time: (!ev.is_synthetic).then(message_time).flatten(),
                     },
                 );
             }
@@ -410,8 +413,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_WINDOWPOSCHANGED => {
+                if lparam == 0 {
+                    result = ProcResult::Value(0);
+                    return;
+                }
                 let wp_ptr = std::ptr::with_exposed_provenance::<WINDOWPOS>(lparam as usize);
-                // SAFETY: `lparam` addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
+                // SAFETY: `lparam` is non-null (checked above) and addresses a live `WINDOWPOS` during `WM_WINDOWPOSCHANGED`.
                 let wp = unsafe { wp_ptr.read() };
                 if (wp.flags & SWP_SHOWWINDOW) != 0 {
                     WindowState::sync_external_visibility(&userdata.window_state, window, true);
@@ -695,6 +702,7 @@ fn gain_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
 }
 
 fn lose_active_focus(window: HWND, window_id: WindowId, userdata: &WindowData) {
+    raw_input::reset_absolute_mouse();
     userdata.window_state_lock().modifiers_state = ModifiersState::empty();
     MouseProperties::sync_os_cursor_for_window(&userdata.window_state, window, false);
     userdata.send_window_event(
@@ -746,7 +754,7 @@ pub(crate) unsafe extern "system" fn thread_event_target_callback(
             WM_INPUT_DEVICE_CHANGE => {
                 let event = match wparam as u32 {
                     GIDC_ARRIVAL => DeviceEvent::Added,
-                    GIDC_REMOVAL => DeviceEvent::Removed,
+                    GIDC_REMOVAL => { raw_input::reset_absolute_mouse_device(DeviceId(lparam as usize as u64)); DeviceEvent::Removed }
                     _ => return 0,
                 };
                 userdata.event_loop_runner.send_event(InternalEvent::DeviceEvent {

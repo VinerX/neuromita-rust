@@ -40,11 +40,13 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "eager-scroll-cull",
     "headless",
     "hunspell",
     "json",
     "media",
     "retained-paint",
+    "retained-region",
     "spellcheck",
     "text-edit",
     "text-full",
@@ -58,6 +60,7 @@ devtools = [
     "json",
     "rune-el/devtools",
 ]
+eager-scroll-cull = []
 frame-profile = [
     "rune-el/frame-profile",
     "rune-render-core/frame-profile",
@@ -70,6 +73,7 @@ hot = [
     "dep:subsecond",
     "dep:rune-preview",
     "devtools",
+    "retained-region",
     "rune-preview/hot",
 ]
 hunspell = [
@@ -89,6 +93,7 @@ media = [
     "rune-el/media",
 ]
 retained-paint = []
+retained-region = []
 spellcheck = [
     "dep:rune-spell",
     "rune-el/spellcheck",
@@ -97,8 +102,10 @@ static-html-snapshot = ["rune-el/static-html-snapshot"]
 test-helpers = [
     "a11y-tree",
     "devtools",
+    "eager-scroll-cull",
     "headless",
     "retained-paint",
+    "retained-region",
     "test-support",
     "text-selection",
     "virtual-list",
@@ -118,7 +125,7 @@ tooling = [
     "headless",
     "rune-el/tooling",
 ]
-virtual-list = []
+virtual-list = ["rune-layout/css-grid"]
 web-video = [
     "media",
     "rune-media-surface?/web-video",
@@ -211,6 +218,7 @@ optional = true
 
 [dev-dependencies.rune-a11y]
 path = '..\rune-a11y'
+default-features = false
 
 [dev-dependencies.rune-el]
 path = '..\rune-el'
@@ -289,4 +297,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

@@ -90,7 +90,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         let bb = flow.caret(byte, affinity, width_pt * s);
         let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let glide_x = gliding.then(|| pixel_snap::text_glide(r0));
-        helpers::caret_pixel_rect(origin[0], origin[1], bb.x0, bb.y0, line_h, tk, s, glide_x, style)
+        super::caret_shape::shaped_caret_rect(flow, spec.content_str(), byte, spec.style.size, origin[0], origin[1], bb.x0, bb.y0, line_h, tk, s, glide_x, style)
     }
 
     /// Walks focused field primary/secondary selections and secondary carets for node `n`, invoking
@@ -133,7 +133,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                     }
                 } else if input_caret.is_some() {
                     let byte = e.display_index(sf).min(spec.display_str(Some(inp)).len());
-                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
+                    extra_carets.push(super::caret_shape::caret_rect_for_content(flow, spec, spec.display_str(Some(inp)), byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
                 }
             }
         }
@@ -390,13 +390,14 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 &mut self.paint.selection_rect_indices,
                 &mut self.paint.extra_carets_scratch,
             );
+            let sel_radius = crate::SelectionStyle::radius_of(inp.selection_style);
             if let Some((da, db, c)) = Self::collect_field_selections_and_carets(
                 n, shown_bytes, origin, r[0], tk, s, gliding, window_focused,
                 if focused { input_caret } else { None },
                 &mut leaf.caret, extra_carets,
                 |flow, highlight, sa, sb| {
                     selectable::push_field_selection(
-                        instances, sel_rects, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, clip, fade,
+                        instances, sel_rects, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, sel_radius, clip, fade,
                     );
                 },
             ) {
@@ -429,9 +430,10 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             {
                 let flow = laid.view();
                 let e = &inp.edit;
-                let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
-                leaf.caret = Some(Self::caret_rect_for_flow(
-                    flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+                let content = spec.display_str(Some(inp));
+                let display_byte = e.display_index(byte).min(content.len());
+                leaf.caret = Some(super::caret_shape::caret_rect_for_content(
+                    flow, spec, content, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
                 ));
             }
         }
@@ -493,9 +495,10 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 continue;
             };
             let style = helpers::highlight_caret_style(h);
-            let rect = Self::caret_rect_for_flow(
+            let rect = super::caret_shape::caret_rect_for_content(
                 flow,
                 spec,
+                content,
                 drawn_byte,
                 h.caret_affinity(),
                 Some(style),
@@ -550,7 +553,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 && (on_secs + off_secs).is_finite()
                 && started.is_finite()
                 && self.clock.is_finite()
-                && self.clock < started + crate::runtime::selection::blink::IDLE_TIMEOUT_SECS
+                && self.clock < started + crate::runtime::selection::blink::idle_timeout_secs()
             {
                 let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
                 let clip_vp = intersect(clip, vp);
@@ -749,6 +752,7 @@ impl PaintSelectableTextInner for RuntimeCore {
                 tk,
                 premul(highlight, o, srgb),
                 s,
+                crate::SelectionStyle::radius_of(spec.cold.selection_style),
                 clip,
                 fade,
                 if text_fades { text_start } else { 0 },

@@ -59,6 +59,29 @@ fn hot_requests_and_reads_box_nothing() {
 }
 
 #[test]
+fn scoped_input_visual_does_not_box_tx_cold() {
+    let tx = Tx::default();
+    let snap = std::rc::Rc::new(InputVisualSnapshot {
+        path: "root/field".to_owned(),
+        key: Some("field".to_owned()),
+        source: InputVisualSource::Computed(1, 3),
+        caret: 0,
+        affinity: Default::default(),
+        caret_rect: Some([4.0, 8.0, 1.5, 16.0]),
+    });
+    {
+        let _guard = Tx::scope_input_visual(Some(snap));
+        assert_eq!(tx.input_visual_line("field"), Some((1, 3)));
+        assert_eq!(tx.input_at_visual_edge("field", true), Some(false));
+        assert_eq!(tx.input_at_visual_edge("field", false), Some(false));
+        assert_eq!(tx.input_caret("field"), Some([4.0, 8.0, 1.5, 16.0]));
+        assert!(tx.cold.is_none(), "input_visual scope must not box TxCold");
+    }
+    assert_eq!(tx.input_visual_line("field"), None);
+    assert!(tx.cold.is_none());
+}
+
+#[test]
 fn drag_context_stays_inline() {
     let tx = Tx {
         drop_point: Some(Box::new({ let mut _v = PointerEvent::default(); _v.x = 1.0; _v.y = 2.0; _v.w = 3.0; _v.h = 4.0; _v.window_x = 1.0; _v.window_y = 2.0; _v })),
@@ -105,7 +128,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 21] = [
+    let others: [(&str, Ask); 22] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("defer_hover_enter", |tx| tx.defer_hover_enter(std::time::Duration::from_millis(50))),
         ("forward_wheel_to", |tx| tx.forward_wheel_to("list")),
@@ -126,6 +149,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("set_srgb_blend", |tx| tx.set_srgb_blend(false)),
         ("set_animated_images_paused", |tx| tx.set_animated_images_paused(true)),
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
+        ("set_text_tuning", |tx| tx.set_text_tuning(crate::text::TextTuning::new().gamma(1.2, 0.7))),
         ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
         ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),
         ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),
@@ -289,6 +313,7 @@ fn wheel_forward_event_is_tx_owned_and_cleared_on_override_or_drop() {
         Some((1.0, 2.0))
     );
     drop(outer.take_cold(|c| &mut c.wheel_route));
+    assert!(outer.take_cold(|c| &mut c.wheel_forward_keep_handler));
     assert!(outer.is_clean_for_text_coalesce());
 
     // forward_wheel_to and release_wheel_owner clear any pending transformed event.

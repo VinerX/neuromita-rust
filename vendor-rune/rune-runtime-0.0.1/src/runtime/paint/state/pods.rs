@@ -456,6 +456,8 @@ pub struct CaDotCandidate {
     pub fade: [f32; 4],
     /// The radius of a hole the shadows leave over the box (negative for continuous corners).
     pub hole: Option<f32>,
+    /// True when a cutout-hole shadow may be split into whole-pixel clip bands around the hole.
+    pub frame_hole: bool,
     /// The box paints itself solid, hiding the middle of its shadows (bands.rs).
     pub opaque: bool,
 }
@@ -534,7 +536,7 @@ impl std::fmt::Debug for PreparedDragPreview {
         v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.border_linear.is_some() || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
         v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
         v.has_shape(),
-        v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
+        v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some() || c.glyph_run.is_some()),
         v.pixels.is_some(),
         !v.shadows.is_empty(),
         n.text().is_some(),

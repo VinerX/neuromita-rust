@@ -9,6 +9,9 @@
 #![allow(unsafe_code)]
 
 mod format;
+mod loop_audio;
+mod paired;
+mod picture;
 
 use self::format::PendingAudio;
 use super::audio::{self, Output, Queue};
@@ -16,14 +19,17 @@ use super::gpu::{self, Ring};
 use super::inbox::{Decoded, Inbox, News, Pic, Pipe};
 use super::layer::Layer;
 use super::machine::Anchor;
-use super::mf::{self, Decode, Picture, Sound};
+#[cfg(test)]
+use super::mf::Decode;
+use super::mf::{self, Picture, Sound};
 use super::state::{
     AudioSkip, EosEvent, LAYER_LEAD, Landing, LayerAction, LayerEvent, MUTE_MARGIN, Stream, StreamTrack,
-    clip_done, drain_end, muted_audio_target, muted_audio_want, next_loop_epoch, next_read, step_eos,
+    drain_end, empty_audio_eos, muted_audio_target, muted_audio_want, next_loop_epoch,
+    next_read, step_eos,
     step_layer, superseded,
 };
 #[cfg(test)]
-use super::state::{LAYER_STARVED, SOUND_BURST};
+use super::state::{LAYER_STARVED, SOUND_BURST, clip_done, loop_audio_skip};
 use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use self::format::{PendingAction, earlier_deadline};
@@ -32,11 +38,10 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use super::still::ComGuard;
 use crate::win_com::mf::{
-    IMFDXGIBuffer, IMFMediaSource, IMFSample, MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
 };
-use rune_gpu::win_com::{ComInterface, D3D11_BIND_DECODER, DxWrapper, ID3D11Texture2D};
+use rune_gpu::win_com::ID3D11Texture2D;
 
 /// Pictures decoded ahead of the one on screen.
 const AHEAD: usize = 3;
@@ -73,6 +78,7 @@ pub(super) fn layer_due(initial: Anchor, current: Option<Anchor>, pts: f64) -> O
 /// What a decoder starts with.
 pub(super) struct Job {
     pub source: MediaSource,
+    pub audio_source: Option<MediaSource>,
     pub kind: Kind,
     /// Clip seconds to start at, whether that start is exact (vs keyframe-only), and that
     /// start's generation.
@@ -124,10 +130,6 @@ fn log_level() -> u8 {
     })
 }
 
-fn force_software_decode() -> bool {
-    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SOFTWARE.get_or_init(|| std::env::var_os("RUNE_VIDEO_DECODE").is_some_and(|v| v == "software"))
-}
 
 /// A `RUNE_VIDEO_LOG` line, stamped with microseconds since the first.
 macro_rules! log {
@@ -176,7 +178,7 @@ fn rune_device() -> Option<Arc<gpu::Device>> {
 fn run(pipe: &Pipe, job: Job) {
     rune_core::marks::mark("video.open");
     let generation = crate::native_surface::windows::device_generation();
-    let mut d = match Decoder::open(&job) {
+    let mut d = match Decoder::open_with_cancel(&job, pipe.cancel.clone()) {
         Ok(d) => d,
         // An open that failed as Rune lost its device opens again on the next one.
         Err(_) if gpu::lost_since(generation) => {
@@ -194,7 +196,7 @@ fn run(pipe: &Pipe, job: Job) {
         }
     };
     rune_core::marks::mark("video.opened");
-    pipe.lock().news.push(News::Opened(d.facts));
+    super::inbox::push_opened(pipe, d.facts, &job.source, d.audio_reader.as_ref().unwrap_or(&d.reader));
     (job.notify)();
     match d.decode(pipe, &job) {
         Err(e) if e == DEVICE_CHANGED || gpu::lost_since(generation) => {
@@ -214,11 +216,16 @@ fn run(pipe: &Pipe, job: Job) {
 
 struct Decoder {
     reader: mf::Reader,
+    audio_reader: Option<mf::Reader>,
+    video_duration: f64,
     facts: Facts,
     ring: Option<Ring>,
+    /// Active when decoding directly into D3D12 `IMFSample`s on Rune's `ID3D12Device`.
+    direct: Option<gpu::DirectPool>,
     audio_queue: Option<Queue>,
     output: Option<Output>,
     pending_audio: VecDeque<PendingAudio>,
+    loop_head: loop_audio::LoopHead,
     /// Unwrapped end time of the newest sample pushed into `audio_queue` (survives loop wrap).
     audio_queued_end: Option<f64>,
     /// Whether the UI currently asks for sound output; tracks transitions so a failed device
@@ -239,50 +246,44 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(job: &Job) -> Result<Self, String> {
+    #[cfg(test)]
+    fn open(job: &Job) -> Result<Self, String> { Self::open_with_cancel(job, crate::video::ReadCancel::new()) }
+
+    fn open_with_cancel(job: &Job, cancel: crate::video::ReadCancel) -> Result<Self, String> {
         let t0 = job.started;
         let target = mf::Target::from_source(&job.source)?;
         let lib = mf::library()?;
         let t_mf = us(t0);
         rune_core::marks::mark("video.mf");
-        let software = force_software_decode();
-        // The decoders' D3D11 device (made once per process) comes up on a thread of its own
-        // while this one resolves the source: the two don't depend on each other.
-        let (device, source, t_device) = std::thread::scope(|s| {
-            let device = (job.kind == Kind::Video).then(|| s.spawn(|| (rune_device(), us(t0))));
-            let source = lib.resolve(&target);
-            let (device, t_device) = device.and_then(|d| d.join().ok()).unwrap_or((None, 0));
-            (device, source, t_device)
-        });
-        struct SourceShutdownGuard(Option<IMFMediaSource>);
-        impl Drop for SourceShutdownGuard {
-            fn drop(&mut self) {
-                if let Some(s) = self.0.take() {
-                    // SAFETY: `s` is owned by this guard and was not transferred to `mf::open`.
-                    unsafe { s.Shutdown() }.ok();
-                }
-            }
-        }
-        let mut source = SourceShutdownGuard(Some(source?));
-        let t_source = us(t0);
-        rune_core::marks::mark("video.device");
-        // Software decoding still uploads its pictures from this thread, not the UI's.
-        let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
-        let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-        let source = source.0.take().expect("source guard remains armed until mf::open");
-        let mut opened = mf::open(lib, source, job.kind, decode, true)?;
-        let t_reader = us(t0);
-        let duration = opened.duration;
+        let mode = picture::decode_mode();
+        let software = mode == picture::DecodeMode::Software;
+        let (device, mut opened, direct, t_device, t_source) = if job.kind == Kind::Audio {
+            let opened = mf::open_audio_with_cancel(lib, &target, cancel.clone())?;
+            (None, opened, None, 0, us(t0))
+        } else {
+            // The decoders' D3D11 device (made once per process) comes up on a thread of its own
+            // while this one resolves the source: the two don't depend on each other.
+            let (device, source, t_device) = std::thread::scope(|s| {
+                let device = s.spawn(|| (rune_device(), us(t0)));
+                let source = lib.resolve_with_cancel(&target, cancel.clone());
+                let (device, t_device) = device.join().ok().unwrap_or((None, 0));
+                (device, source, t_device)
+            });
+            let source = mf::SourceGuard::new(source?);
+            let t_source = us(t0);
+            rune_core::marks::mark("video.device");
+            let (opened, direct) = picture::open_video_reader(lib, source.take()?, job.kind, device.as_ref(), mode, job.audio_source.is_none())?;
+            (device, opened, direct, t_device, t_source)
+        };
+        let (audio_reader, video_duration) = paired::open_paired_audio(lib, job.audio_source.as_ref(), &mut opened, cancel)?;
+        let (t_reader, duration) = (us(t0), opened.duration);
         let picture = opened.picture;
-        let awaiting_gpu = !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
+        let awaiting_gpu = !job.source.is_live() && !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
         let ring = match (&device, &picture) {
             (Some(device), Some(picture)) => Some(Ring::new(device.clone(), picture)?),
             _ => None,
         };
         let hardware = false;
-        if job.start > 0.0 {
-            mf::seek(&mut opened.reader, job.start)?;
-        }
         let meta = Meta { duration, size: picture.map(|p| p.natural), frame: picture.and_then(|p| p.frame_duration), sound: opened.has_sound };
         let facts = Facts { meta, picture, sound: opened.sound, hardware, gpu: ring.is_some() };
         let opened_us = us(t0);
@@ -290,7 +291,8 @@ impl Decoder {
         let audio_queue = opened.sound.map(Queue::new);
         let video = StreamTrack::from_index(opened.video);
         let audio = StreamTrack::from_index(opened.audio);
-        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, pending_audio: VecDeque::new(), audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        let mut d = Self { reader: opened.reader, audio_reader, video_duration, facts, ring, direct, audio_queue, output: None, pending_audio: VecDeque::new(), loop_head: loop_audio::LoopHead::new(job.start), audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        if job.start > 0.0 { d.seek_readers(job.start)?; }
         d.set_output(job.sound, &job.output_device, &job.clock);
         Ok(d)
     }
@@ -332,6 +334,7 @@ impl Decoder {
         let mut epoch = 0.0;
         // Unwrapped timestamps of audio read/pushed and video kept since open, seek or loop.
         let mut audio_pts: Option<f64> = None;
+        let mut audio_start = job.start;
         let mut audio_end: Option<f64> = None;
         let mut last_video_pts: Option<f64> = None;
         // Unwrapped media time before which decoded audio samples are dropped on push.
@@ -343,7 +346,7 @@ impl Decoder {
         // Sound samples read since the last picture (`next_read`).
         let mut burst = 0;
         loop {
-            let stream;
+            let (stream, looping);
             // Take the UI's asks, then wait for room in the queue and a free texture.
             {
                 let mut s = pipe.lock();
@@ -351,6 +354,7 @@ impl Decoder {
                     if s.stop {
                         return Ok(());
                     }
+                    if s.audio_track.is_some() { s = self.take_audio_track(pipe, s, job, &mut audio_end); continue; }
                     if s.seek.is_some() {
                         end_due = None;
                         // The source moves with the inbox unlocked: the UI thread never waits
@@ -360,11 +364,13 @@ impl Decoder {
                             landing = Landing::for_seek(ask.to, ask.exact);
                             epoch = 0.0;
                             audio_pts = None;
+                            audio_start = ask.to;
                             audio_end = None;
                             last_video_pts = None;
                             audio_skip = AudioSkip::for_seek(ask.to, ask.exact, self.video.is_present());
-                            mf::seek(&mut self.reader, ask.to)?;
+                            self.seek_readers(ask.to)?;
                             self.reopen_streams();
+                            self.loop_head.on_pass_start(ask.to);
                             self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
                             if let Some(q) = &self.audio_queue {
                                 q.flush();
@@ -419,17 +425,19 @@ impl Decoder {
                     if !ended && self.video.is_ended() {
                         step_eos(&mut s.eos, EosEvent::VideoEnded { generation });
                     }
+                    self.sync_loop_head(s.looping, ended, epoch, audio_end);
                     let audio_drained = self.pending_audio.is_empty() || (self.video.is_present() && self.output.is_none());
-                    if !ended && audio_drained && clip_done(self.video, self.audio, self.output.is_some()) {
+                    if !ended && audio_drained && self.is_clip_done() {
                         let active_audio_end = self.output.is_some().then_some(audio_end).flatten();
                         if s.looping && self.facts.meta.duration > 0.0 {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
-                            landing = Landing::at(0.0);
-                            (audio_pts, audio_end, last_video_pts) = (None, None, None);
-                            audio_skip = AudioSkip::Before(epoch);
+                            landing = Landing::for_loop();
+                            let (staged_end, skip) = self.take_loop_head(epoch, active_audio_end);
+                            (audio_pts, audio_end, last_video_pts, audio_start, burst) = (None, staged_end, None, 0.0, 0);
+                            audio_skip = AudioSkip::Before(skip);
                             step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
-                            mf::seek(&mut self.reader, 0.0)?;
+                            self.seek_readers(0.0)?;
                             self.reopen_streams();
                             if !self.pending_audio.is_empty() {
                                 self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
@@ -437,6 +445,7 @@ impl Decoder {
                             s = pipe.lock();
                             continue;
                         }
+                        self.unstage_loop_head();
                         let inbox_audio_end = self.output.as_ref().and_then(|o| {
                             o.end(generation);
                             audio_end
@@ -451,8 +460,8 @@ impl Decoder {
                         s = pipe.lock();
                         continue;
                     }
-                    let room = s.frames.len() < AHEAD;
-                    let texture = self.ring.as_ref().is_none_or(Ring::free);
+                    let room = s.frames.len() < if self.direct.is_some() { gpu::DIRECT_AHEAD } else { AHEAD };
+                    let texture = self.direct.as_ref().map_or_else(|| self.ring.as_ref().is_none_or(Ring::free), gpu::DirectPool::can_retain);
                     let (sound, sound_full, muted_due) = if self.output.is_some() {
                         let full = self.audio_queue.as_ref().is_some_and(Queue::full);
                         let idle = self.pending_audio.is_empty();
@@ -477,7 +486,7 @@ impl Decoder {
                     };
                     let picture = !ended && self.video.is_open() && room && texture;
                     if let Some(next) = next_read(sound, picture, landing.landed(), burst) {
-                        stream = next;
+                        (stream, looping) = (next, s.looping);
                         break;
                     }
                     let touched = s.touched.unwrap_or(waiting_since);
@@ -491,7 +500,7 @@ impl Decoder {
                         s = pipe.lock();
                         continue;
                     }
-                    if job.kind == Kind::Video && !playing_sound && touched.elapsed() > PARK {
+                    if !job.source.is_live() && job.kind == Kind::Video && !playing_sound && touched.elapsed() > PARK {
                         s.news.push(News::Parked);
                         drop(s);
                         (job.notify)();
@@ -510,16 +519,24 @@ impl Decoder {
                 Stream::Sound => { burst += 1; self.audio.index() }
                 Stream::Picture => { burst = 0; self.video.index() }
             };
-            let mut read = mf::read(&mut self.reader, index.unwrap_or(MF_SOURCE_READER_ANY_STREAM.0 as u32))?;
+            let (mut read, video) = match self.read_stream(stream, index) {
+                Ok(r) => r,
+                Err(e) if self.direct.is_some() && first => {
+                    self.fallback_to_d3d11(pipe, job, &e, job.start)?;
+                    landing = Landing::for_seek(job.start, job.exact);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if read.flags & MF_SOURCE_READERF_ERROR.0 != 0 {
                 return Err("the decoder stopped with an error".into());
             }
-            let video = self.video.matches_stream(read.stream);
             if read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
                 if video { self.video.mark_ended(); } else { self.audio.mark_ended(); }
             }
             let fmt_changed = MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
                 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0;
+            if video && read.flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 { self.refresh_video_color(pipe, job, read.stream); }
             if !video && self.audio.matches_stream(read.stream) && read.flags & fmt_changed != 0 {
                 self.refresh_audio_format(pipe, job, generation, read.stream, read.flags, epoch + read.time, audio_skip.push_threshold(), &mut read.sample, &mut audio_pts, &mut audio_end)?;
             }
@@ -534,7 +551,15 @@ impl Decoder {
                         last_video_pts = Some(last_video_pts.map_or(pts, |prev| prev.max(pts)));
                     }
                     if keep && !self.late_on_layer(pipe, job, pts) {
-                        let (picture, texture) = self.picture(&sample)?;
+                        let (picture, texture, path) = match self.picture(&sample)? {
+                            picture::PictureOutcome::Ready(pic, tex, path) => (pic, tex, path),
+                            picture::PictureOutcome::FallbackToD3d11(reason) => {
+                                drop(sample);
+                                self.fallback_to_d3d11(pipe, job, reason, read.time)?;
+                                landing = Landing::for_seek(read.time, true);
+                                continue;
+                            }
+                        };
                         let blitted = self.blit_on_layer(pipe, job, texture);
                         // The decoder's surface goes back before the wait for the picture's time:
                         // held through it, Media Foundation's decoder ran out of surfaces and spun
@@ -566,11 +591,12 @@ impl Decoder {
                             rune_core::marks::mark("video.first_frame");
                             rune_core::marks::note("video.decoder", if self.facts.hardware { "hardware" } else { "software" });
                             rune_core::marks::note("video.pictures", if self.facts.gpu { "gpu" } else { "cpu" });
+                            rune_core::marks::note("video.decode_path", path.as_str());
                             if logging() {
                                 let f = &self.facts;
                                 log!(
-                                    "{:?} opened in {} us ({}), first picture decoded at {} us; {} decoder, {} pictures",
-                                    job.source, self.opened_us, self.steps, us(job.started), if f.hardware { "hardware" } else { "software" }, if f.gpu { "GPU" } else { "CPU" }
+                                    "{:?} opened in {} us ({}), first picture decoded at {} us; {} decoder, {} pictures ({})",
+                                    job.source, self.opened_us, self.steps, us(job.started), if f.hardware { "hardware" } else { "software" }, if f.gpu { "GPU" } else { "CPU" }, path.as_str()
                                 );
                             }
                             first = false;
@@ -579,18 +605,25 @@ impl Decoder {
                 } else {
                     let pts = epoch + read.time;
                     audio_pts = Some(pts);
-                    self.push_audio_sample(&sample, pts, audio_skip.push_threshold(), &mut audio_end);
+                    self.push_audio_sample(&sample, read.time, pts, audio_skip.push_threshold(), looping, &mut audio_end);
                 }
+            }
+            if !video && self.audio.is_ended() {
+                self.loop_head.on_audio_eos();
+            }
+            if !video && self.audio.is_ended() && empty_audio_eos(job.kind == Kind::Audio, audio_pts.is_some(), audio_start, self.facts.meta.duration) {
+                return Err("the audio stream ended before producing any samples".into());
             }
             // A seek past the last picture kept none: back for the last one, so the clip shows
             // it and ends (or holds) there.
             if self.video.is_ended()
                 && let Some(last) = landing.ended()
             {
-                mf::seek(&mut self.reader, last)?;
+                self.seek_readers(last)?;
                 self.reopen_streams();
                 (audio_pts, audio_end, last_video_pts) = (None, None, None);
                 audio_skip = AudioSkip::Before(last);
+                self.loop_head.on_pass_start(last);
                 self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
                 if let Some(q) = &self.audio_queue {
                     q.flush();
@@ -606,7 +639,7 @@ impl Decoder {
     /// earlier seek's), the ring runs out and the last seek's picture is never decoded.
     fn reclaim(&mut self, s: &mut Inbox) {
         for dropped in s.unread.drain(..) {
-            if let (Some(ring), Pic::Gpu(planes, value)) = (&mut self.ring, &dropped.picture) {
+            if let (Some(ring), Pic::Gpu(planes, value, _)) = (&mut self.ring, &dropped.picture) {
                 ring.unread(planes, *value);
             }
         }
@@ -660,6 +693,9 @@ impl Decoder {
     }
 
     fn make_layer(&self, size: (u32, u32)) -> Result<Layer, String> {
+        if self.direct.is_some() {
+            return Err("direct D3D12 decode draws in the UI".into());
+        }
         let picture = self.facts.picture.ok_or("no video stream")?;
         // The layer scales the decoder's own textures; software pictures have none.
         let device = self.ring.as_ref().filter(|_| self.facts.hardware).map(Ring::device).ok_or("software pictures draw in the UI")?;
@@ -744,45 +780,6 @@ impl Decoder {
         step_layer(&mut pipe.lock().layer, LayerEvent::MarkShown { size, generation });
         self.presented_at = Some(rune_core::time::now());
         true
-    }
-    fn picture(&mut self, sample: &IMFSample) -> Result<(Pic, Option<(ID3D11Texture2D, u32)>), String> {
-        let picture = self.facts.picture.ok_or("no video stream")?;
-        // SAFETY: COM reads on a sample this thread owns.
-        let texture = unsafe {
-            sample.GetBufferByIndex(0).ok().and_then(|b| b.cast::<IMFDXGIBuffer>().ok()).and_then(|b| {
-                let mut raw = std::ptr::null_mut();
-                b.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-                Some((ID3D11Texture2D::from_raw_opt(raw)?, b.GetSubresourceIndex().ok()?))
-            })
-        };
-        // Rune replaced its device (a lost one, a driver update): the ring's textures and fences
-        // were opened on the old one, and the decoders' D3D11 device went with it, so the decoder
-        // lets go and the clip opens again at its picture on the new one.
-        if self.ring.as_ref().is_some_and(Ring::stale) {
-            let device = gpu::device()?;
-            if !self.ring.as_mut().is_some_and(|r| r.adopt(&device)) {
-                return Err(DEVICE_CHANGED.into());
-            }
-        }
-        let Some(ring) = &mut self.ring else {
-            return mf::nv12_bytes(sample, &picture).map(|bytes| (Pic::Cpu(bytes), None));
-        };
-        let slot = ring.take()?.ok_or("no free video texture")?;
-        let (planes, value) = match &texture {
-            Some((texture, index)) => {
-                // DXVA decoders write into textures bound for decoding.
-                let mut desc = Default::default();
-                // SAFETY: a plain query on a live texture.
-                unsafe { texture.GetDesc(&mut desc) };
-                self.facts.hardware = desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0;
-                if self.facts.hardware {
-                    self.reader.confirm_hardware();
-                }
-                ring.copy(slot, texture, *index)?
-            }
-            None => ring.upload(slot, &mf::nv12_bytes(sample, &picture)?)?,
-        };
-        Ok((Pic::Gpu(planes, value), texture))
     }
 }
 

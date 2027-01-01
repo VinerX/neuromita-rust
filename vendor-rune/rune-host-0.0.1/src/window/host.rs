@@ -28,6 +28,7 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod frame_apply;
 #[doc(hidden)] pub mod gpu_loss;
+#[doc(hidden)] pub mod hidden_surface;
 #[doc(hidden)] pub mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod inspect;
@@ -39,6 +40,7 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod render;
 #[doc(hidden)] pub mod shared;
 #[doc(hidden)] pub mod shell_requests;
+pub(crate) mod stall_present;
 #[doc(hidden)] pub mod stepping;
 #[doc(hidden)] pub mod tooling_hooks;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
@@ -94,6 +96,10 @@ use init::{HostInit, HostWaker};
     /// until its first frame lands.
     #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     #[doc(hidden)] pub recreating_for_transparency: bool,
+    /// Windows transparent-window fallback onto `CpuPainter` after GPU startup or surface recovery
+    /// fails (recreates the `HWND` without `WS_EX_NOREDIRECTIONBITMAP`).
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub transparent_cpu_fallback: crate::window::host::create::recovery::TransparentCpuFallback,
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
     #[doc(hidden)] pub resize_anchor: crate::ResizeAnchor,
@@ -115,6 +121,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     /// Per-window opt-in lifting Apple Silicon's default `8 MiB` retained-damage cap.
     #[doc(hidden)] pub retain_large_damage: bool,
+    /// Optional per-window `El::cache` offscreen layer budget override in bytes.
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     #[doc(hidden)] pub applied_theme: Option<winit::window::Theme>,
     #[doc(hidden)] pub native_handle: WindowHandle,
@@ -156,6 +164,10 @@ use init::{HostInit, HostWaker};
     /// `on_close` already ran for a non-`keep_running` close (including a last-main-window close
     /// kept visible for `on_quit_cleanup`), so `terminate` must not invoke `on_close` again.
     #[doc(hidden)] pub closed_for_quit_cleanup: bool,
+    /// True after this primary window retired while keep-alive shared peer windows continue.
+    #[doc(hidden)] pub retired_app_owner: bool,
+    /// Keeps the owner app's live shared peer count raised while this keep-alive peer lives.
+    #[doc(hidden)] pub peer_guard: Option<crate::app::shared_runtime::SharedPeerGuard>,
     /// Whether a turn is inside `App::turn_scope` now.
     #[doc(hidden)] pub turn: any_host::Turn,
     /// Per-turn accessibility gating and `FrameStage::A11y` attribution state.
@@ -163,9 +175,16 @@ use init::{HostInit, HostWaker};
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     #[doc(hidden)] pub _incoming: super::shell_hooks::IncomingListeners,
     #[doc(hidden)] pub release_gpu: bool,
+    /// On macOS, `release_gpu_when_closed` waits for a pending native full-screen exit to finish
+    /// ordering the window out before dropping `self.win`.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub pending_fullscreen_release: bool,
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
     #[doc(hidden)] pub minimized_gpu: minimized_gpu::MinimizedGpu,
     #[doc(hidden)] pub minimized_gpu_seq: crate::machine::Seq,
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
+    #[doc(hidden)] pub hidden_surface: hidden_surface::HiddenSurface,
+    #[doc(hidden)] pub hidden_surface_seq: crate::machine::Seq,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
@@ -222,6 +241,12 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
     /// Before `win`: drops and releases any active shortcut grab, hook, tap, or Wayland inhibitor before `Win` drops.
     #[doc(hidden)] pub shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
+    /// Last `keyboard_layout_generation()` observed by this window once keycaps are read.
+    #[doc(hidden)] pub keyboard_layout_gen: Option<u64>,
+    /// Before `win` and `gpu`: joins the off-thread spatial-node redraw worker and drops its
+    /// `MetalSurfaceLease` before the surface or GPU device drops.
+    #[cfg_attr(not(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(dead_code))]
+    pub(crate) stall_present: stall_present::StallPresent,
     #[doc(hidden)] pub win: Option<Win>,
     #[doc(hidden)] pub gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling
@@ -246,6 +271,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub in_sync_resize_draw: bool,
     /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
     #[doc(hidden)] pub frame_hold: super::state::FrameHoldState,
+    /// One-shot initial presentation hold (`WindowOptions::defer_first_present`).
+    #[doc(hidden)] pub first_present: super::state::FirstPresentHold,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     #[doc(hidden)] pub rest: Rest,
     /// Per-window idle-rest delay (`App::rest_after`, defaulting to `rest::REST_AFTER`).
@@ -569,7 +596,7 @@ impl Host {
         { false }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[inline]
     #[doc(hidden)] pub fn has_window_script(&self) -> bool {
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]

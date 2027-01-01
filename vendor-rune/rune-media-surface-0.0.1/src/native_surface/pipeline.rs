@@ -18,6 +18,7 @@ mod frame;
 mod frame_tests;
 mod imported;
 mod importer;
+mod post;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 mod submit;
 
@@ -28,6 +29,10 @@ pub use external_texture::{
 pub(super) use imported::copy_slot_bytes;
 #[doc(hidden)]
 pub use imported::ImportedToken;
+#[doc(hidden)]
+pub use post::{SurfaceFrameOverride, SurfaceOverrideFn};
+#[cfg(target_os = "android")]
+pub(super) use build::blend_state;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;
@@ -124,6 +129,10 @@ impl SurfaceRenderer {
         match self.0 {}
     }
     pub fn prepare(&mut self, _: &rune_gpu::Device, _: &rune_gpu::Queue, _: &[SurfaceDraw], _: (u32, u32)) {
+        match self.0 {}
+    }
+    #[doc(hidden)]
+    pub fn prepare_with_overrides(&mut self, _: &rune_gpu::Device, _: &rune_gpu::Queue, _: &[SurfaceDraw], _: (u32, u32), _: Option<&mut SurfaceOverrideFn<'_>>) {
         match self.0 {}
     }
     pub fn len(&self) -> usize {
@@ -303,6 +312,8 @@ struct Prepared {
     /// the current buffer is referenced by an unsubmitted draw.
     binding: std::sync::Mutex<PreparedBinding>,
     imported: Arc<Imported>,
+    /// Optional post-processed single-plane RGB texture sampled in place of `imported.textures`.
+    override_tex: Option<rune_gpu::Texture>,
     surface: NativeSurface,
     surface_id: NativeSurfaceId,
     rect: [f32; 4],
@@ -464,6 +475,8 @@ pub struct SurfaceRenderer {
     /// Lazily boxed staging handle, 2-slot `ByteFrame` texture ring, reusable live-key set, and
     /// per-surface damage state. Stored behind `Option<Box<_>>` so `SurfaceRenderer::with_pipeline`
     /// initializes `staging: None`.
+    #[cfg(target_os = "android")]
+    ycbcr_pipelines: std::sync::Mutex<android::YcbcrPipelineCache>,
     staging: Option<Box<SurfaceExtras>>,
     #[cfg(test)]
     uniform_writes: std::sync::atomic::AtomicUsize,
@@ -578,6 +591,8 @@ impl SurfaceRenderer {
         }
         if self.draws.is_empty() {
             self.draws.shrink_to_fit();
+            #[cfg(target_os = "android")]
+            self.ycbcr_pipelines.get_mut().unwrap_or_else(|e| e.into_inner()).trim_idle();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.draws.is_empty() && !self.importer.has_pending_submit() {

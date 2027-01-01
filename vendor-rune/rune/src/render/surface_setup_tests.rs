@@ -417,7 +417,7 @@ fn failed_adapter_picks_invoke_diagnostic_hook_outside_gpu_init_lock() {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn windows_dx12_instances_do_not_require_gpu_init_lock() {
     // Holding `GPU_INIT` on the current thread proves neither `Gpu::wgpu_instance` nor
@@ -681,27 +681,76 @@ fn initial_surface_setup_fallback_state_matrix() {
 #[test]
 fn apple_unavailable_backend_error_covers_feature_and_selection_matrix() {
     assert_eq!(super::apple_unavailable_backend_error_for(false, false, false, false), None);
+    assert_eq!(super::apple_unavailable_backend_error_for(false, false, true, false), None);
 
     let no_backend = super::apple_unavailable_backend_error_for(true, false, false, false)
-        .expect("Apple without metal-backend or wgpu-metal-fallback must return an error");
+        .expect("Apple without metal-backend must return an error");
     assert_eq!(no_backend.kind, Failure::DeviceCreate);
+    assert_eq!(no_backend.message, super::APPLE_NO_BACKEND_ERROR);
     assert!(no_backend.message.contains("metal-backend"), "got {}", no_backend.message);
-    assert!(no_backend.message.contains("wgpu-metal-fallback"), "got {}", no_backend.message);
+    assert!(!no_backend.message.contains("wgpu-metal-fallback"), "got {}", no_backend.message);
 
     assert_eq!(super::apple_unavailable_backend_error_for(true, true, false, true), None);
     let wgpu_missing = super::apple_unavailable_backend_error_for(true, true, false, false)
-        .expect("Apple with metal-backend only and GpuBackend::Wgpu must return an error");
+        .expect("Apple with metal-backend and GpuBackend::Wgpu must return an error");
     assert_eq!(wgpu_missing.kind, Failure::DeviceCreate);
-    assert!(wgpu_missing.message.contains("wgpu-metal-fallback"), "got {}", wgpu_missing.message);
+    assert_eq!(wgpu_missing.message, super::APPLE_WGPU_UNAVAILABLE_ERROR);
+    assert!(wgpu_missing.message.contains("GpuBackend::Wgpu"), "got {}", wgpu_missing.message);
+    assert!(wgpu_missing.message.contains("no longer ships"), "got {}", wgpu_missing.message);
+    assert!(!wgpu_missing.message.contains("wgpu-metal-fallback"), "got {}", wgpu_missing.message);
 
-    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, false), None);
-    assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, false), None);
+    // The deprecated no-op `wgpu-metal-fallback` alias must not change backend availability.
+    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, false), Some(no_backend.clone()));
+    assert_eq!(super::apple_unavailable_backend_error_for(true, false, true, true), Some(no_backend.clone()));
+    assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, false), Some(wgpu_missing));
     assert_eq!(super::apple_unavailable_backend_error_for(true, true, true, true), None);
 
-    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend")))]
     assert_eq!(super::apple_unavailable_backend_error(), Some(no_backend));
     #[cfg(not(target_vendor = "apple"))]
     assert_eq!(super::apple_unavailable_backend_error(), None);
+}
+
+#[test]
+fn windows_unavailable_backend_error_covers_feature_and_overlay_matrix() {
+    assert_eq!(super::windows_unavailable_backend_error_for(false, false, false), None);
+    assert_eq!(super::windows_unavailable_backend_error_for(true, true, false), None);
+    assert_eq!(super::windows_unavailable_backend_error_for(true, true, true), None);
+
+    let cpu_only = super::windows_unavailable_backend_error_for(true, false, true)
+        .expect("Windows without dx12-backend must return an error");
+    assert_eq!(cpu_only.kind, Failure::DeviceCreate);
+    assert!(cpu_only.message.contains("dx12-backend"), "got {}", cpu_only.message);
+    assert!(!cpu_only.message.contains("cpu-boot"), "got {}", cpu_only.message);
+
+    let neither = super::windows_unavailable_backend_error_for(true, false, false)
+        .expect("Windows without dx12-backend or cpu-boot must return an error");
+    assert_eq!(neither.kind, Failure::DeviceCreate);
+    assert!(neither.message.contains("dx12-backend"), "got {}", neither.message);
+    assert!(neither.message.contains("cpu-boot"), "got {}", neither.message);
+
+    let overlay_cpu = super::windows_overlay_unavailable_backend_error_for(true, false, true, false)
+        .expect("non-compositor overlay without dx12-backend must return an error");
+    assert!(overlay_cpu.message.contains("dx12-backend"), "got {}", overlay_cpu.message);
+    assert!(overlay_cpu.message.contains(".renderer(RendererKind::Cpu)"), "got {}", overlay_cpu.message);
+
+    let overlay_comp = super::windows_overlay_unavailable_backend_error_for(true, false, true, true)
+        .expect("compositor overlay without dx12-backend must return an error");
+    assert_eq!(overlay_comp, cpu_only);
+
+    let overlay_no_cpu = super::windows_overlay_unavailable_backend_error_for(true, false, false, false)
+        .expect("overlay without dx12-backend or cpu-boot must return an error");
+    assert_eq!(overlay_no_cpu, neither);
+
+    assert_eq!(super::windows_overlay_unavailable_backend_error_for(true, true, true, false), None);
+
+    #[cfg(all(target_os = "windows", not(feature = "dx12-backend")))]
+    assert_eq!(
+        super::windows_unavailable_backend_error(),
+        Some(if cfg!(feature = "cpu-boot") { cpu_only } else { neither }),
+    );
+    #[cfg(any(not(target_os = "windows"), feature = "dx12-backend"))]
+    assert_eq!(super::windows_unavailable_backend_error(), None);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -744,18 +793,18 @@ fn warm_make_owned_records_apple_unavailable_backend_error_without_panicking() {
         "make_owned without an owner latch must fail cleanly without panicking"
     );
 
-    let expected_wgpu = super::apple_unavailable_backend_error_for(true, true, false, false)
-        .expect("missing wgpu-metal-fallback error");
+    let expected_wgpu = super::apple_unavailable_backend_error_for(true, true, true, false)
+        .expect("unavailable GpuBackend::Wgpu error");
     let wgpu_latch = GpuLossLatch::new();
     let wgpu_outcome = crate::render::prewarm::make_owned_with_backend_error(
         rune_gpu::Features::empty(),
         Some(Arc::clone(&wgpu_latch)),
         false,
-        || super::apple_unavailable_backend_error_for(true, true, false, false),
+        || super::apple_unavailable_backend_error_for(true, true, true, false),
     );
     assert!(
         matches!(wgpu_outcome, BuildOutcome::Failed),
-        "make_owned must fail cleanly when GpuBackend::Wgpu is selected without wgpu-metal-fallback"
+        "make_owned must fail cleanly when GpuBackend::Wgpu is selected on Apple"
     );
     assert_eq!(wgpu_latch.kind(), Some(GpuFailureKind::InitFailed));
     assert_eq!(wgpu_latch.reason().as_deref(), Some(expected_wgpu.message.as_str()));

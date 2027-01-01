@@ -16,10 +16,13 @@ use crate::tables::{
     DIST_BASE, DIST_EXTRA, END_OF_BLOCK, FIXED_LITLEN_LENGTHS, MAX_BITS, MAX_DIST_SYMS,
     MAX_LITLEN_SYMS, dist_to_code, length_to_code,
 };
-use crate::zlib::{compress_zlib, decompress_zlib, decompress_zlib_with_scratch};
+use crate::zlib::{
+    compress_zlib, decompress_zlib, decompress_zlib_with_retired, decompress_zlib_with_scratch,
+};
 
 use super::{
-    BitReader, DIST_ROOT_BITS, FAST_OUT_MARGIN, InflateLimits, LITLEN_ROOT_BITS, decompress_raw,
+    BitReader, DIST_ROOT_BITS, FAST_IN_MARGIN, FAST_OUT_MARGIN, InflateLimits, LITLEN_ROOT_BITS,
+    decompress_raw,
     inflate_huffman, inflate_huffman_fast, inflate_raw_stream, inflate_raw_stream_with_limits,
 };
 
@@ -167,7 +170,10 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
         let data = prng_bytes(len, 0x1234 + len as u64);
         assert_eq!(adler32(&data), scalar_adler32(&data), "len={len}");
     }
-    for len in [5_551, 5_552, 5_553, 11_103, 11_104, 11_105] {
+    for len in [
+        255, 256, 257, 271, 272, 273, 511, 512, 513, 4_095, 4_096, 4_097, 5_551, 5_552, 5_553,
+        8_191, 8_192, 8_193, 11_103, 11_104, 11_105,
+    ] {
         let data = prng_bytes(len, 0x5678 + len as u64);
         assert_eq!(adler32(&data), scalar_adler32(&data), "len={len}");
     }
@@ -177,12 +183,24 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
     assert_eq!(adler32(&ff_nmax), 0xf18f_9b8c);
     assert_eq!(adler32(&ff_triple), 0x29a0_d2b1);
 
-    // Worst-case reduced starting state `(a = 65_520, b = 65_520)` reaches `b = 4_294_690_200`.
+    // Worst-case reduced starting state `(a = 65_520, b = 65_520)` across 4 KiB and NMAX blocks.
     let mut worst = Adler32::from_checksum(0xfff0_fff0);
     worst.update(&ff_nmax);
     assert_eq!(worst.finalize(), 0xc62e_9b8a);
+    for len in [4_096, 4_097, 8_192] {
+        let ff = vec![0xffu8; len];
+        let mut h = Adler32::from_checksum(0xfff0_fff0);
+        h.update(&ff);
+        let (mut a, mut b) = (65_520u32, 65_520u32);
+        for &byte in &ff {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        assert_eq!(h.finalize(), (b << 16) | a, "worst 0xff len={len}");
+    }
 
-    for len in [5_551, 5_552, 5_553, 5_552 * 3 + 7] {
+    for len in [255, 256, 257, 512, 4_095, 4_096, 4_097, 5_551, 5_552, 5_553, 8_192, 4_096 * 3 + 7]
+    {
         let data = vec![0xffu8; len];
         assert_eq!(adler32(&data), scalar_adler32(&data), "0xff len={len}");
     }
@@ -192,7 +210,7 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
 fn adler32_incremental_chunked_updates() {
     let data = prng_bytes(12_000, 0x9abc_def0);
     let expected = scalar_adler32(&data);
-    for step in [1, 3, 7, 15, 16, 17, 31, 64, 5_551, 5_552, 5_553] {
+    for step in [1, 3, 7, 15, 16, 17, 31, 64, 255, 256, 257, 4_095, 4_096, 4_097, 5_551, 5_552, 5_553] {
         let mut hasher = Adler32::new();
         for chunk in data.chunks(step) {
             hasher.update(chunk);
@@ -402,7 +420,9 @@ fn inflate_fast_path_subtable_redirects_and_reentry() {
     }
     bp12.push(u32::from(lc12[usize::from(END_OF_BLOCK)]), 12);
     let raw12 = bp12.finish();
-    let stream12 = padded(&raw12, 16);
+    // Stop early via a tight `fast_in_end` to verify the zero-masked handoff invariant, then
+    // finish the 12-bit subtable stream via `inflate_huffman`.
+    let stream12 = padded(&raw12, 24);
     let mut bits12 = BitReader::new(&stream12, 0);
     let mut out12 = Vec::with_capacity(4096);
     let no_dist = HuffmanView {
@@ -416,7 +436,7 @@ fn inflate_fast_path_subtable_redirects_and_reentry() {
         &mut out12,
         0,
         32_768,
-        stream12.len() - 8,
+        0,
         4096 - FAST_OUT_MARGIN,
     )
     .unwrap();
@@ -523,7 +543,7 @@ fn inflate_fast_path_eob_alignment_and_zlib_trailing_checksum() {
         }
         bp.push_fixed_eob();
         let raw = bp.finish();
-        let stream = padded(&raw, 16);
+        let stream = padded(&raw, 24);
         let mut bits = BitReader::new(&stream, 0);
         assert_eq!(bits.read_bits(3).unwrap(), 0b011);
         let mut out = Vec::with_capacity(1024);
@@ -534,7 +554,7 @@ fn inflate_fast_path_eob_alignment_and_zlib_trailing_checksum() {
             &mut out,
             0,
             32_768,
-            stream.len() - 8,
+            stream.len() - FAST_IN_MARGIN,
             1024 - FAST_OUT_MARGIN,
         )
         .unwrap();
@@ -642,7 +662,7 @@ fn inflate_fast_path_limits_growth_and_truncations() {
     ));
 
     // `max_output_bytes` right at `FAST_OUT_MARGIN` boundaries with large backing capacity.
-    for cap in [259usize, 260, 261] {
+    for cap in [259usize, 260, 261, FAST_OUT_MARGIN - 1, FAST_OUT_MARGIN, FAST_OUT_MARGIN + 1] {
         let payload = prng_bytes(cap, 0x3333 + cap as u64);
         let raw = compress_raw(&payload, 6);
         let mut dst = Vec::with_capacity(4096);
@@ -693,4 +713,234 @@ fn inflate_fast_path_limits_growth_and_truncations() {
     }
     let large_packed = compress_raw(&large, 6);
     assert_eq!(decompress_raw(&large_packed).unwrap(), large);
+}
+
+#[test]
+fn decompress_zlib_with_retired_pipelines_safely_and_verifies_checksum() {
+    // 260 KiB payload with a repeating 32 KiB motif (forcing max-distance LZ77 matches across
+    // multiple 64 KiB pipeline flushes) plus a non-aligned tail.
+    let motif = prng_bytes(32_768, 0x1308_2026);
+    let mut payload = Vec::with_capacity(260 * 1024 + 37);
+    for i in 0..8 {
+        payload.extend_from_slice(&motif);
+        payload[i * 32_768 + i * 17] ^= 0x55;
+    }
+    payload.extend_from_slice(&motif[..4_096 + 37]);
+
+    let mut scratch = InflateScratch::new();
+    for level in [0u8, 6u8] {
+        let mut z = compress_zlib(&payload, level);
+        let prefix = b"keep-prefix!";
+        let mut out = Vec::with_capacity(prefix.len() + payload.len());
+        out.extend_from_slice(prefix);
+        let mut seen = 0usize;
+        let mut calls = 0usize;
+        let mut on_retired = |retired: &mut [u8]| {
+            assert!(retired.len() >= seen);
+            // Mutate retired bytes in place to verify neither Adler-32 nor later LZ77 reads them.
+            for b in &mut retired[seen..] {
+                *b ^= 0xa5;
+            }
+            seen = retired.len();
+            calls += 1;
+        };
+        let consumed = decompress_zlib_with_retired(
+            &z,
+            &mut out,
+            prefix.len() + payload.len(),
+            &mut scratch,
+            &mut on_retired,
+        )
+        .unwrap();
+        assert_eq!(consumed, z.len());
+        assert!(calls >= 2, "level={level} expected multiple pipeline flushes, got {calls}");
+        assert_eq!(&out[..prefix.len()], prefix);
+        for b in &mut out[prefix.len() + seen..] {
+            *b ^= 0xa5;
+        }
+        let expected: Vec<u8> = payload.iter().map(|&b| b ^ 0xa5).collect();
+        assert_eq!(&out[prefix.len()..], expected.as_slice(), "level={level}");
+
+        // Stored stream with minimum CINFO = 0 (256-byte window < 4 KiB Adler-32 block alignment)
+        // must still only retire bytes that were already fed into Adler-32.
+        if level == 0 {
+            let mut z_small_win = z.clone();
+            z_small_win[0] = 0x08; // CM = 8, CINFO = 0 (256 B window)
+            let rem = (u16::from(z_small_win[0]) << 8) % 31;
+            z_small_win[1] = if rem == 0 { 0 } else { (31 - rem) as u8 };
+            let mut out_sw = Vec::with_capacity(payload.len());
+            let mut seen_sw = 0usize;
+            let mut cb = |retired: &mut [u8]| {
+                for b in &mut retired[seen_sw..] {
+                    *b ^= 0xa5;
+                }
+                seen_sw = retired.len();
+            };
+            decompress_zlib_with_retired(&z_small_win, &mut out_sw, payload.len(), &mut scratch, &mut cb)
+                .unwrap();
+            assert!(seen_sw > 0);
+            for b in &mut out_sw[seen_sw..] {
+                *b ^= 0xa5;
+            }
+            assert_eq!(out_sw, expected);
+        }
+
+        *z.last_mut().unwrap() ^= 0x01;
+        let mut bad_out = Vec::with_capacity(payload.len());
+        assert_eq!(
+            decompress_zlib_with_retired(&z, &mut bad_out, payload.len(), &mut scratch, &mut |_| {}),
+            Err(DeflateError::ChecksumMismatch)
+        );
+    }
+}
+
+#[test]
+fn inflate_fast_multilit_and_wildcard_match_distances() {
+    // Skewed literal lengths (1, 2, 3, 4, 5, 11, 12 bits) exercise 1-, 2-, and 3-literal packed
+    // `fast_lit` entries interleaved with inline subtable literals and EOB.
+    let mut ll = [0u8; MAX_LITLEN_SYMS];
+    for i in 0..11 {
+        ll[usize::from(b'a') + i] = (i + 1) as u8;
+    }
+    ll[usize::from(b'z')] = 12;
+    ll[usize::from(END_OF_BLOCK)] = 12;
+    let mut lt = HuffmanTable::default();
+    lt.build(&ll, MAX_BITS, LITLEN_ROOT_BITS, TableKind::LitLen).unwrap();
+    let mut lc = [0u16; MAX_LITLEN_SYMS];
+    build_enc_codes(&ll, MAX_BITS, &mut lc);
+
+    let mut expected = Vec::new();
+    for i in 0..600usize {
+        let ch = match i % 13 {
+            0..=4 => b'a',
+            5..=7 => b'b',
+            8..=9 => b'c',
+            10 => b'e',
+            11 => b'k', // 11-bit subtable literal
+            _ => b'z',  // 12-bit subtable literal
+        };
+        expected.push(ch);
+    }
+    let mut bp = BitPacker::new();
+    for &ch in &expected {
+        bp.push(u32::from(lc[usize::from(ch)]), u32::from(ll[usize::from(ch)]));
+    }
+    bp.push(u32::from(lc[usize::from(END_OF_BLOCK)]), 12);
+    let raw = bp.finish();
+    let stream = padded(&raw, 24);
+    let no_dist = HuffmanView { entries: &[], table_bits: 0 };
+    let mut bits = BitReader::new(&stream, 0);
+    let mut out = Vec::with_capacity(4096);
+    assert!(
+        inflate_huffman_fast(
+            &mut bits,
+            lt.as_view(),
+            no_dist,
+            &mut out,
+            0,
+            32_768,
+            stream.len() - FAST_IN_MARGIN,
+            4096 - FAST_OUT_MARGIN,
+        )
+        .unwrap()
+    );
+    assert!(bits.len < 64 && (bits.buf >> bits.len) == 0);
+    bits.align_byte();
+    assert_eq!(out, expected);
+    assert_eq!(bits.pos, raw.len());
+
+    // Exercise every `copy_match_fast` distance branch (1, 2..=3, 4, 5..=7, 8..=15, 16, 17, 64, 80)
+    // across short, medium, and max (258) match lengths, both overlapping and non-overlapping.
+    let mut mbp = BitPacker::new();
+    mbp.push(1, 1);
+    mbp.push(1, 2);
+    let mut mexp = Vec::new();
+    // Emit > 256 literals first so `inflate_huffman_inner` promotes into the slice fast path.
+    for i in 0..300usize {
+        let b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        mbp.push_fixed_lit(b);
+        mexp.push(b);
+    }
+    for &dist in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 64, 80] {
+        for &len in &[3usize, 4, 8, 15, 16, 17, 33, 64, 65, 258] {
+            mbp.push_fixed_match(len, dist);
+            let start = mexp.len() - dist;
+            for i in 0..len {
+                let b = mexp[start + i];
+                mexp.push(b);
+            }
+        }
+    }
+    mbp.push_fixed_eob();
+    let mraw = mbp.finish();
+    let mut mout = Vec::with_capacity(mexp.len() + 1024);
+    assert_eq!(inflate_raw_stream(&mraw, 0, &mut mout, mexp.len() + 1024), Ok(mraw.len()));
+    assert_eq!(mout, mexp);
+
+    // Invalid distance inside the fast loop must truncate away the pre-sized zero tail and keep
+    // only the exact bytes emitted before the failing token.
+    let mut ebp = BitPacker::new();
+    ebp.push(1, 1);
+    ebp.push(1, 2);
+    for &b in b"hello" {
+        ebp.push_fixed_lit(b);
+    }
+    ebp.push_fixed_match(4, 100);
+    ebp.push_fixed_eob();
+    let eraw = padded(&ebp.finish(), 24);
+    let mut ebits = BitReader::new(&eraw, 0);
+    assert_eq!(ebits.read_bits(3).unwrap(), 0b011);
+    let mut eout = Vec::with_capacity(4096);
+    assert_eq!(
+        inflate_huffman_fast(
+            &mut ebits,
+            FIXED_LITLEN_VIEW,
+            FIXED_DIST_VIEW,
+            &mut eout,
+            0,
+            32_768,
+            eraw.len() - FAST_IN_MARGIN,
+            4096 - FAST_OUT_MARGIN,
+        ),
+        Err(DeflateError::InvalidDistance)
+    );
+    assert_eq!(eout, b"hello");
+}
+
+#[test]
+fn inflate_promoted_preserves_exact_preallocated_capacity() {
+    // Dense literal-heavy payload (> 256 short tokens, spans multiple 4 -> 16 KiB fast chunks,
+    // and keeps > FAST_IN_MARGIN compressed bytes remaining inside the final FAST_OUT_MARGIN
+    // output bytes) so `inflate_huffman_promoted` runs right up to `out.capacity()`.
+    for len in [1024usize, 4096, 20_000, 32_768] {
+        let mut payload = prng_bytes(len, 0x1313_1000 ^ len as u64);
+        // Bias into a small alphabet so DEFLATE emits a dense dynamic Huffman block rather than
+        // a stored block, while remaining literal-heavy.
+        for b in &mut payload {
+            *b &= 0x3f;
+        }
+        let raw = compress_raw(&payload, 6);
+        let with_tail = padded(&raw, 64);
+
+        // Caller pre-allocates exact uncompressed length with a much larger `max_output_bytes`
+        // (matching callers like `rune-text-fonts` unpacking bundled fonts).
+        for src in [raw.as_slice(), with_tail.as_slice()] {
+            let mut out = Vec::with_capacity(len);
+            let initial_cap = out.capacity();
+            let initial_ptr = out.as_ptr();
+            let consumed = inflate_raw_stream(src, 0, &mut out, len * 4).unwrap();
+            assert_eq!(consumed, raw.len(), "len={len}");
+            assert_eq!(out.len(), len, "len={len}");
+            assert_eq!(out.capacity(), initial_cap, "must not speculatively grow (len={len})");
+            assert_eq!(out.as_ptr(), initial_ptr, "must not reallocate (len={len})");
+            assert_eq!(out, payload, "len={len}");
+        }
+
+        // Under-allocated buffer still grows on demand and stays within `max_output_bytes`.
+        let mut grown = Vec::with_capacity(512);
+        let consumed = inflate_raw_stream(&raw, 0, &mut grown, len).unwrap();
+        assert_eq!(consumed, raw.len(), "grown len={len}");
+        assert_eq!(grown, payload, "grown len={len}");
+        assert_eq!(grown.capacity(), len, "grown cap must stay clamped to max_output_bytes");
+    }
 }

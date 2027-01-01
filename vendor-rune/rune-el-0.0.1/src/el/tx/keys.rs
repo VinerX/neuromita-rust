@@ -99,6 +99,16 @@ impl Tx {
     /// ```
     pub fn key_fallback(&self) -> Option<crate::KeyFallback> { self.key_fallback }
 
+    /// In a focused [`El::on_physical_input`](crate::El::on_physical_input) or
+    /// [`El::on_key`](crate::El::on_key) handler that returns `false`, release this key straight
+    /// to the menu bar (in-window [`El::on_menu_shortcut`](crate::El::on_menu_shortcut) /
+    /// [`El::on_menu_shortcut_fallback`](crate::El::on_menu_shortcut_fallback) or a pending native
+    /// [`KeyFallback::Menu`](crate::KeyFallback::Menu) accelerator), skipping outer `El::on_key`
+    /// and `App::on_key` handlers.
+    pub fn defer_to_menu(&mut self) {
+        self.cold_mut().defer_to_menu = true;
+    }
+
     /// In an [`El::on_key`](crate::El::on_key) handler, the layout direction of the focused
     /// element the key arrived at ([`El::dir`](crate::El::dir), inherited), so a handler maps
     /// Left and Right to start and end as Rune's own focus navigation does: in `Rtl`, Right moves
@@ -164,7 +174,7 @@ impl Tx {
 
     /// When the input this handler runs for arrived, to measure input-to-photon latency
     /// against [`FrameEncoded`](crate::FrameEncoded): on macOS the timestamp of the `NSEvent`
-    /// AppKit dispatched it in, elsewhere when the window took it from winit. Input that piles
+    /// AppKit dispatched it in, on Linux/BSD the Wayland/X11 stamp when on `CLOCK_MONOTONIC`, else receipt time. Input that piles
     /// up between frames keeps each event's own time; `--window-script` stamps each replayed user
     /// input step with its scheduled wall-clock instant (`first_frame + t`) so burst gaps stay
     /// accurate even across slow frames. `None` in handlers no input caused (timers, polls,
@@ -328,7 +338,7 @@ impl Tx {
     /// [`Runtime::input_visual_line`](crate::Runtime::input_visual_line) to query any mounted
     /// field outside a handler.
     pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> {
-        let snap = self.cold()?.input_visual.as_deref()?;
+        let snap = current_input_visual()?;
         snap.matches(key).then(|| snap.visual_line())
     }
 
@@ -367,7 +377,7 @@ impl Tx {
     /// # assert_eq!(rt.state.history_up, 1);
     /// ```
     pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
-        let snap = self.cold()?.input_visual.as_deref()?;
+        let snap = current_input_visual()?;
         snap.matches(key).then(|| snap.at_visual_edge(top))
     }
 
@@ -383,19 +393,55 @@ impl Tx {
     /// [`Tx::text_offset_on_edge_line`](crate::Tx::text_offset_on_edge_line) to preserve the
     /// caret column across sibling text fields in one commit.
     pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> {
-        let snap = self.cold()?.input_visual.as_deref()?;
+        let snap = current_input_visual()?;
         snap.matches(key).then_some(snap.caret_rect).flatten()
+    }
+
+    /// Scopes the focused text field's visual snapshot for the duration of a synchronous key
+    /// dispatch without boxing [`TxCold`](super::TxCold), restoring the prior snapshot on drop
+    /// (including across unwinds).
+    #[doc(hidden)] pub fn scope_input_visual(
+        snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
+    ) -> InputVisualGuard {
+        let prev = ACTIVE_INPUT_VISUAL
+            .try_with(|slot| slot.replace(snapshot))
+            .ok()
+            .flatten();
+        InputVisualGuard(prev)
     }
 
     #[doc(hidden)] pub fn replace_input_visual(
         &mut self,
         snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
     ) -> Option<std::rc::Rc<InputVisualSnapshot>> {
-        match (self.cold.as_deref_mut(), snapshot) {
-            (Some(cold), next) => std::mem::replace(&mut cold.input_visual, next),
-            (None, Some(next)) => self.cold_mut().input_visual.replace(next),
-            (None, None) => None,
-        }
+        ACTIVE_INPUT_VISUAL
+            .try_with(|slot| slot.replace(snapshot))
+            .ok()
+            .flatten()
+    }
+}
+
+rune_core::tls::thread_local! {
+    /// Active key-dispatch [`InputVisualSnapshot`], kept in TLS rather than `TxCold` so every
+    /// key/IME dispatch avoids boxing a multi-kilobyte `TxCold` and `size_of::<Tx>()` stays fixed.
+    static ACTIVE_INPUT_VISUAL: std::cell::RefCell<Option<std::rc::Rc<InputVisualSnapshot>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn current_input_visual() -> Option<std::rc::Rc<InputVisualSnapshot>> {
+    ACTIVE_INPUT_VISUAL
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// RAII guard restoring the previous key-dispatch [`InputVisualSnapshot`] on drop.
+#[doc(hidden)] pub struct InputVisualGuard(Option<std::rc::Rc<InputVisualSnapshot>>);
+
+impl Drop for InputVisualGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_INPUT_VISUAL.try_with(|slot| slot.replace(prev)).ok();
     }
 }
 

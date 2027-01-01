@@ -238,6 +238,26 @@ impl RuntimeCore {
         None
     }
 
+    /// Like [`Self::chain_start`], also letting outside wheels pass past active modals opted into
+    /// [`crate::El::modal_wheel_through`] while keeping wheels over a modal's own surface inside it
+    /// and respecting any outer modal that does not opt in.
+    #[doc(hidden)] pub fn wheel_chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        if self.kbd.modal_scope.is_none() {
+            return self.chain_start(x, y);
+        }
+        let Some(blocker) = self.modal_blocking_point(x, y) else {
+            return self.chain_start(x, y);
+        };
+        if !self.is_wheel_through_modal(blocker) {
+            return None;
+        }
+        self.find_wheel_hit_at(x, y, |id, r| {
+            if !self.hit_contains(id, r, x, y) { return None; }
+            let i = self.tree.slot_of_id(id)?;
+            (!self.subtree_exiting(i) && self.wheel_allowed(i) && !self.tree.node(i).handlers.wheel_passes_below).then_some(i)
+        })
+    }
+
     /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
     #[doc(hidden)] pub fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
@@ -260,13 +280,62 @@ impl RuntimeCore {
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         };
+        let order = self.paint.layer_paint_order();
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = indices.above_overlays.partition_point(|&j| j <= i);
-            return indices.above_overlays[start..].iter().copied().any(covers);
+            if indices.above_overlays.is_empty() {
+                return false;
+            }
+            let painted_after = |j: usize| {
+                if !order.is_empty() {
+                    let (mut seen_i, mut seen_j) = (false, false);
+                    for &raw in order {
+                        let k = raw as usize;
+                        if k == i {
+                            if seen_j { return false; }
+                            seen_i = true;
+                        } else if k == j {
+                            if seen_i { return true; }
+                            seen_j = true;
+                        }
+                    }
+                    if seen_i {
+                        return false;
+                    }
+                }
+                let mut seen_i = false;
+                for (k, _) in self.tree.walk_nodes() {
+                    if k == i {
+                        seen_i = true;
+                    } else if k == j {
+                        return seen_i;
+                    }
+                }
+                false
+            };
+            return indices
+                .above_overlays
+                .iter()
+                .copied()
+                .any(|j| j != i && covers(j) && painted_after(j));
         }
-        (i + 1..self.tree.slot_cap()).any(|j| {
-            self.tree.get_node(j).is_some_and(|n| n.above.as_ref().is_some_and(|a| !a.backdrop)) && covers(j)
-        })
+        let is_overlay = |j: usize| {
+            self.tree
+                .get_node(j)
+                .is_some_and(|n| n.above.as_ref().is_some_and(|a| !a.backdrop))
+        };
+        if !order.is_empty()
+            && let Some(pos) = order.iter().position(|&k| k as usize == i)
+        {
+            return order[pos + 1..].iter().any(|&k| {
+                let j = k as usize;
+                is_overlay(j) && covers(j)
+            });
+        }
+        self.tree
+            .walk_nodes()
+            .skip_while(|&(j, _)| j != i)
+            .skip(1)
+            .any(|(j, n)| n.above.as_ref().is_some_and(|a| !a.backdrop) && covers(j))
     }
 
     /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold

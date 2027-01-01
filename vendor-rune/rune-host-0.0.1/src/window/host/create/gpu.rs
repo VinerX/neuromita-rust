@@ -79,6 +79,66 @@ use crate::platform::win32::dcomp_handover::Handover;
         && rune_gpu::present_policy::is_dx12_warp(info)
 }
 
+/// Whether a Linux transparent window on X11 should skip a software Vulkan adapter and fall back
+/// to `CpuPainter` because the X server lacks the `DRI3` extension.
+///
+/// On X11 displays without DRI3 (such as `xorgxrdp`), Mesa's software Vulkan driver (`llvmpipe`)
+/// can succeed at surface and swapchain setup while presenting a solid black window (for example
+/// on Mesa 22.3.6). Hardware Vulkan adapters (such as NVIDIA's proprietary driver, which presents
+/// without DRI3), X11 servers with DRI3 (or where DRI3 could not be queried), Wayland windows,
+/// opaque windows, `CpuFirst::Off`, `Policy::Pinned` (`WGPU_ADAPTER_NAME`), terminal GPU loss
+/// policy, and builds without `cpu-boot` are unaffected.
+///
+/// `x11_has_dri3` is called lazily only after every cheaper guard and the software-Vulkan check
+/// succeed, so hardware Vulkan, opaque, and Wayland windows never query the X server.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks", target_os = "linux")))]
+#[doc(hidden)] pub fn should_fallback_x11_software_vulkan_to_cpu(
+    cpu_boot_enabled: bool,
+    terminal_policy: bool,
+    mode: crate::window::CpuFirst,
+    can_open_cpu: bool,
+    wayland: bool,
+    transparent: bool,
+    policy: crate::gpu::fallback::Policy,
+    info: &rune_gpu::AdapterInfo,
+    x11_has_dri3: impl FnOnce() -> Option<bool>,
+) -> bool {
+    cpu_boot_enabled
+        && !terminal_policy
+        && !wayland
+        && mode.transparent_gpu_fallback(
+            can_open_cpu,
+            transparent,
+            policy,
+            crate::gpu::fallback::Failure::SurfaceUnsupported,
+        )
+        && info.backend == rune_gpu::Backend::Vulkan
+        && crate::gpu::pick::is_software_info(info)
+        && x11_has_dri3() == Some(false)
+}
+
+/// Resolves the [`crate::gpu::fallback::Failure`] passed to `CpuFirst::transparent_gpu_fallback`
+/// after Linux surface setup fails.
+///
+/// When an earlier hardware adapter failed with a post-pick error (such as `SurfaceRefused`) and
+/// the fallback chain then skipped software Vulkan because X11 lacks DRI3, the window would have
+/// settled on software Vulkan, so treat the outcome as `SurfaceUnsupported` unless a later attempt
+/// stopped on `OutOfMemory` or `DeviceLost`.
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks", target_os = "linux")))]
+#[doc(hidden)] pub const fn x11_software_vulkan_fallback_kind(
+    err_kind: crate::gpu::fallback::Failure,
+    rejected_x11_software_vulkan: bool,
+) -> crate::gpu::fallback::Failure {
+    use crate::gpu::fallback::Failure;
+    if rejected_x11_software_vulkan
+        && !matches!(err_kind, Failure::OutOfMemory | Failure::DeviceLost)
+    {
+        Failure::SurfaceUnsupported
+    } else {
+        err_kind
+    }
+}
+
 /// The stage a window is created at, from `Host::try_create`.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct CreateStage {
@@ -107,6 +167,24 @@ impl Host {
         stage: CreateStage,
         srgb_blend: bool,
     ) -> Result<Option<GpuParts>, String> {
+        #[cfg(target_os = "windows")]
+        if let Some(mut err) = crate::render::surface_setup::windows_unavailable_backend_error() {
+            let reason = if !cfg!(feature = "cpu-boot") {
+                "the `cpu-boot` feature is disabled"
+            } else if self.options.transparent {
+                "transparent windows require GPU rendering"
+            } else if stage.launcher {
+                "hidden launcher windows require GPU rendering"
+            } else if self.is_terminal_gpu_policy() {
+                "terminal GPU loss policy requires GPU rendering"
+            } else if self.effective_cpu_first() == crate::CpuFirst::Off {
+                "CPU-first rendering is disabled (`CpuFirst::Off` / `RUNE_CPU_FIRST=off`)"
+            } else {
+                "this window requires GPU rendering"
+            };
+            err.message = format!("{}: {reason}", err.message);
+            return Err(format_window_setup_error(err));
+        }
         crate::marks::mark("gpu.begin");
         #[cfg(target_os = "windows")]
         let CreateStage { built, visible, launcher } = stage;
@@ -121,6 +199,7 @@ impl Host {
         let vsync = self.vsync;
         let present_mode = self.present_mode;
         let retain_large_damage = self.retain_large_damage;
+        let layer_cache_budget = self.layer_cache_budget;
         let prewarm_effects = self.prewarm_effects;
         let prewarm_shaders = self.prewarm_shaders.clone();
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, window);
@@ -174,15 +253,19 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, layer_cache_budget, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let initial = drawable_size(None, (phys.width, phys.height), max_surface_dim(Some(gpu)));
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let mut wl_color = None;
             let (config, launch_drawables) = configure_surface(
                 gpu, surface, initial, &params, "the GPU adapter can't present to this window",
                 |config, translucent| {
                     #[cfg(target_os = "macos")]
                     let launch_drawables = LaunchDrawables::cap(config);
                     set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                    { wl_color = crate::window::surface::wayland_color::prepare_surface_color(&window, surface, &gpu.adapter, config); }
                     #[cfg(target_os = "macos")]
                     return Ok(launch_drawables);
                     #[cfg(not(target_os = "macos"))]
@@ -191,6 +274,8 @@ impl Host {
                 || "the window's GPU surface refused its configuration".to_owned(),
             )?;
             let renderer = build_renderer(gpu, &config, prewarmed, &params, true)?;
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            crate::window::surface::wayland_color::finish_surface_color(&window, wl_color);
             Ok((config, launch_drawables, renderer))
         };
         // A device that died while this window was closed draws nothing: release it and any
@@ -285,18 +370,58 @@ impl Host {
                 (gpu, surface, configured)
             }
             None => {
+                #[cfg(target_os = "linux")]
+                let can_open_cpu = crate::window::CpuFirst::linux_can_open_on_cpu(
+                    visible || self.first_present.is_held(),
+                    self.wayland,
+                );
+                #[cfg(target_os = "linux")]
+                let linux_cpu_first = self.effective_cpu_first();
+                #[cfg(target_os = "linux")]
+                let linux_policy = crate::gpu::pick::env_policy();
+                #[cfg(target_os = "linux")]
+                let linux_terminal = self.is_terminal_gpu_policy();
+                #[cfg(target_os = "linux")]
+                let linux_wayland = self.wayland;
+                #[cfg(target_os = "linux")]
+                let cpu_fallback_eligible = cfg!(feature = "cpu-boot")
+                    && !linux_terminal
+                    && linux_cpu_first.transparent_gpu_fallback(
+                        can_open_cpu,
+                        transparent,
+                        linux_policy,
+                        crate::gpu::fallback::Failure::DeviceCreate,
+                    );
+                #[cfg(target_os = "linux")]
+                let reject_x11_sw_vk = |gpu: &Gpu| {
+                    cpu_fallback_eligible
+                        && !linux_wayland
+                        && should_fallback_x11_software_vulkan_to_cpu(
+                            cfg!(feature = "cpu-boot"),
+                            linux_terminal,
+                            linux_cpu_first,
+                            can_open_cpu,
+                            linux_wayland,
+                            transparent,
+                            linux_policy,
+                            &gpu.adapter.get_info(),
+                            crate::render::vulkan_icd::x11_has_dri3,
+                        )
+                };
                 // A shared device that can't composite this window's translucent pixels gets its own.
                 let current_epoch = crate::gpu::selector::policy_epoch();
-                let cached = self.gpu_pool.borrow().upgrade()
+                let cached_gpu = self.gpu_pool.borrow().upgrade()
                     .filter(|gpu| !gpu.is_lost() && gpu.policy_epoch() == current_epoch)
                     .or_else(|| {
                         crate::render::live_surface_gpu()
                             .filter(|gpu| gpu.policy_epoch() == current_epoch)
-                    })
-                    .and_then(|gpu| {
-                        let surface = make_surface(&gpu.instance).ok()?;
-                        crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))
                     });
+                #[cfg(target_os = "linux")]
+                let cached_gpu = cached_gpu.filter(|gpu| !reject_x11_sw_vk(gpu));
+                let cached = cached_gpu.and_then(|gpu| {
+                    let surface = make_surface(&gpu.instance).ok()?;
+                    crate::render::translucency::serves(&gpu, &surface, features, transparent).then_some((gpu, surface))
+                });
                 if let Some((gpu, surface)) = cached {
                     match setup_surface(&gpu, &surface, None) {
                         Ok(configured) => {
@@ -339,33 +464,37 @@ impl Host {
                 } else {
                     #[cfg(target_os = "linux")]
                     let (gpu, surface, configured) = {
-                        let can_open_cpu = crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland);
-                        let cpu_fallback_eligible = cfg!(feature = "cpu-boot")
-                            && !self.is_terminal_gpu_policy()
-                            && self.effective_cpu_first().transparent_gpu_fallback(
-                                can_open_cpu,
-                                transparent,
-                                crate::gpu::pick::env_policy(),
-                                crate::gpu::fallback::Failure::DeviceCreate,
-                            );
                         let allow_software_gl = Gpu::allow_lazy_software_gl(cpu_fallback_eligible);
+                        let mut rejected_x11_sw_vk = false;
                         match Gpu::for_surface_setup_with_latch_policy(
                             self.terminal_loss.latch(),
                             features,
                             transparent,
                             allow_software_gl,
                             make_surface,
-                            setup_surface,
+                            |gpu, surface, prewarmed| {
+                                if reject_x11_sw_vk(gpu) {
+                                    rejected_x11_sw_vk = true;
+                                    return Err(SurfaceSetupError::unsupported(
+                                        "software Vulkan on X11 without DRI3 cannot reliably present a transparent window",
+                                    ));
+                                }
+                                setup_surface(gpu, surface, prewarmed)
+                            },
                         ) {
                             Ok(ok) => ok,
                             Err(err) => {
+                                let fallback_kind = x11_software_vulkan_fallback_kind(
+                                    err.kind,
+                                    rejected_x11_sw_vk,
+                                );
                                 if cfg!(feature = "cpu-boot")
-                                    && !self.is_terminal_gpu_policy()
-                                    && self.effective_cpu_first().transparent_gpu_fallback(
+                                    && !linux_terminal
+                                    && linux_cpu_first.transparent_gpu_fallback(
                                         can_open_cpu,
                                         transparent,
-                                        crate::gpu::pick::env_policy(),
-                                        err.kind,
+                                        linux_policy,
+                                        fallback_kind,
                                     )
                                     && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame, forced_native_frame }).is_ok()
                                 {
@@ -455,3 +584,7 @@ impl Host {
         }))
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "gpu_tests.rs"]
+mod tests;

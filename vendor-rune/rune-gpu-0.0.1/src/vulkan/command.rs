@@ -366,13 +366,13 @@ impl VulkanCommandEncoder {
         Ok(())
     }
 
-    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d) -> Result<(), VulkanError> {
+    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d, aspect: TextureAspect) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_upload_to_texture destination lacks COPY_DST")); }
         let end = src.offset.checked_add(src.size).ok_or(VulkanError::InvalidArgument("upload copy range overflowed"))?;
         let meta = CopyTextureMeta::from_texture(dst);
-        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, TextureAspect::All)? else { return Ok(()); };
-        let full = is_full_texture_overwrite(meta, mip_level, origin, extent, TextureAspect::All);
+        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, aspect)? else { return Ok(()); };
+        let full = is_full_texture_overwrite(meta, mip_level, origin, extent, aspect);
         self.record_buf_to_tex(src.buffer, dst, mip_level, region, full);
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         Ok(())
@@ -471,17 +471,17 @@ impl VulkanCommandEncoder {
                     Entry::Occupied(e) => (false, e.into_mut()),
                     Entry::Vacant(e) => {
                         if full_overwrite && !preserve_contents && !self.uses.has_raw_vk_cmd() && target.layout != vk::ImageLayout::UNDEFINED && tex.inner.is_pending_init_hint() {
-                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true)))
+                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true, false)))
                         } else {
                             let snap = tex.inner.snapshot_subresource(mip, layer);
                             // Defer `UNDEFINED -> target` transitions for content-preserving loads
                             // (`LoadOp::Load`) to submit-time fixup so a separately recorded command
                             // buffer cannot bake in `oldLayout = UNDEFINED` and discard a prior `Store`.
                             if preserve_contents && snap.layout == vk::ImageLayout::UNDEFINED {
-                                e.insert((tex.clone(), target, target, false, false));
+                                e.insert((tex.clone(), target, target, false, false, false));
                                 continue;
                             }
-                            (true, e.insert((tex.clone(), snap, snap, false, false)))
+                            (true, e.insert((tex.clone(), snap, snap, false, false, false)))
                         }
                     }
                 };
@@ -551,14 +551,17 @@ impl VulkanCommandEncoder {
         self.record_cmd(1);
     }
 
-    fn validate_transient_view_load(&self, view: &VulkanTextureView, required: vk::ImageAspectFlags) -> Result<(), VulkanError> {
-        if required.is_empty() || view.inner.mip_level_count == 0 || view.inner.array_layer_count == 0 { return Ok(()); }
+    fn validate_transient_view_load(&self, view: &VulkanTextureView, required: vk::ImageAspectFlags, layer_count: u32) -> Result<(), VulkanError> {
+        let layers = view.inner.array_layer_count.min(layer_count);
+        if required.is_empty() || view.inner.mip_level_count == 0 || layers == 0 { return Ok(()); }
         let Some(tex) = view.inner.texture.as_ref() else { return Ok(()); };
-        // Framebuffers are created with `layers: 1`, so only `(base_mip_level, base_array_layer)` is rendered.
-        let key = (Arc::as_ptr(tex).addr(), view.inner.base_mip_level, view.inner.base_array_layer);
-        if let Some(&(_, valid)) = self.local_transient.get(&key) {
-            let layout = self.local_images.get(&key).map_or(vk::ImageLayout::UNDEFINED, |e| e.2.layout);
-            super::texture::validate_transient_attachment_load(required, layout, valid)?;
+        let tex_key = Arc::as_ptr(tex).addr();
+        for layer in view.inner.base_array_layer..view.inner.base_array_layer.saturating_add(layers) {
+            let key = (tex_key, view.inner.base_mip_level, layer);
+            if let Some(&(_, valid)) = self.local_transient.get(&key) {
+                let layout = self.local_images.get(&key).map_or(vk::ImageLayout::UNDEFINED, |e| e.2.layout);
+                super::texture::validate_transient_attachment_load(required, layout, valid)?;
+            }
         }
         Ok(())
     }
@@ -566,20 +569,20 @@ impl VulkanCommandEncoder {
     fn record_transient_attachment(&mut self, st: &validate::StagedTransient) {
         if st.mip_count == 0 || st.layer_count == 0 { return; }
         let post = super::texture::transient_post_pass_state(state_for_layout(st.layout), st.stored);
-        // Framebuffers are created with `layers: 1`, so only `(base_mip, base_layer)` is stored or discarded.
-        let key = (st.tex_key, st.base_mip, st.base_layer);
-        if let Some(entry) = self.local_images.get_mut(&key) { entry.2 = post; }
-        match self.local_transient.entry(key) {
-            Entry::Vacant(e) => { e.insert((st.required, st.stored)); }
-            Entry::Occupied(mut e) => { e.get_mut().1 = st.stored; }
+        for layer in st.base_layer..st.base_layer.saturating_add(st.layer_count) {
+            let key = (st.tex_key, st.base_mip, layer);
+            if let Some(entry) = self.local_images.get_mut(&key) { entry.2 = post; }
+            match self.local_transient.entry(key) {
+                Entry::Vacant(e) => { e.insert((st.required, st.stored)); }
+                Entry::Occupied(mut e) => { e.get_mut().1 = st.stored; }
+            }
         }
     }
 
-    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDesc<'_>) -> Result<VulkanRenderPass<'a>, VulkanError> {
-        self.begin_render_pass_with_pre(desc, |_| Ok(()))
-    }
+    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDesc<'_>) -> Result<VulkanRenderPass<'a>, VulkanError> { self.begin_render_pass_with_pre(desc, None, None, |_| Ok(())) }
 
-    pub(crate) fn begin_render_pass_with_pre<'a>(&'a mut self, desc: &RenderPassDesc<'_>, before_begin: impl FnOnce(&mut Self) -> Result<(), VulkanError>) -> Result<VulkanRenderPass<'a>, VulkanError> {
+    pub(crate) fn begin_render_pass_with_pre<'a>(&'a mut self, desc: &RenderPassDesc<'_>, multiview_mask: Option<core::num::NonZeroU32>, density_map: Option<(&VulkanTextureView, vk::Format)>, before_begin: impl FnOnce(&mut Self) -> Result<(), VulkanError>) -> Result<VulkanRenderPass<'a>, VulkanError> {
+        let (view_mask, pass_layers) = super::multiview::validate_mask(multiview_mask, self.shared.features, self.shared.limits.max_multiview_view_count)?;
         if desc.color_attachments.len() > self.shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color attachments exceed max_color_attachments")); }
         const INLINE_PASS: usize = validate::INLINE_PASS_ATTACHMENTS;
         let mut color_keys = self.scratch.as_mut().map_or_else(Vec::new, |s| core::mem::take(&mut s.pass_color_keys));
@@ -596,17 +599,17 @@ impl VulkanCommandEncoder {
 
         for att_opt in desc.color_attachments {
             let Some(att) = att_opt else { color_keys.push(None); continue; };
-            validate::check_render_attachment(&self.shared, att.view, &mut expected_extent, &mut expected_samples)?;
+            validate::check_render_attachment(&self.shared, att.view, &mut expected_extent, &mut expected_samples, view_mask, pass_layers)?;
             let (load_op, store_op) = (load_op_code(&att.ops.load), store_op_code(att.ops.store));
             let (loads_prior, transient) = (load_op == 0, super::texture::is_transient_view(att.view));
             if transient {
                 let required = if loads_prior { vk::ImageAspectFlags::COLOR } else { vk::ImageAspectFlags::empty() };
                 let stored = if store_op == 0 { vk::ImageAspectFlags::COLOR } else { vk::ImageAspectFlags::empty() };
-                self.validate_transient_view_load(att.view, required)?;
-                validate::stage_transient_view(att.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, required, stored, &mut staged_transient);
+                self.validate_transient_view_load(att.view, required, pass_layers)?;
+                validate::stage_transient_view(att.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, pass_layers, required, stored, &mut staged_transient);
             }
             let full_clear = load_op == 1 && !att.view.format().is_depth_stencil_format();
-            validate::stage_view_transition(att.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, loads_prior, full_clear, &mut staged_transitions);
+            validate::stage_view_transition(att.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, pass_layers, loads_prior, full_clear, &mut staged_transitions);
             color_keys.push(Some(ColorAttachmentKey {
                 format: att.view.format(), samples: att.view.sample_count(),
                 load_op, store_op,
@@ -621,9 +624,9 @@ impl VulkanCommandEncoder {
             clears.push(vk::ClearValue { color: vk::ClearColorValue { float32: [c.r as f32, c.g as f32, c.b as f32, c.a as f32] } });
             if let Some(res) = att.resolve_target {
                 validate::check_resolve_attachment(&self.shared, att.view, res, &mut expected_extent)?;
-                validate::stage_view_transition(res, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, false, false, &mut staged_transitions);
+                validate::stage_view_transition(res, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, pass_layers, false, false, &mut staged_transitions);
                 if super::texture::is_transient_view(res) {
-                    validate::stage_transient_view(res, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageAspectFlags::empty(), vk::ImageAspectFlags::COLOR, &mut staged_transient);
+                    validate::stage_transient_view(res, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, pass_layers, vk::ImageAspectFlags::empty(), vk::ImageAspectFlags::COLOR, &mut staged_transient);
                 }
                 fb_views.push(res.raw());
                 fb_view_ids.push(res.id());
@@ -633,7 +636,7 @@ impl VulkanCommandEncoder {
         }
 
         let ds_key = if let Some(ref ds) = desc.depth_stencil_attachment {
-            validate::check_render_attachment(&self.shared, ds.view, &mut expected_extent, &mut expected_samples)?;
+            validate::check_render_attachment(&self.shared, ds.view, &mut expected_extent, &mut expected_samples, view_mask, pass_layers)?;
             let depth_load = ds.depth_ops.as_ref().map_or(2, |o| load_op_code(&o.load));
             let depth_store = ds.depth_ops.as_ref().map_or(1, |o| store_op_code(o.store));
             let stencil_load = ds.stencil_ops.as_ref().map_or(2, |o| load_op_code(&o.load));
@@ -643,11 +646,11 @@ impl VulkanCommandEncoder {
             let stored = super::texture::depth_stencil_aspect_mask(format, depth_store == 0, stencil_store == 0);
             let (loads_prior, transient) = (!required.is_empty(), super::texture::is_transient_view(ds.view));
             if transient {
-                self.validate_transient_view_load(ds.view, required)?;
-                validate::stage_transient_view(ds.view, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, required, stored, &mut staged_transient);
+                self.validate_transient_view_load(ds.view, required, pass_layers)?;
+                validate::stage_transient_view(ds.view, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, pass_layers, required, stored, &mut staged_transient);
             }
             let ds_full_clear = depth_stencil_clears_all_aspects(format, depth_load, stencil_load);
-            validate::stage_view_transition(ds.view, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, loads_prior, ds_full_clear, &mut staged_transitions);
+            validate::stage_view_transition(ds.view, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, pass_layers, loads_prior, ds_full_clear, &mut staged_transitions);
             fb_views.push(ds.view.raw());
             fb_view_ids.push(ds.view.id());
             staged_views.push(ds.view);
@@ -667,10 +670,12 @@ impl VulkanCommandEncoder {
             .ok_or(VulkanError::InvalidArgument("render pass requires at least one attachment"))?;
         let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
         let sc = validate::validate_scissor_rect(0, 0, width, height, (width, height))?;
-        let key = RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key };
-        let rp_res = get_or_create_render_pass(&self.shared, &key);
+        let fdm_format = super::exports::density_map::stage_pass_attachment(&self.shared, density_map, staged_views.iter().copied(), &mut fb_views, &mut fb_view_ids, &mut clears)?;
+        if let Some((dm_view, _)) = density_map { staged_views.push(dm_view); }
+        let cache_key = (RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key, fragment_density_map: fdm_format }, view_mask);
+        let rp_res = get_or_create_render_pass(&self.shared, &cache_key);
         if let Some(s) = self.scratch.as_mut() {
-            s.pass_color_keys = key.color_attachments;
+            s.pass_color_keys = cache_key.0.color_attachments;
             scratch::clear_and_cap_vec(&mut s.pass_color_keys);
         }
         let render_pass = rp_res?;
@@ -679,6 +684,7 @@ impl VulkanCommandEncoder {
         let fb_raw = framebuffer.raw();
 
         self.flush_pending_transfer_barrier();
+        if pass::should_split_before_render_pass(self.uses.needs_mrt_cb_split, desc.color_attachments.len()) { self.split_command_buffer()?; }
         before_begin(self)?;
         self.flush_pending_transfer_barrier();
         let mut batch = ImageBarrierBatch::new();
@@ -690,7 +696,7 @@ impl VulkanCommandEncoder {
         for st in &staged_transient { self.record_transient_attachment(st); }
         self.uses.framebuffers.push(framebuffer);
         self.uses.views.extend(staged_views.into_iter().cloned());
-        self.pass_binds.reset();
+        self.pass_binds.reset(); self.pass_binds.active_view_mask = view_mask; self.pass_binds.fragment_density_map = fdm_format;
         let begin = vk::RenderPassBeginInfo { render_pass, framebuffer: fb_raw, render_area: sc, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
         // SAFETY: `self.active` is recording outside a render pass; `framebuffer` outlives submit.
         unsafe {
@@ -741,17 +747,17 @@ impl VulkanCommandEncoder {
         if self.recording { self.flush_pending_transfer_barrier(); }
         self.end_recording_with(end)?;
         let mut pool = self.pool.take();
-        if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
+        if let Some(p) = pool.as_mut() { p.submitted.extend_from_slice(&self.uses.prefix_cbs); p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
         let has_raw = uses.has_raw_vk_cmd();
-        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full)) in self.local_images.drain() {
+        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full, skip_preamble_fixup)) in self.local_images.drain() {
             let (required_aspects, final_valid_aspects) = match self.local_transient.remove(&(tex_key, mip, layer)) {
                 Some((req, valid)) => (req, Some(valid)),
                 None => (vk::ImageAspectFlags::empty(), None),
             };
             let first_use_full_overwrite = !has_raw && local_full;
             uses.image_transitions.push(SubresourceTransition {
-                texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, required_aspects, final_valid_aspects,
+                texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup, required_aspects, final_valid_aspects,
             });
         }
         self.local_transient.clear();
@@ -777,6 +783,7 @@ impl VulkanCommandEncoder {
         self.local_transient.clear();
         if let Some(mut pool) = self.pool.take() {
             if core::mem::replace(&mut self.recording, false) { end(&self.shared.raw, self.active).ok(); }
+            pool.discarded.extend(self.uses.prefix_cbs.drain(..));
             pool.discarded.push(self.active);
             self.shared.recycle_command_pool(pool);
         }

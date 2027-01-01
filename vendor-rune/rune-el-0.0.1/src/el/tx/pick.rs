@@ -11,7 +11,10 @@ pub type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Pick
 #[doc(hidden)] pub type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
 pub type TextHitFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextHit>, &mut Tx)>;
 #[doc(hidden)] pub type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
+#[doc(hidden)] pub type TextCaretGeometryFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextCaretGeometry>, &mut Tx)>;
+#[doc(hidden)] pub type TextRangeRectsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<[f32; 4]>, &mut Tx)>;
 pub type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
+#[doc(hidden)] pub type LinksReadFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::ShownLink>, &mut Tx)>;
 #[doc(hidden)] pub type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
 pub type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 #[doc(hidden)] pub type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
@@ -59,8 +62,14 @@ pub type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<c
         byte: usize,
         f: Rc<std::cell::Cell<Option<TextLineFn>>>,
     },
+    TextCaretGeometry { key: String, byte: usize, affinity: crate::text::Affinity, f: Rc<std::cell::Cell<Option<TextCaretGeometryFn>>> },
+    TextRangeRects { key: String, range: std::ops::Range<usize>, f: Rc<std::cell::Cell<Option<TextRangeRectsFn>>> },
     Elements {
         f: Rc<std::cell::Cell<Option<ElementsReadFn>>>,
+    },
+    Links {
+        prefix: String,
+        f: Rc<std::cell::Cell<Option<LinksReadFn>>>,
     },
     FrameDamage {
         f: Rc<std::cell::Cell<Option<FrameDamageReadFn>>>,
@@ -89,7 +98,10 @@ impl std::fmt::Debug for PickRead {
             Self::TextAtIn { .. } => f.write_str("PickRead::TextAtIn"),
             Self::TextOffsetOnEdgeLine { .. } => f.write_str("PickRead::TextOffsetOnEdgeLine"),
             Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
+            Self::TextCaretGeometry { .. } => f.write_str("PickRead::TextCaretGeometry"),
+            Self::TextRangeRects { .. } => f.write_str("PickRead::TextRangeRects"),
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
+            Self::Links { .. } => f.write_str("PickRead::Links"),
             Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
             Self::Layout { .. } => f.write_str("PickRead::Layout"),
             Self::Presented { .. } => f.write_str("PickRead::Presented"),

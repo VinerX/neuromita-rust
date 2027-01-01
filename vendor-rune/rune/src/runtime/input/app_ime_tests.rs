@@ -818,3 +818,148 @@ fn app_ime_folds_retained_only_across_clear_preedit_and_keyboard_closed() {
         assert_eq!(res.ran, !want_ret);
     }
 }
+#[test]
+fn touch_tap_on_button_finishes_field_composition_before_on_press() {
+    struct TapState {
+        field: TextEdit,
+        seen: Vec<String>,
+    }
+
+    fn view(s: &TapState, _: &mut Cx<TapState>) -> El {
+        col()
+            .size(320.0, 200.0)
+            .child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("field")
+                    .size(240.0, 36.0)
+                    .on_edit(|st: &mut TapState| &mut st.field),
+            )
+            .child(
+                el().key("keep")
+                    .size(80.0, 36.0)
+                    .preserve_focus_on_press(true)
+                    .on_press(|st: &mut TapState| st.seen.push(st.field.text.clone())),
+            )
+            .child(
+                el().key("send")
+                    .size(80.0, 36.0)
+                    .on_press(|st: &mut TapState| st.seen.push(st.field.text.clone())),
+            )
+    }
+
+    let mut field = TextEdit::new("");
+    field.focused = true;
+    let mut rt = Runtime::new(
+        TapState { field, seen: Vec::new() },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rt.ime(Ime::Preedit("hello".into(), Some((5, 5)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.field.text, "");
+
+    // Touch-down alone keeps composition open; lifting as a tap commits before on_press runs.
+    let (kx, ky) = rt.find("keep").expect("keep button");
+    rt.touch(1, TouchPhase::Started, kx, ky, 0.10);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.field.is_composing());
+    rt.touch(1, TouchPhase::Ended, kx, ky, 0.13);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen, ["hello"]);
+    assert_eq!(rt.state.field.text, "hello");
+    assert!(!rt.state.field.is_composing());
+    assert!(rt.state.field.focused);
+    assert!(rt.core().edit.ime_reset);
+
+    // A regular button tap also commits the composing word before reading the field.
+    rt.ime(Ime::Preedit(" world".into(), Some((6, 6)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    let (sx, sy) = rt.find("send").expect("send button");
+    rt.touch(2, TouchPhase::Started, sx, sy, 0.20);
+    rt.touch(2, TouchPhase::Ended, sx, sy, 0.23);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen, ["hello", "hello world"]);
+    assert_eq!(rt.state.field.text, "hello world");
+    assert!(!rt.state.field.is_composing());
+}
+
+#[test]
+fn touch_tap_on_app_ime_surface_sets_field_tap_except_links_siblings_and_field_owner() {
+    #[derive(Default)]
+    struct S {
+        field: TextEdit,
+        disabled: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(320.0, 320.0)
+            .child(
+                col()
+                    .key("editor")
+                    .ime_cursor()
+                    .focusable(true)
+                    .disabled(s.disabled)
+                    .size(300.0, 160.0)
+                    .child(el().key("inner").size(120.0, 32.0).on_press(|_: &mut S, _: &mut Tx| {}))
+                    .child(
+                        text("Read docs")
+                            .key("link")
+                            .link(crate::Link::new(0..9, "https://example.com")),
+                    ),
+            )
+            .child(el().key("sibling").size(120.0, 32.0).on_press(|_: &mut S, _: &mut Tx| {}))
+            .child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("no_kb_field")
+                    .input_mode(crate::InputMode::None)
+                    .on_edit(|st: &mut S| &mut st.field)
+                    .size(200.0, 32.0),
+            )
+    }
+    let mut rt = Runtime::new(S::default(), view, (320.0, 320.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.frame(0.0);
+    let tap = |rt: &mut Runtime<S>, id: u64, x: f32, y: f32, t: f64| {
+        rt.touch(id, TouchPhase::Started, x, y, t);
+        rt.touch(id, TouchPhase::Ended, x, y, t + 0.02);
+    };
+
+    // Direct tap on the `ime_cursor` node itself (below its children).
+    tap(&mut rt, 1, 200.0, 120.0, 0.0);
+    assert!(rt.core_mut().take_field_tap(), "direct tap on ime_cursor sets field_tap");
+
+    // Tap on a descendant inside the `ime_cursor` container.
+    let (ix, iy) = rt.find("inner").expect("inner");
+    tap(&mut rt, 2, ix, iy, 0.1);
+    assert!(rt.core_mut().take_field_tap(), "tap on child of ime_cursor sets field_tap");
+
+    // Tap on a link inside the `ime_cursor` container does not reopen the keyboard.
+    let (_, ly) = rt.find("link").expect("link");
+    tap(&mut rt, 3, 12.0, ly, 0.2);
+    assert!(!rt.core_mut().take_field_tap(), "tap on link must not set field_tap");
+
+    // Tap on a sibling outside the `ime_cursor` container does not set field_tap.
+    let (sx, sy) = rt.find("sibling").expect("sibling");
+    tap(&mut rt, 4, sx, sy, 0.3);
+    assert!(!rt.core_mut().take_field_tap(), "tap on sibling must not set field_tap");
+
+    // Disabled `ime_cursor` surface does not set field_tap.
+    rt.update(|s, _| s.disabled = true);
+    rt.frame(1.0 / 60.0);
+    tap(&mut rt, 5, 200.0, 120.0, 0.4);
+    assert!(!rt.core_mut().take_field_tap(), "tap on disabled ime_cursor must not set field_tap");
+    rt.update(|s, _| s.disabled = false);
+    rt.frame(1.0 / 60.0);
+
+    // While a focused editable field (even InputMode::None) owns the keyboard, app IME is inactive.
+    let (fx, fy) = rt.find("no_kb_field").expect("no_kb_field");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core_mut().take_field_tap());
+    tap(&mut rt, 6, 200.0, 120.0, 0.5);
+    assert!(!rt.core_mut().take_field_tap(), "focused InputMode::None field suppresses app IME tap");
+}

@@ -52,6 +52,25 @@ impl From<RgbaError> for ImageError {
     }
 }
 
+#[derive(Debug)]
+#[must_use = "dropping an unfulfilled ImageSlot immediately fails the reserved Image"]
+pub struct ImageSlot {
+    _private: (),
+}
+
+impl ImageSlot {
+    #[inline]
+    pub fn is_wanted(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn load(self, _bytes: impl Into<Arc<[u8]>>) {}
+
+    #[inline]
+    pub fn fail(self, _err: ImageError) {}
+}
+
 pub struct ImageCache {
     default_limits: ImageLimits,
 }
@@ -114,6 +133,27 @@ impl ImageCache {
     }
 
     #[inline]
+    pub fn rgba_keyed(
+        &self,
+        _key: ImageId,
+        _width: u32,
+        _height: u32,
+        _bytes: impl Into<Arc<[u8]>>,
+    ) -> Image {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn rgba_animated_keyed(
+        &self,
+        _key: ImageId,
+        _animation: crate::AnimatedRgba,
+        _limits: ImageLimits,
+    ) -> Image {
+        Image::disabled()
+    }
+
+    #[inline]
     pub fn rgba_into(
         &self,
         _target: &Pixels,
@@ -132,6 +172,43 @@ impl ImageCache {
         _bytes: impl Into<Arc<[u8]>>,
     ) -> Result<(), RgbaError> {
         Err(RgbaError::WorkerStopped)
+    }
+
+    #[inline]
+    pub fn reserve_keyed(&self, _key: ImageId) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
+    }
+
+    #[inline]
+    pub fn reserve_keyed_with_limits(
+        &self,
+        _key: ImageId,
+        _limits: ImageLimits,
+    ) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
+    }
+
+    #[inline]
+    pub fn reserve_keyed_resized(
+        &self,
+        _key: ImageId,
+        _size_pt: [f32; 2],
+        _scale: f32,
+        _fit: SurfaceFit,
+    ) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
+    }
+
+    #[inline]
+    pub fn reserve_keyed_resized_with_limits(
+        &self,
+        _key: ImageId,
+        _size_pt: [f32; 2],
+        _scale: f32,
+        _fit: SurfaceFit,
+        _limits: ImageLimits,
+    ) -> (Image, Option<ImageSlot>) {
+        (Image::disabled(), None)
     }
 
     #[inline]
@@ -582,6 +659,11 @@ pub(crate) mod image {
 
         #[inline]
         pub fn frame_rgba(&self, _index: usize) -> Option<FrameRgba> {
+            None
+        }
+
+        #[inline]
+        pub fn frames_rgba(&self) -> Option<crate::FrameRgbaIter> {
             None
         }
 

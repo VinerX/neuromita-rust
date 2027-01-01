@@ -37,6 +37,8 @@ pub enum MenuLocation {
     #[doc(hidden)] pub location: Location,
     #[doc(hidden)] pub after: Option<String>,
     #[doc(hidden)] pub equivalent: Option<Shortcut>,
+    #[doc(hidden)] pub shortcut_hint: Option<String>,
+    #[doc(hidden)] pub badge: Option<String>,
     #[doc(hidden)] pub access_key: Option<char>,
     #[doc(hidden)] pub menu_access_key: Option<char>,
     #[doc(hidden)] pub keys_first: bool,
@@ -57,6 +59,8 @@ impl ItemMeta {
             location: Location::App,
             after: None,
             equivalent: None,
+            shortcut_hint: None,
+            badge: None,
             access_key: None,
             menu_access_key: None,
             keys_first: false,
@@ -70,17 +74,109 @@ impl ItemMeta {
     }
 }
 
-#[derive(Clone)]
 #[doc(hidden)] pub enum EntryKind {
     Action,
     Separator,
     Submenu(Vec<Description>),
 }
 
-#[derive(Clone)]
 #[doc(hidden)] pub struct Description {
     #[doc(hidden)] pub meta: ItemMeta,
     #[doc(hidden)] pub kind: EntryKind,
+}
+
+fn drop_submenu_tree<T>(
+    children: &mut Vec<T>,
+    mut submenu_children: impl FnMut(&mut T) -> Option<&mut Vec<T>>,
+) {
+    if children.is_empty() {
+        return;
+    }
+    let mut stack = Vec::new();
+    for mut node in std::mem::take(children) {
+        if submenu_children(&mut node).is_some_and(|sub| !sub.is_empty()) {
+            stack.push(node);
+        }
+    }
+    while let Some(mut node) = stack.pop() {
+        if let Some(sub) = submenu_children(&mut node) {
+            for mut child in std::mem::take(sub) {
+                if submenu_children(&mut child).is_some_and(|grand| !grand.is_empty()) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EntryKind {
+    fn drop(&mut self) {
+        if let Self::Submenu(children) = self {
+            drop_submenu_tree(children, |d| match &mut d.kind {
+                Self::Submenu(sub) => Some(sub),
+                _ => None,
+            });
+        }
+    }
+}
+
+impl Clone for EntryKind {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Action => Self::Action,
+            Self::Separator => Self::Separator,
+            Self::Submenu(children) => Self::Submenu(children.iter().map(Description::clone).collect()),
+        }
+    }
+}
+
+impl Clone for Description {
+    fn clone(&self) -> Self {
+        struct Frame<'a> {
+            meta: ItemMeta,
+            iter: std::slice::Iter<'a, Description>,
+            children: Vec<Description>,
+        }
+
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut current = self;
+        loop {
+            let mut produced = match &current.kind {
+                EntryKind::Action => {
+                    Description { meta: current.meta.clone(), kind: EntryKind::Action }
+                }
+                EntryKind::Separator => {
+                    Description { meta: current.meta.clone(), kind: EntryKind::Separator }
+                }
+                EntryKind::Submenu(items) => {
+                    let mut iter = items.iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta: current.meta.clone(),
+                            iter,
+                            children: Vec::with_capacity(items.len()),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    Description { meta: current.meta.clone(), kind: EntryKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = Description { meta, kind: EntryKind::Submenu(children) };
+            }
+        }
+    }
 }
 
 #[doc(hidden)] pub enum MenuAction<S> {
@@ -139,12 +235,42 @@ impl<S> MenuItemAction<S> {
     Submenu(Vec<MenuItem<S>>),
 }
 
+pub(super) enum OwnedItemKind<S> {
+    Action(MenuAction<S>),
+    Separator,
+    Submenu(Vec<MenuItem<S>>),
+}
+
+impl<S> ItemKind<S> {
+    pub(super) fn take_owned(&mut self) -> OwnedItemKind<S> {
+        match self {
+            Self::Action(action) => {
+                fn noop<S>(_: &mut S, _: &mut Tx) {}
+                OwnedItemKind::Action(std::mem::replace(action, MenuAction::Fn(noop)))
+            }
+            Self::Separator => OwnedItemKind::Separator,
+            Self::Submenu(items) => OwnedItemKind::Submenu(std::mem::take(items)),
+        }
+    }
+}
+
+impl<S> Drop for ItemKind<S> {
+    fn drop(&mut self) {
+        if let Self::Submenu(children) = self {
+            drop_submenu_tree(children, |item| match &mut item.kind {
+                Self::Submenu(sub) => Some(sub),
+                _ => None,
+            });
+        }
+    }
+}
+
 impl<S> Clone for ItemKind<S> {
     fn clone(&self) -> Self {
         match self {
             Self::Action(action) => Self::Action(action.clone()),
             Self::Separator => Self::Separator,
-            Self::Submenu(children) => Self::Submenu(children.clone()),
+            Self::Submenu(children) => Self::Submenu(children.iter().map(MenuItem::clone).collect()),
         }
     }
 }
@@ -160,7 +286,50 @@ pub struct MenuItem<S> {
 
 impl<S> Clone for MenuItem<S> {
     fn clone(&self) -> Self {
-        Self { meta: self.meta.clone(), kind: self.kind.clone() }
+        struct Frame<'a, S> {
+            meta: ItemMeta,
+            iter: std::slice::Iter<'a, MenuItem<S>>,
+            children: Vec<MenuItem<S>>,
+        }
+
+        let mut stack: Vec<Frame<'_, S>> = Vec::new();
+        let mut current = self;
+        loop {
+            let mut produced = match &current.kind {
+                ItemKind::Action(action) => {
+                    MenuItem { meta: current.meta.clone(), kind: ItemKind::Action(action.clone()) }
+                }
+                ItemKind::Separator => {
+                    MenuItem { meta: current.meta.clone(), kind: ItemKind::Separator }
+                }
+                ItemKind::Submenu(items) => {
+                    let mut iter = items.iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta: current.meta.clone(),
+                            iter,
+                            children: Vec::with_capacity(items.len()),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    MenuItem { meta: current.meta.clone(), kind: ItemKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = MenuItem { meta, kind: ItemKind::Submenu(children) };
+            }
+        }
     }
 }
 
@@ -266,6 +435,22 @@ impl<S> MenuItem<S> {
     /// menu without the anchor takes the item at its end, as without one.
     pub fn after(mut self, anchor: impl Into<String>) -> Self { self.meta.after = Some(anchor.into()); self }
     pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.meta.equivalent = Some(shortcut); self }
+    /// A display-only shortcut hint string (for example `"Ctrl+Shift+P / F1"`) that never
+    /// registers a native accelerator, `NSMenuItem.keyEquivalent`, or in-window key binding.
+    ///
+    /// Independent of [`Self::key_equivalent`] regardless of setter order: when both are set, a
+    /// non-empty hint overrides the displayed text where supported while leaving `key_equivalent`
+    /// active. Passing `""` clears the hint and restores the `key_equivalent` display.
+    ///
+    /// Rendered on Windows (after `\t`) and in `rune-kit`'s in-window `Menubar::from_menu_items`
+    /// (also exposed as an accessible description rather than `aria-keyshortcuts`). Omitted on
+    /// native macOS `NSMenuItem`, Linux `com.canonical.dbusmenu`, and iOS `UIMenu`, which do not
+    /// provide a passive free-form shortcut column; any explicit `key_equivalent` is preserved.
+    pub fn shortcut_hint(mut self, hint: impl Into<String>) -> Self {
+        let hint = hint.into();
+        self.meta.shortcut_hint = (!hint.is_empty()).then_some(hint);
+        self
+    }
     /// Explicit mnemonic access key for this item or submenu on Windows and Linux global menus
     /// (for example `'s'` on `"Save & Close"` underlines `S` while escaping literal `&` on Windows
     /// or `_` on Linux `com.canonical.dbusmenu`). Appends `(&X)` / `(_X)` when the character
@@ -315,6 +500,19 @@ impl<S> MenuItem<S> {
     pub fn after_anchor(&self) -> Option<&str> { self.meta.after.as_deref() }
     /// Keyboard shortcut set via [`Self::key_equivalent`], if any.
     pub fn key_equivalent_shortcut(&self) -> Option<&Shortcut> { self.meta.equivalent.as_ref() }
+    /// Display-only shortcut hint set via [`Self::shortcut_hint`], if any.
+    pub fn shortcut_hint_text(&self) -> Option<&str> { self.meta.shortcut_hint.as_deref().filter(|h| !h.is_empty()) }
+    /// Short plain-text status badge shown on this item or submenu row (for example `"offline"`).
+    /// Empty strings clear the badge. Uses `NSMenuItemBadge` on macOS 14+, a trailing chip in
+    /// in-window `rune-kit` menubars, and a `" (badge)"` title suffix on older macOS, Windows,
+    /// Linux `dbusmenu`, and iOS.
+    pub fn badge(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.meta.badge = (!text.is_empty()).then_some(text);
+        self
+    }
+    /// Non-empty status badge text set via [`Self::badge`], if any.
+    pub fn badge_text(&self) -> Option<&str> { self.meta.badge.as_deref().filter(|b| !b.is_empty()) }
     /// Explicit item mnemonic access key set via [`Self::access_key`], if any.
     pub fn access_key_char(&self) -> Option<char> { self.meta.access_key }
     /// Explicit top-level menu mnemonic access key set via [`Self::menu_access_key`], if any.
@@ -368,18 +566,51 @@ impl<S> MenuItem<S> {
     /// Splits the tree into a non-generic `Description` and pre-order leaf actions matching
     /// `native_menu::hub::walk_leaves`.
     #[doc(hidden)] pub fn split(self, actions: &mut Vec<MenuAction<S>>) -> Description {
-        let kind = match self.kind {
-            ItemKind::Action(action) => {
-                actions.push(action);
-                EntryKind::Action
+        struct Frame<S> {
+            meta: ItemMeta,
+            iter: std::vec::IntoIter<MenuItem<S>>,
+            children: Vec<Description>,
+        }
+
+        let mut stack: Vec<Frame<S>> = Vec::new();
+        let mut current = self;
+        loop {
+            let MenuItem { meta, mut kind } = current;
+            let mut produced = match kind.take_owned() {
+                OwnedItemKind::Action(action) => {
+                    actions.push(action);
+                    Description { meta, kind: EntryKind::Action }
+                }
+                OwnedItemKind::Separator => Description { meta, kind: EntryKind::Separator },
+                OwnedItemKind::Submenu(items) => {
+                    let len = items.len();
+                    let mut iter = items.into_iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta,
+                            iter,
+                            children: Vec::with_capacity(len),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    Description { meta, kind: EntryKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = Description { meta, kind: EntryKind::Submenu(children) };
             }
-            ItemKind::Separator => EntryKind::Separator,
-            ItemKind::Submenu(items) => {
-                let children = items.into_iter().map(|child| child.split(actions)).collect();
-                EntryKind::Submenu(children)
-            }
-        };
-        Description { meta: self.meta, kind }
+        }
     }
 }
 
@@ -452,8 +683,9 @@ fn make_dispatch<S: 'static>(shared: &Arc<Shared<S>>) -> MenuDispatch {
 }
 
 fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
+    let target = shared.menu_dispatch_target();
     let weak = Arc::downgrade(shared);
-    crate::AppHandle { shared: shared.clone() }.update(move |s, tx| {
+    crate::AppHandle { shared: target }.update(move |s, tx| {
         let Some(shared) = weak.upgrade() else {
             return;
         };

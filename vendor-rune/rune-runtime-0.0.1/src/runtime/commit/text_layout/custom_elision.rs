@@ -2,7 +2,7 @@
 //! leaves (`truncated_custom`, `clamped_custom`), mirroring [`super::elision`] for Parley
 //! `TextLayout::Single`.
 
-use super::elision::{bounded, cut_bounds, has_fewer_graphemes, head_meets_min_px, head_prefix_meets_min_px, is_blank_slice, refine_middle_tail, resolve_middle_tail_idx, spec_middle_options};
+use super::elision::{bounded, cut_bounds, has_fewer_graphemes, head_meets_min_px, head_prefix_meets_min_px, is_blank_slice, refine_middle_tail, resolve_middle_tail_idx, spec_ellipsis_str, spec_middle_options};
 use super::*;
 
 fn custom_head_width_px(text: &TextSystem, spec: &TextSpec, input: &crate::text::TextInput<'_>, content_len: usize, head: usize, scale: f32) -> f32 {
@@ -199,7 +199,7 @@ fn end_truncated_custom(
     max_w: f32,
 ) -> Option<(Rc<crate::text::CustomTextLayout>, Elision)> {
     let mt = spec_middle_options(spec);
-    let primary = mt.as_ref().map_or(Elision::ELLIPSIS, crate::text::MiddleTruncateOptions::ellipsis_str);
+    let primary = spec_ellipsis_str(spec);
     let tail_graphemes = mt.as_ref().and_then(|m| m.base.tail_graphemes);
     let bounds = cut_bounds(content, 0, content.len(), &[]);
     let n = bounds.len() - 1;
@@ -341,6 +341,7 @@ fn custom_probe_sufficient(
             }
             let mut budget = MAX_CONTENT_THRESHOLD;
             let wide_cap = 16_384.0 * scale.max(1.0);
+            let mut prev_end = 0usize;
             loop {
                 let raw_end = if end_mode {
                     bounded::hard_break_prefix_end(content, lines, budget.min(content.len()))
@@ -350,9 +351,10 @@ fn custom_probe_sufficient(
                 };
                 let end = bounded::ceil_grapheme_boundary(content, raw_end);
                 let c = measure_prefix(end)?;
-                if end >= content.len() || c.measured.lines.len() > lines || c.full_width > wide_cap {
+                if end >= content.len() || end <= prev_end || c.measured.lines.len() > lines || c.full_width > wide_cap {
                     return Some((c, end));
                 }
+                prev_end = end;
                 budget = budget.max(end).saturating_mul(2);
             }
         }
@@ -362,6 +364,7 @@ fn custom_probe_sufficient(
         return Some((measure_prefix(content.len())?, content.len()));
     }
     let margin = bounded::overflow_margin(spec, scale);
+    let mut prev_end = 0usize;
     loop {
         let (raw_end, hit_hb) = match bounded::hard_break_prefix_end(content, lines, budget.min(content.len())) {
             Some(hb) => (hb, true),
@@ -370,10 +373,12 @@ fn custom_probe_sufficient(
         let end = bounded::ceil_grapheme_boundary(content, raw_end);
         let c = measure_prefix(end)?;
         if end >= content.len()
+            || end <= prev_end
             || custom_probe_sufficient(&c, content, end, lines, mw, margin, end_mode, hit_hb, spec.wrap_anywhere())
         {
             return Some((c, end));
         }
+        prev_end = end;
         budget = budget.max(end).saturating_mul(2);
     }
 }
@@ -475,6 +480,7 @@ fn clamp_middle_tail_custom(
     let head_end = if tail_b <= budget {
         tail_b
     } else {
+        let mut prev_prefix_end = 0usize;
         loop {
             let (raw_end, hit_hb) = match bounded::hard_break_prefix_end(&content[..tail_b], lines, budget.min(tail_b)) {
                 Some(hb) => (hb, true),
@@ -484,6 +490,10 @@ fn clamp_middle_tail_custom(
             if end >= tail_b {
                 break tail_b;
             }
+            if end <= prev_prefix_end {
+                break end;
+            }
+            prev_prefix_end = end;
             let trimmed_end = content[..end].trim_end().len();
             let Some(l_win) = make(ell.elision(trimmed_end, tail_b)) else {
                 return CustomElideOutcome::Declined;
@@ -706,7 +716,7 @@ fn clamp_head_or_middle_custom(
     let lines = spec.max_lines as usize;
     let max_w = w.max(0.0) * full.scale;
     let mt = spec_middle_options(spec);
-    let primary = mt.as_ref().map_or(Elision::ELLIPSIS, crate::text::MiddleTruncateOptions::ellipsis_str);
+    let primary = spec_ellipsis_str(spec);
     let tail_graphemes = mt.as_ref().and_then(|m| m.base.tail_graphemes);
     let end_mode = spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0);
     if lines == 0

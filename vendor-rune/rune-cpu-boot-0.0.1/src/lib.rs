@@ -23,7 +23,7 @@
 //! Nothing here runs or allocates until it's called: no statics to initialise, no tables.
 
 use rune_image::pixels::ImageAtlas;
-use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, MAX_SPATIAL_NODES, SpatialNode};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, SpatialNode};
 use rune_text::{Atlas, FontSmoothing};
 
 mod needs_gpu;
@@ -53,6 +53,7 @@ mod raster;
 pub mod record;
 mod scroll;
 mod shade;
+mod software_fx;
 #[doc(hidden)]
 pub mod subtree;
 
@@ -62,6 +63,16 @@ mod dither_tests;
 mod edge_coverage_tests;
 #[cfg(test)]
 mod image_stamps_tests;
+#[cfg(test)]
+mod software_fx_tests;
+#[cfg(test)]
+mod spatial_damage_tests;
+#[cfg(test)]
+mod spatial_scroll_tests;
+#[cfg(test)]
+mod spatial_span_tests;
+#[cfg(test)]
+mod subtree_tests;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +87,14 @@ pub use painter::LayerCacheStats;
 pub use pool::Pool;
 #[doc(hidden)]
 pub use scroll::{ScrollBlit, UploadPlan};
+pub use software_fx::{
+    CpuShaderEval, CpuShaderSite, InstanceBlendDraw, LayerClipMaskDraw, LayerColorFilterDraw,
+    LayerPaintShaderDraw, LayerRenderEffectDraw, PathFillRule, PathVerb, apply_color_filter_bgra,
+    apply_render_effect_bgra, blur_bgra_premul, rasterize_hairline_mask,
+    rasterize_paint_shader_bgra, rasterize_path_mask, skia_blend_bgra_u8, skia_blend_premul_f32,
+    skia_preserves_transparent_source,
+};
+pub(crate) use software_fx::{hash_spatial_nodes, shift_spatial_nodes_clips, spatial_node_at};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use shade::image as shade_image;
@@ -177,6 +196,8 @@ pub struct Scene<'a> {
     dither: bool,
     /// Per-frame flattened spatial node table (slot `0` is always [`SpatialNode::IDENTITY`]).
     spatial_nodes: &'a [SpatialNode],
+    /// Opt-in software layer-effect and general-transform side-tables (`Scene::software_effects`).
+    sw_fx: software_fx::SoftwareFx<'a>,
 }
 
 /// A scene's switches (`Scene::flags`).
@@ -192,6 +213,7 @@ struct Flags {
     degraded: bool,
     dither: bool,
     spatial_hash: u64,
+    sw_fx_hash: u64,
 }
 
 /// An image atlas page: RGBA8 texels, `width * 4` bytes a row.
@@ -224,13 +246,6 @@ impl<'a> Scene<'a> {
     /// `size` (device pixels) target cleared to `clear` (`Runtime::clear_color`), blending in
     /// sRGB encoding as windows do by default.
     pub fn new(instances: &'a [Instance], atlas: &'a Atlas, images: &'a ImageAtlas, size: (u32, u32), clear: [f32; 4]) -> Self {
-        let glyph_pages = (0..atlas.page_count()).map(|p| {
-            match atlas.page_data(p) {
-                Some(data) if !data.is_empty() => std::borrow::Cow::Borrowed(data),
-                _ if atlas.has_sparse_masks(p) => std::borrow::Cow::Owned(atlas.read_page_alpha(p)),
-                _ => std::borrow::Cow::Borrowed(&[][..]),
-            }
-        }).collect();
         let images = images.pages.iter().enumerate().map(|(index, p)| {
             if !p.data().is_empty() {
                 Image {
@@ -253,7 +268,18 @@ impl<'a> Scene<'a> {
                 }
             }
         }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: false, spatial_nodes: &[SpatialNode::IDENTITY] }
+        Self::from_image_pages(instances, atlas, images, size, clear)
+    }
+
+    fn from_image_pages(instances: &'a [Instance], atlas: &'a Atlas, images: SmallPages<Image<'a>, 4>, size: (u32, u32), clear: [f32; 4]) -> Self {
+        let glyph_pages = (0..atlas.page_count()).map(|p| {
+            match atlas.page_data(p) {
+                Some(data) if !data.is_empty() => std::borrow::Cow::Borrowed(data),
+                _ if atlas.has_sparse_masks(p) => std::borrow::Cow::Owned(atlas.read_page_alpha(p)),
+                _ => std::borrow::Cow::Borrowed(&[][..]),
+            }
+        }).collect();
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: true, spatial_nodes: &[SpatialNode::IDENTITY], sw_fx: software_fx::SoftwareFx::default() }
     }
 
     /// Target dimensions in device pixels (test helper).
@@ -350,7 +376,7 @@ impl<'a> Scene<'a> {
             effect_backdrops: self.effect_backdrops, root_instances: self.root_instances,
             root_index_offset: self.root_index_offset, origin: self.origin, in_layer: self.in_layer,
             effects_unchanged: self.effects_unchanged, cpu_effects: on, degraded: self.degraded, dither: self.dither,
-            spatial_nodes: self.spatial_nodes,
+            spatial_nodes: self.spatial_nodes, sw_fx: self.sw_fx,
         }
     }
 
@@ -422,7 +448,7 @@ impl<'a> Scene<'a> {
         self
     }
 
-    #[doc(hidden)]
+    /// Enables or disables element-local TPDF dithering for gradients and soft shadows (on by default).
     pub fn dither(mut self, on: bool) -> Self {
         self.dither = on;
         self
@@ -452,13 +478,13 @@ impl<'a> Scene<'a> {
             root_index_offset: self.root_index_offset.saturating_add(index_offset),
             origin, in_layer: true, effects_unchanged: self.effects_unchanged,
             cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither,
-            spatial_nodes: self.spatial_nodes,
+            spatial_nodes: self.spatial_nodes, sw_fx: self.sw_fx.for_child_part(),
         }
     }
 
     /// The scene-wide switches, which a frame that only recolours keeps.
     fn flags(&self) -> Flags {
-        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither, spatial_hash: hash_spatial_nodes(self.spatial_nodes) }
+        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither, spatial_hash: hash_spatial_nodes(self.spatial_nodes), sw_fx_hash: self.sw_fx.state_hash() }
     }
 
     /// The text's font smoothing (`Runtime::font_smoothing`): Slug's coverage has no CPU form.
@@ -480,7 +506,8 @@ impl<'a> Scene<'a> {
     fn glyph_needs_gpu(&self, i: &Instance) -> bool {
         if i.radii[3] > 0.0 {
             return self.outlines.is_none()
-                || i.border[3] == rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32;
+                || (!self.sw_fx.enabled
+                    && i.border[3] == rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32);
         }
         let page = i.params[2];
         if !page.is_finite() || page < 0.0 {
@@ -496,8 +523,9 @@ impl<'a> Scene<'a> {
     fn hard_instance_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM && !self.can_sw_layer_shader(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx) => NeedsGpu::LayerMask,
                 Some(Kind::Effect) if self.compositor && !self.cpu_effects => NeedsGpu::Effect,
                 Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
                 Some(_) => return None,
@@ -517,8 +545,8 @@ impl<'a> Scene<'a> {
     #[doc(hidden)]
     pub fn needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
-        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
-        if !self.srgb_blend {
+        if self.smoothing == Some(FontSmoothing::Slug) && !self.sw_fx.enabled { return Some((NeedsGpu::SlugText, None)); }
+        if !self.srgb_blend && !self.sw_fx.enabled {
             return self
                 .hard_instance_needs_gpu_cause()
                 .or(Some((NeedsGpu::LinearBlend, None)));
@@ -527,17 +555,18 @@ impl<'a> Scene<'a> {
         let mut depth = 0u32;
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
-                Some(Kind::Layer) if i.params[2] != 0.0 => NeedsGpu::LayerBlur,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM => NeedsGpu::LayerDropShadow,
-                // A general affine, perspective, or non-quarter turn needs the GPU's resampling.
-                Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) || ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0)) || (i.layer_blend() == rune_core::Blend::PlusLighter && i.spatial_id() != 0 && { let off = self.spatial_node(i.spatial_id()).offset; off[0] != 0.0 || off[1] != 0.0 }) => NeedsGpu::TurnedLayer,
+                Some(Kind::Layer) if i.params[2] != 0.0 && !self.can_sw_layer_blur(i) => NeedsGpu::LayerBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM && !self.can_sw_layer_shader(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx) => NeedsGpu::LayerMask,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM && !self.can_sw_layer_motion_blur(idx) => NeedsGpu::LayerMotionBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM && !self.can_sw_layer_scroll_fade_blur(idx) => NeedsGpu::ScrollFadeBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM && !self.can_sw_layer_drop_shadow(idx) => NeedsGpu::LayerDropShadow,
+                // A general affine, perspective, or non-quarter turn needs the GPU unless `software_effects` is on.
+                Some(Kind::Layer) if ((i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none())) && !self.can_sw_layer_transform(i)) || (!self.sw_fx.enabled && ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0) || (i.layer_blend() == rune_core::Blend::PlusLighter && i.spatial_id() != 0 && { let off = self.spatial_node(i.spatial_id()).offset; off[0] != 0.0 || off[1] != 0.0 }))) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
                 Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
-                Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,
+                Some(Kind::BackdropBlur) if depth > 0 && !self.sw_fx.enabled => NeedsGpu::BackdropBlur,
                 Some(Kind::Effect) if self.compositor && !self.cpu_effects => NeedsGpu::Effect,
                 // Slug's rays (coverage 1), missing outline store, or absent/empty bitmap glyph pages.
                 Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
@@ -570,11 +599,11 @@ impl<'a> Scene<'a> {
     #[doc(hidden)]
     pub fn hard_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
-        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
+        if self.smoothing == Some(FontSmoothing::Slug) && !self.sw_fx.enabled { return Some((NeedsGpu::SlugText, None)); }
         if let Some(hard) = self.hard_instance_needs_gpu_cause() {
             return Some(hard);
         }
-        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
+        if !self.srgb_blend && !self.sw_fx.enabled { return Some((NeedsGpu::LinearBlend, None)); }
         None
     }
 
@@ -585,7 +614,7 @@ impl<'a> Scene<'a> {
         if !self.degraded {
             return self.needs_gpu_cause();
         }
-        if self.smoothing == Some(FontSmoothing::Slug) {
+        if self.smoothing == Some(FontSmoothing::Slug) && !self.sw_fx.enabled {
             return Some((NeedsGpu::SlugText, None));
         }
         self.instances.iter().enumerate().find_map(|(idx, i)| match i.kind() {
@@ -749,58 +778,4 @@ fn clear_and_release<T>(v: &mut Vec<T>) {
     if v.capacity() > 0 {
         v.shrink_to_fit();
     }
-}
-
-#[inline]
-pub(crate) fn spatial_node_at(nodes: &[SpatialNode], sid: u16) -> SpatialNode {
-    let idx = usize::from(sid);
-    if idx == 0 || idx >= MAX_SPATIAL_NODES {
-        SpatialNode::IDENTITY
-    } else {
-        nodes.get(idx).copied().unwrap_or(SpatialNode::IDENTITY)
-    }
-}
-
-/// Clones `nodes` (up to [`MAX_SPATIAL_NODES`]) with each finite closed `clip` edge
-/// (`|edge| < 1e6`, matching `Instance::translate`) shifted by `d` for target-local prerenders
-/// (`Scene::part_at`). Slot `0` stays unchanged (`NO_CLIP`).
-pub(crate) fn shift_spatial_nodes_clips(nodes: &[SpatialNode], d: [f32; 2]) -> Vec<SpatialNode> {
-    const OPEN_EDGE: f32 = 1e6;
-    let len = nodes.len().min(MAX_SPATIAL_NODES);
-    let mut out = nodes[..len].to_vec();
-    for node in out.iter_mut().skip(1) {
-        for (k, edge) in node.clip.iter_mut().enumerate() {
-            let delta = d[k & 1];
-            if delta != 0.0 && edge.is_finite() && edge.abs() < OPEN_EDGE {
-                *edge += delta;
-            }
-        }
-    }
-    out
-}
-
-#[inline]
-pub(crate) fn hash_spatial_nodes(nodes: &[SpatialNode]) -> u64 {
-    let len = nodes.len().min(MAX_SPATIAL_NODES);
-    if len <= 1 {
-        return 0;
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (len as u64);
-    let mix = |h: &mut u64, w: u32| {
-        *h ^= u64::from(w);
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
-    for node in &nodes[1..len] {
-        mix(&mut h, node.offset[0].to_bits());
-        mix(&mut h, node.offset[1].to_bits());
-        mix(&mut h, node.opacity.to_bits());
-        mix(&mut h, node.meta);
-        for c in node.clip {
-            mix(&mut h, c.to_bits());
-        }
-        for f in node.fade {
-            mix(&mut h, f);
-        }
-    }
-    if h == 0 { 1 } else { h }
 }

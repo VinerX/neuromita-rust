@@ -19,7 +19,7 @@ pub use rune_text_types::span::{
 };
 pub(crate) use rune_text_types::span::{
     HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, flatten_span_styles, is_slice_sorted_disjoint,
-    layout_spans, merge_features, pill_index, resolve_layout_spans,
+    layout_spans, merge_features, merge_variations, pill_index, resolve_layout_spans,
 };
 
 /// Static OpenType ligature-enable slice used when `trak` tracking correction requires re-enabling
@@ -36,6 +36,16 @@ pub(crate) const LIGATURES_OFF: [Feature; 4] = [
     Feature::new(*b"calt", 0),
     Feature::new(*b"dlig", 0),
 ];
+
+/// Returns `features` followed by any [`LIGATURES_OFF`] entry whose tag is not already present,
+/// so explicit style or element features can turn monospace ligatures back on.
+pub(crate) fn with_ligatures_off(features: &[Feature]) -> Vec<Feature> {
+    let unset = LIGATURES_OFF.iter().filter(|l| !features.iter().any(|f| f.tag == l.tag));
+    let mut out = Vec::with_capacity(features.len() + LIGATURES_OFF.len());
+    out.extend_from_slice(features);
+    out.extend(unset.copied());
+    out
+}
 
 const TRAK_TAG: [u8; 4] = *b"trak";
 const FEATURE_CACHE_MAX_ENTRIES: usize = 32;
@@ -232,7 +242,7 @@ impl FeatureCache {
         for &(tag, value) in element_features {
             if tag == TRAK_TAG {
                 explicit_trak = Some(value != 0);
-            } else if let Some(existing) = features.iter_mut().find(|f| f.tag == tag) {
+            } else if let Some(existing) = features.iter_mut().rfind(|f| f.tag == tag) {
                 existing.value = value;
             } else {
                 features.push(Feature::new(tag, value));

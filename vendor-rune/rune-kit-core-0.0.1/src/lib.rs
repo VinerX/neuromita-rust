@@ -50,6 +50,8 @@ pub mod search;
 pub mod shell;
 #[cfg(feature = "sortable")]
 pub mod sortable;
+#[cfg(feature = "subtitles")]
+pub mod subtitles;
 #[cfg(feature = "swipe-row")]
 pub mod swipe_row;
 pub mod syntax;
@@ -212,10 +214,10 @@ pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
 #[cfg(feature = "markdown")]
 pub use markdown::{
-    Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
+    AlertKind, Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
     InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineMathContext,
-    InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownRenderers, MarkdownStyle,
-    MissingImage, QuoteFrame, TableFrame, TableHeaderCell, TableShrink, TaskActiveMark, TextLink,
+    InlineTextCtx, InputEdit, InputTransform, ListMarker, Markdown, MarkdownRenderers, MarkdownSourceMap, MarkdownStyle,
+    MissingImage, QuoteFrame, TableBleed, TableFrame, TableHeaderCell, TableShrink, TaskActiveMark, TextLink,
 };
 #[cfg(feature = "media-viewer")]
 pub use media_viewer::{
@@ -239,8 +241,9 @@ pub use node_graph::{
     DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx,
     EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter, EdgeRouting, EdgeStroke, EdgeStyle,
     GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle, GroupLayout,
-    GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange, NodeGraphEffect,
-    NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase, NodeGraphState, NodeMove,
+    GroupPadding, HeadlessNodeGraph, HitSpace, MarqueeAction, NodeGraph, NodeGraphChange,
+    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLabel, NodeGraphLabelsFn,
+    NodeGraphLook, NodeGraphPhase, NodeGraphState, NodeMove,
     NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape, PortSide, PortSpec,
     PortStyle, PortTone, ViewportSnapshot, connection_count, cubic_bezier_controls,
     decode_node_graph_key, decode_node_graph_key_with, distance_to_edge, distance_to_path,
@@ -340,12 +343,14 @@ pub use shell::TabStrip;
 pub use shell::WindowTitlebar;
 #[cfg(feature = "sortable")]
 pub use sortable::{
-    AutoScrollConfig, AutoScrollStep, DEFAULT_FLAT_LIFT_OPACITY, KeyboardStep, SortableCancelXPolicy,
+    AutoScrollConfig, AutoScrollStep, DEFAULT_FLAT_LIFT_OPACITY, KeyboardStep, SortableAxis, SortableCancelXPolicy,
     SortableDragPresentation, SortableDropOnto, SortableEffect, SortableEvent, SortableGroup, SortableGroupLayout,
     SortableHandle, SortableHitPolicy, SortableItem, SortableItemLayout, SortableItemRole, SortableKeyboardMode,
     SortableLabel, SortableLayout, SortableLiftStyle, SortableList, SortableMove, SortableMultiMove, SortablePhase,
     SortableReveal, SortableState, SortableTarget, watch_ghost_host, watch_scroll_viewport,
 };
+#[cfg(feature = "subtitles")]
+pub use subtitles::{SubtitleOverlay, SubtitleOverlayStyle};
 #[cfg(feature = "swipe-row")]
 pub use swipe_row::{
     SwipeAction, SwipeActionTone, SwipeActions, SwipeConfig, SwipeContextMenu, SwipeEffect, SwipeEvent, SwipePhase,

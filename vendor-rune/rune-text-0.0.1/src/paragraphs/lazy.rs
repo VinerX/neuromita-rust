@@ -7,6 +7,8 @@ use super::*;
 
 mod ascii;
 #[cfg(test)]
+mod ascii_ligature_tests;
+#[cfg(test)]
 mod ascii_tests;
 mod content;
 mod evict;
@@ -14,7 +16,7 @@ mod fallback;
 mod fixed_wrap;
 mod fixed_wrap_bounds;
 mod latin1;
-mod row_bound;
+mod row_bound; mod span_cells;
 mod split;
 pub(super) use split::split_waiting_run_in_layout;
 mod wrap_cache;
@@ -314,12 +316,12 @@ impl TextSystem {
             let empty_line_height = empty
                 .get(0)
                 .map_or_else(|| style.line_px() * scale, |ln| ln.metrics().line_height);
-            let box_bounds = [m.block_min_coord, m.block_max_coord];
+            let (box_bounds, extents) = ([m.block_min_coord, m.block_max_coord], [m.ascent, m.descent]);
             let caret_bounds = [m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord)];
             let mut runs = line.runs();
             let run = runs.next().filter(|_| runs.next().is_none())?;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-            let is_platform_face = crate::fonts::platform_face::is_blob(run.font().blob.id());
+            let is_platform_face = crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(run.font().blob.id());
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
             let is_platform_face = false;
             let fast_table = raw_table.as_ref().map(|(table, _)| std::sync::Arc::clone(table));
@@ -395,22 +397,16 @@ impl TextSystem {
                 } else {
                     AsciiFastBreak::Ineligible
                 };
+                let ltr_substitutions_keep_advances = fixed_pitch
+                    && matches!(fast_break, AsciiFastBreak::Guarded(_))
+                    && plan.as_ref().is_some_and(AsciiShapePlan::substitutions_keep_advances);
                 let shape_plan = plan.filter(|p| (!fixed_pitch || kern.is_some()) && p.all_advances_positive());
                 Rc::new(AsciiLine {
-                    advance,
-                    widest,
-                    height: l.height(),
-                    line_height,
-                    over,
-                    empty_line_height,
-                    box_bounds,
-                    caret_bounds,
-                    kern,
-                    shape_plan,
-                    fast_break,
-                    fixed_pitch,
+                    advance, widest, height: l.height(), line_height, over, empty_line_height,
+                    box_bounds, caret_bounds, kern, shape_plan, fast_break, fixed_pitch,
                     all_positive: narrowest > 0.0,
                     has_letter_spacing: l.shaped.span_metrics.first().is_some_and(|sm| sm.letter_spacing != 0.0),
+                    ltr_substitutions_keep_advances, extents, span_cells: Default::default(),
                     empty,
                 })
             })
@@ -785,7 +781,7 @@ impl TextSystem {
                     let para_indent = if k == 0 { meta.text_indent } else { 0.0 };
                     let words = lazy.content.slice(ps..pe);
                     let para_ll = meta.line_layouts.get(k).map_or(&[][..], std::slice::from_ref);
-                    line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, meta.align, f64::from(want_frac), &[]);
+                    line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, false, meta.align, f64::from(want_frac), &[]);
                     let new_id = crate::layout::id::stamp(&p.layout);
                     if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
                     (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);

@@ -454,7 +454,7 @@ impl FrameState {
         crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
         crate::runtime::rest::shrink_vec(&mut self.last_latch_direct_fills, 8);
         crate::runtime::rest::shrink_vec(&mut self.last_latch_quiet_tracks, 8);
-        self.live_size_scratch.rest();
+        self.live_size_scratch.rest(); self.live.text_latch.rest();
     }
 
     #[inline]
@@ -696,13 +696,13 @@ impl RuntimeCore {
         if shared_changed {
             app.notify_state_changed();
         }
-        if changed && !self.live_visible() {
+        if changed && self.drops_images_on_state_change() {
             self.drop_images();
         }
         self.frame.pending.polled_change |= changed;
         let (dirty_before, pending_picks_before) = (self.commit.dirty, self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()));
         self.run_pick_reads(app, &mut one);
-        let asks_frame = one.frame_work() || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.wide_color_depth.is_some_and(|d| d != self.paint.wide_color_depth()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
+        let asks_frame = one.frame_work() || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.wide_color_depth.is_some_and(|d| d != self.paint.wide_color_depth()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || cold.text_tuning.is_some_and(|t| t.key_bits() != self.text.text_tuning().key_bits())) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
         self.latch_after_picks(app, &mut one);
         let recheck_armed = if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
@@ -730,7 +730,7 @@ impl RuntimeCore {
         let stale = self.poll_alone(app);
         let steps = self.frame.pending.has_immediate_wake_at(self.clock, self.frame.wall_now_ns(self.clock));
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
-        Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
+        Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.internal_poll_wake_deadline().is_some_and(|d| d <= self.clock) || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
 
     /// Whether the host asked for a frame after `resting_wake`. That frame doesn't poll again
@@ -781,7 +781,7 @@ impl RuntimeCore {
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
         else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || (self.time_scale.is_finite() && self.time_scale > 0.0 && self.host.keyboard_inset_animating()) { Some("a settle or window frame") }
-        else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
+        else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.internal_poll_wake_deadline().is_some_and(|d| d <= self.now_clock()) || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
         else if self.has_pending_after_presented() { Some("an after_presented callback") }

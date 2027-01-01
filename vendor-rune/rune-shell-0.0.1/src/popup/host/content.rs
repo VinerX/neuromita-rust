@@ -7,7 +7,7 @@ use crate::el::Shell;
 use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::{Cx, El, KeyModifierState, Mods, PointerButton, Runtime};
+use crate::{Cx, El, KeyModifierState, Mods, PointerButton, Runtime, TouchPhase};
 
 use super::super::actions::{
     ContentSource, InteractivePopupBuilder, PopupActionSender, PopupBuilder, PopupContext,
@@ -37,14 +37,18 @@ use super::{PendingFrameWait, PopupHost, PresentOutcome};
 /// Per-popup retained [`Runtime`] preserving layout nodes, glyph atlas entries, and decoded image
 /// caches across resizes, interactive events, and repaints without exposing raw OS handles.
 #[doc(hidden)] pub struct PopupContent {
-    inner: Box<dyn PopupRuntimeOps>,
-    last_rect: Option<PopupAnchorRect>,
-    last_scale: f32,
-    last_dark: bool,
-    last_srgb: bool,
-    dirty: ContentDirty,
-    motion: PopupMotionState,
-    autofocus_applied: bool,
+    pub(super) inner: Box<dyn PopupRuntimeOps>,
+    pub(super) last_rect: Option<PopupAnchorRect>,
+    pub(super) last_scale: f32,
+    pub(super) last_dark: bool,
+    pub(super) last_srgb: bool,
+    pub(super) dirty: ContentDirty,
+    pub(super) motion: PopupMotionState,
+    pub(super) last_clock: Option<Instant>,
+    pub(super) autofocus_applied: bool,
+    pub(super) clipboard: crate::clipboard::Client,
+    pub(super) a11y: super::a11y::PopupA11y,
+    pub(super) drop_target: super::drop_target::PopupDropState,
 }
 
 impl PopupContent {
@@ -102,7 +106,11 @@ impl PopupContent {
             last_srgb: srgb_blend,
             dirty: ContentDirty::NeedsRebuild,
             motion: PopupMotionState::Idle,
+            last_clock: None,
             autofocus_applied: false,
+            clipboard: crate::clipboard::Client::default(),
+            a11y: super::a11y::PopupA11y::default(),
+            drop_target: super::drop_target::PopupDropState::default(),
         }
     }
 
@@ -140,7 +148,7 @@ impl PopupContent {
     }
 
     #[doc(hidden)] pub fn update_state<S: 'static>(&mut self, f: impl FnOnce(&mut S)) -> bool {
-        let Some(state) = self.inner.state_any_mut().downcast_mut::<S>() else {
+        let Some(state) = self.inner.state_any_mut().and_then(|a| a.downcast_mut::<S>()) else {
             return false;
         };
         f(state);
@@ -189,6 +197,10 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) {
+        if self.inner.is_shared() {
+            return;
+        }
+        self.sync_idle_clock(now);
         let scale = sanitize_scale_factor(scale_factor);
         let env_changed = self.last_rect != Some(rect)
             || (self.last_scale - scale).abs() > f32::EPSILON
@@ -209,6 +221,9 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) {
+        if self.inner.is_shared() {
+            return;
+        }
         let scale = sanitize_scale_factor(scale_factor);
         self.step_frame(rect, scale, system_dark, srgb_blend, false, now);
     }
@@ -244,11 +259,15 @@ impl PopupContent {
             self.inner.sync_context_rect_scale(rect, scale);
         }
         let before = self.inner.paint_count();
+        if matches!(self.motion, PopupMotionState::Idle) {
+            self.sync_idle_clock(now);
+        }
         let gap = self.motion.gap_for_frame(now);
         let _ = self.inner.frame_after_gap(gap);
         let _ = self.apply_initial_autofocus();
         self.motion
             .record_after_frame(now, self.inner.animating(), self.inner.next_wake());
+        self.last_clock = Some(now);
         let paint_changed = self.inner.paint_count() != before
             || self.inner.core_mut().images.pages.iter().any(|p| p.dirty.is_some());
         self.last_rect = Some(rect);
@@ -257,6 +276,7 @@ impl PopupContent {
         if force_present || was_rebuild || env_changed || paint_changed {
             self.dirty = ContentDirty::NeedsPresent;
         }
+        self.flush_clipboard();
     }
 
     /// Runs the retained layout and paint pass when needed right before GPU buffer upload.
@@ -269,6 +289,9 @@ impl PopupContent {
         srgb_blend: bool,
         now: Instant,
     ) {
+        if self.inner.is_shared() {
+            return;
+        }
         let scale = sanitize_scale_factor(scale_factor);
         let size = (rect.width().max(1.0), rect.height().max(1.0));
         let rect_changed = self.last_rect != Some(rect);
@@ -295,6 +318,9 @@ impl PopupContent {
         }
         let mut stepped = false;
         if needs_frame {
+            if matches!(self.motion, PopupMotionState::Idle) {
+                self.sync_idle_clock(now);
+            }
             let gap = self.motion.gap_for_frame(now);
             let _ = self.inner.frame_after_gap(gap);
             stepped = true;
@@ -305,10 +331,40 @@ impl PopupContent {
         if stepped {
             self.motion
                 .record_after_frame(now, self.inner.animating(), self.inner.next_wake());
+            self.last_clock = Some(now);
         }
         self.last_rect = Some(rect);
         self.last_scale = scale;
         self.dirty = ContentDirty::Clean;
+        if stepped {
+            self.flush_clipboard();
+        }
+    }
+
+    /// Advances the child runtime's logical clock to `now` while quiescent (`Idle` or `Waiting`)
+    /// so input timestamps (multi-click runs, hover delays, and gesture velocity trackers) measure
+    /// real elapsed time without jumping freshly started animations across idle time.
+    #[doc(hidden)] pub fn sync_idle_clock(&mut self, now: Instant) {
+        match &mut self.motion {
+            PopupMotionState::Idle => {
+                if let Some(prev) = self.last_clock {
+                    let dt = now.saturating_duration_since(prev).as_secs_f64();
+                    if dt.is_finite() && dt > 0.0 {
+                        self.inner.core_mut().clock += dt;
+                    }
+                }
+                self.last_clock = Some(now);
+            }
+            PopupMotionState::Waiting { last, .. } => {
+                let dt = now.saturating_duration_since(*last).as_secs_f64();
+                if dt.is_finite() && dt > 0.0 {
+                    self.inner.core_mut().clock += dt;
+                    *last = now;
+                }
+                self.last_clock = Some(now);
+            }
+            PopupMotionState::Running { .. } => {}
+        }
     }
 
     #[doc(hidden)] pub fn window_focus(&mut self, focused: bool) {
@@ -341,6 +397,16 @@ impl PopupContent {
         self.inner.pointer_wheel(x, y, wheel)
     }
 
+    #[doc(hidden)] pub fn touch(
+        &mut self,
+        touch_id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        self.inner.touch(touch_id, phase, x, y)
+    }
+
     #[doc(hidden)] pub fn set_modifiers(&mut self, mods: Mods, state: KeyModifierState) -> bool {
         self.inner.set_modifiers(mods, state)
     }
@@ -360,11 +426,57 @@ impl PopupContent {
         self.inner.core_mut().take_user_close_request()
     }
 
+    pub(super) fn connect_clipboard(&mut self, wake: crate::Waker) {
+        self.clipboard.connect(wake);
+    }
+
+    pub(super) fn use_memory_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-hooks"))]
+        self.clipboard.use_memory(clipboard);
+        #[cfg(all(target_arch = "wasm32", not(any(test, feature = "test-hooks"))))]
+        self.inner.core_mut().use_clipboard(clipboard);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn read_clipboard_for_test(&self) {
+        self.clipboard.read_core(self.inner.core());
+    }
+
+    pub(super) fn has_pending_input(&self) -> bool {
+        self.inner.has_pending_input()
+    }
+
+    pub(super) fn flush_clipboard(&mut self) {
+        let had_pending = self.inner.has_pending_input();
+        self.clipboard.flush_core(self.inner.core_mut());
+        if !had_pending && self.inner.has_pending_input() {
+            self.mark_deferred_dirty();
+        }
+    }
+
+    pub(super) fn receive_clipboard(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.inner.core_mut().primary_selection_wanted() {
+            self.inner.serve_primary();
+            self.clipboard.flush_core(self.inner.core_mut());
+        }
+        self.clipboard.receive_core(self.inner.core_mut())
+    }
+
+    pub(super) fn a11y_and_core_mut(
+        &mut self,
+    ) -> (&mut super::a11y::PopupA11y, &mut RuntimeCore) {
+        (&mut self.a11y, self.inner.core_mut())
+    }
+
+    pub(super) fn detach_a11y(&mut self) {
+        self.a11y.detach(self.inner.core_mut());
+    }
+
     #[doc(hidden)] pub fn core_mut(&mut self) -> &mut RuntimeCore {
         self.inner.core_mut()
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn core(&self) -> &RuntimeCore {
         self.inner.core()
     }
@@ -386,13 +498,16 @@ impl PopupHost {
         let srgb = self.srgb_blend;
         let default_scale = self.scale_factor;
         let bleed = self.effective_shadow_insets(id);
+        let clipboard = &self.clipboard;
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
         let scale = entry.effective_scale(default_scale);
         let size = entry.surface_size(bleed);
         let slot = entry.content.get_or_insert_with(|| {
-            Box::new(PopupContent::new_context(sender, size, scale, dark, srgb))
+            let mut content = PopupContent::new_context(sender, size, scale, dark, srgb);
+            clipboard.configure(&mut content);
+            Box::new(content)
         });
         let _ = slot.set_context_source(source);
         entry.frame_wait.on_new_work();
@@ -409,7 +524,7 @@ impl PopupHost {
             .is_some_and(|c| {
                 c.inner
                     .state_any_mut()
-                    .downcast_mut::<PopupContext>()
+                    .and_then(|a| a.downcast_mut::<PopupContext>())
                     .is_none()
             });
         if !is_non_context {
@@ -420,12 +535,13 @@ impl PopupHost {
         let srgb = self.srgb_blend;
         let default_scale = self.scale_factor;
         let bleed = self.effective_shadow_insets(id);
+        let clipboard = &self.clipboard;
         if let Some(entry) = self.entries.get_mut(&id) {
             let scale = entry.effective_scale(default_scale);
             let size = entry.surface_size(bleed);
-            entry.content = Some(Box::new(PopupContent::new_context(
-                sender, size, scale, dark, srgb,
-            )));
+            let mut content = PopupContent::new_context(sender, size, scale, dark, srgb);
+            clipboard.configure(&mut content);
+            entry.content = Some(Box::new(content));
         }
     }
 
@@ -515,12 +631,14 @@ impl PopupHost {
             let srgb = self.srgb_blend;
             let default_scale = self.scale_factor;
             let bleed = self.effective_shadow_insets(id);
+            let clipboard = &self.clipboard;
             if let Some(entry) = self.entries.get_mut(&id) {
                 let scale = entry.effective_scale(default_scale);
                 let size = entry.surface_size(bleed);
-                entry.content = Some(Box::new(PopupContent::new_stateful(
-                    state, view, size, scale, dark, srgb,
-                )));
+                let mut content =
+                    PopupContent::new_stateful(state, view, size, scale, dark, srgb);
+                clipboard.configure(&mut content);
+                entry.content = Some(Box::new(content));
                 entry.frame_wait.on_new_work();
             }
             self.reset_frame_retry();

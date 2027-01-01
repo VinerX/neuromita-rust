@@ -94,11 +94,30 @@ pub(in crate::markdown) fn estimate_table_row_height(
     card_divider: bool,
     outer_bottom: f32,
 ) -> f32 {
+    estimate_table_row_height_padded(cells, widths, natural, style, wrap_anywhere, card_divider, outer_bottom, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn estimate_table_row_height_padded(
+    cells: &[Inline],
+    widths: &[f32],
+    natural: &[f32],
+    style: &MarkdownStyle,
+    wrap_anywhere: bool,
+    card_divider: bool,
+    outer_bottom: f32,
+    opt: Option<&optimal::OptimalGeom>,
+) -> f32 {
     let font = style.table_font.unwrap_or(style.body);
     let [x, y] = style.table_pad;
+    let wrap_anywhere = wrap_anywhere || opt.is_some();
     let mut lines = 1.0f32;
     for (j, (cell, &w)) in cells.iter().zip(widths).enumerate() {
-        let pad = if j == 0 && style.table_flush_left { x } else { 2.0 * x };
+        let pad = match opt {
+            Some(o) => o.pad_l.get(j).copied().unwrap_or(x) + o.pad_r.get(j).copied().unwrap_or(x),
+            None if j == 0 && style.table_flush_left => x,
+            None => 2.0 * x,
+        };
         let inner = (w - pad).max(1.0);
         let nat = natural.get(j).copied().unwrap_or(0.0);
         // Estimate advances only where the column actually shrank. Respect explicit breaks even
@@ -286,8 +305,12 @@ fn sync_mirrored_table(
         None => fallback_prefix_hashes(&t.rows, settled_rows),
     };
 
+    let verifying = cfg!(debug_assertions) && rune::memo::is_verifying();
     let cache = slot_key.map(|_| mirror_cache_slot());
-    let prev = slot_key.and_then(|k| cache.as_ref()?.borrow_mut().tables.get(&k).cloned());
+    let prev = slot_key.and_then(|k| {
+        let c = cache.as_ref()?;
+        if verifying { c.borrow().tables.peek(&k).cloned() } else { c.borrow_mut().tables.get(&k).cloned() }
+    });
 
     // Fast path 1: O(1) exact hit on unchanged table.
     if let Some(p) = &prev
@@ -402,7 +425,7 @@ fn sync_mirrored_table(
         open_est: Cell::new(((0, 0), f32::NAN)),
         heap_bytes,
     });
-    if let (Some(k), Some(cache)) = (slot_key, cache) {
+    if !verifying && let (Some(k), Some(cache)) = (slot_key, cache) {
         cache.borrow_mut().tables.insert(k, Rc::clone(&mirrored), mirrored.heap_bytes);
     }
     mirrored
@@ -417,6 +440,7 @@ fn style_estimates_version(
     card: bool,
     widths: &[f32],
     natural: &[f32],
+    opt_digest: u64,
 ) -> (u64, u64) {
     let mut h = memo::PairHasher::new();
     let font = style.table_font.unwrap_or(style.body);
@@ -424,7 +448,11 @@ fn style_estimates_version(
         card,
         style.table_body.is_some(),
         cfg.wrap_anywhere,
+        cfg.word_break,
         style.table_flush_left,
+        style.table_shrink,
+        style.table_bleed,
+        opt_digest,
         style.table_pad.map(f32::to_bits),
         font.size.to_bits(),
         font.line_px().to_bits(),
@@ -483,14 +511,14 @@ impl WindowedTable {
             None
         } else {
             r.s.text_width.or(r.s.prose_width).map(|w| {
-                let col_w = if top_level { w } else { r.s.prose_cap().map_or(w, |pw| pw.min(w)) };
+                let col_w = if top_level { w } else { r.s.nested_wide_column_width(w) };
                 let avail = (col_w - r.flow.get().inset - 2.0 * geom.inset).max(0.0);
                 auto_layout(&geom.cols.natural, &geom.cols.min, avail, r.s.table_full_width, r.s.table_shrink)
                     .into_boxed_slice()
             })
         };
         let widths = geom.widths().or(est_widths.as_deref()).unwrap_or(&geom.cols.natural);
-        let est_style_ver = style_estimates_version(r.cfg, r.s, card, widths, &geom.cols.natural);
+        let est_style_ver = style_estimates_version(r.cfg, r.s, card, widths, &geom.cols.natural, geom.row_digest());
         Self {
             cfg: r.cfg.clone_for_virtual(),
             style: r.s.clone(),
@@ -561,7 +589,7 @@ impl WindowedTable {
         }
         #[cfg(test)]
         ESTIMATE_COMPUTES.set(ESTIMATE_COMPUTES.get() + 1);
-        let h = estimate_table_row_height(
+        let h = estimate_table_row_height_padded(
             &row.cells,
             self.estimate_widths(),
             &self.geom.cols.natural,
@@ -569,6 +597,7 @@ impl WindowedTable {
             self.cfg.wrap_anywhere,
             i > 0,
             0.0,
+            self.geom.optimal.as_deref(),
         );
         if settled {
             let mut cache = self.table.est_cache.borrow_mut();
@@ -711,7 +740,7 @@ impl Renderer<'_> {
         let table_block_idx = self.current_top_block.get();
         let (math_scope, math_ver) = WindowMathScope::capture(table_has_math(t, pre_block));
         let snap = Rc::new(WindowedTable::new(self, t, pre_block, pre, row_maps, geom, top_level, card, math_scope));
-        let prefix_ver = (self.doc_id, table_block_idx, card, self.active_table_filter_hash(), snap.table.prefix_epoch, math_ver);
+        let prefix_ver = (self.doc_id, table_block_idx, card, self.active_table_filter_hash(), snap.table.prefix_epoch, math_ver, self.word_break);
         let geom_est_ver = snap.estimates_version();
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);
@@ -803,13 +832,14 @@ mod tests {
             inset: 0.0,
             fixed: Some((widths.to_vec(), false)),
             dir: None,
+            optimal: None,
         }
     }
 
     fn make_windowed(cfg: Markdown, style: MarkdownStyle, table: Rc<MirroredTable>, geom: Geometry) -> WindowedTable {
         let card = style.table_body.is_some();
         let est_style_ver =
-            style_estimates_version(&cfg, &style, card, geom.widths().unwrap_or(&geom.cols.natural), &geom.cols.natural);
+            style_estimates_version(&cfg, &style, card, geom.widths().unwrap_or(&geom.cols.natural), &geom.cols.natural, geom.row_digest());
         WindowedTable {
             cfg,
             style,

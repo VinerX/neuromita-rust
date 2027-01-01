@@ -43,12 +43,14 @@ pub struct Dx12Device {
     pub(crate) sub_sys_id: u32,
     pub(crate) revision: u32,
     pub(crate) is_software: bool,
+    pub(crate) allow_parallel_dxil_pso: bool,
     pub(crate) supports_pipeline_library: bool,
     pub(crate) is_uma: bool,
     pub(crate) info: types::AdapterInfo,
     pub(crate) features: types::Features,
     pub(crate) limits: types::Limits,
     pub(crate) lib: Arc<D3d12Lib>,
+    pub(crate) shader_compiler: types::Dx12Compiler,
     pub(crate) heaps: Arc<DescriptorHeaps>,
     pub(crate) allocator: Arc<Dx12MemoryAllocator>,
     pub(crate) sync: Arc<Dx12SyncState>,
@@ -211,6 +213,7 @@ impl Dx12Device {
         Dx12Texture::from_existing_plane(
             self.raw.clone(),
             Arc::clone(&self.heaps),
+            &self.sync,
             resource,
             desc,
             initial_state,
@@ -235,7 +238,7 @@ impl Dx12Device {
         &self,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Dx12Texture, Dx12Error> {
-        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, desc)
+        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, &self.sync, desc)
     }
 
     pub fn create_sampler(
@@ -351,7 +354,14 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
+        Dx12RenderPipeline::new_with_cache(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
     }
 
     pub(crate) fn create_render_pipeline_cached_ref(
@@ -360,7 +370,14 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache_ref(&self.raw, desc, cache)
+        Dx12RenderPipeline::new_with_cache_ref(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
     }
 
     pub fn create_compute_pipeline(
@@ -376,7 +393,14 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
+        Dx12ComputePipeline::new_with_cache(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
     }
 
     pub(crate) fn create_compute_pipeline_cached_ref(
@@ -385,7 +409,14 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache_ref(&self.raw, desc, cache)
+        Dx12ComputePipeline::new_with_cache_ref(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+            self.allow_parallel_dxil_pso,
+        )
     }
 
     pub fn create_command_encoder(
@@ -483,3 +514,5 @@ impl Dx12Device {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod yuv_tests;

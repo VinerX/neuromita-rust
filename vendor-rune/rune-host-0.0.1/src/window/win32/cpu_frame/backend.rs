@@ -12,10 +12,11 @@ impl CpuFrameBackend for Win32CpuFrame {
             .win
             .as_ref()
             .is_some_and(|w| crate::platform::win32::repaint_owed(&w.window));
-        // Handing over: input (and arrived async font fallbacks while a GPU hand-over frame is
-        // already in flight) gives way to nothing. The CPU draws it now and the hand-over waits
-        // for a frame at rest; otherwise, with the GPU's frame not finished yet, nothing new until
-        // it is (a repaint the system asks for meanwhile gets the last frame).
+        // Handing over: pending input or arrived async font fallbacks interrupt an in-flight GPU
+        // hand-over frame so typing, scrolling and newly loaded glyphs never wait behind it. The
+        // CPU draws them now and the GPU retries the updated scene once that work is drained;
+        // otherwise, while waiting for the GPU frame, nothing new draws until it finishes (a
+        // repaint the system asks for meanwhile gets the last frame).
         let mut copy_last_failed = false;
         let minimized = host.win.as_ref().is_some_and(Win::minimized);
         if let Some(w) = host.win.as_mut()
@@ -403,12 +404,17 @@ impl CpuFrameBackend for Win32CpuFrame {
                         }
                     }
                     if gpu_unavailable && !first_frame_ready {
-                        let msg = if gpu_failed {
-                            "the window needs a GPU to draw, and none could be made"
+                        let msg = if !cfg!(feature = "dx12-backend") {
+                            format!(
+                                "the window needs a GPU to draw ({}), and Rune's `dx12-backend` feature is disabled",
+                                why.name()
+                            )
+                        } else if gpu_failed {
+                            "the window needs a GPU to draw, and none could be made".into()
                         } else {
-                            "the window needs a GPU to draw, and GPU handover is disabled"
+                            "the window needs a GPU to draw, and GPU handover is disabled".into()
                         };
-                        host.give_up_surface(msg.into());
+                        host.give_up_surface(msg);
                         return RenderPrep::Abort;
                     }
                     if !gpu_unavailable && waits_for_gpu {
@@ -523,11 +529,16 @@ impl CpuFrameBackend for Win32CpuFrame {
             // it shows cloaked, takes the frame, then comes on screen, activating as the
             // cloak lifts.
             if !l.native.cloak.held() {
-                l.native
-                    .cloak
-                    .hold(&l.window, crate::time::now() + win::READY_FALLBACK, focus);
+                let until = crate::time::now() + win::READY_FALLBACK;
+                if crate::platform::win32::handover::is_incoming_window(&l.window) {
+                    l.native.cloak.hold_without_transitions(&l.window, until, false);
+                } else {
+                    l.native.cloak.hold(&l.window, until, focus);
+                }
                 crate::marks::mark("window.cloaked");
-                l.window.set_visible(true);
+                if !crate::platform::win32::handover::show_incoming_underneath(&l.window) {
+                    l.window.set_visible(true);
+                }
                 crate::platform::win32::apply_window_skip_taskbar(&l.window, &host.windows_window);
                 crate::marks::mark("window.visible");
             }
@@ -593,22 +604,14 @@ impl CpuFrameBackend for Win32CpuFrame {
         }
     }
 
-    fn after_submit(&mut self, host: &mut Host, info: &StepInfo) {
-        // Startup spans: the first frame both renderers draw, timed on the GPU's side
-        // (`startup.gpu.handover_frame`): drawn, submitted and presented, before the commit.
-        let owed = crate::marks::spans_on() && handover_frame_owed(host.win.as_ref());
-        let begin = owed.then(crate::time::now);
-        host.gpu_draws_same_frame();
-        if begin.is_some() && handover_frame_drawn(host.win.as_ref()) {
-            crate::marks::span_end(begin, HANDOVER_FRAME);
-        }
-        // The input or arrived async fallbacks the hand-over paused for are drawn: the next
-        // frame at rest hands over.
+    fn after_submit(&mut self, host: &mut Host, _info: &StepInfo) {
+        // Once this CPU frame has drained the input or async font fallbacks that interrupted an
+        // in-flight submission, unpause before the GPU draws so it can immediately mirror this
+        // coherent frame even while an animation (such as smooth scrolling) continues.
         let unpause = {
             let rt = host.app.rt();
             let font_pending = host.win.as_ref().is_some_and(|l| l.native.font_redraw_pending);
             crate::window::win32::handover::waiting::should_unpause_handover(
-                info.animating,
                 rt.has_pending_input(),
                 rt.text.async_fallbacks_ready(),
                 font_pending,
@@ -616,6 +619,14 @@ impl CpuFrameBackend for Win32CpuFrame {
         };
         if unpause {
             unpause_handover(host.win.as_mut());
+        }
+        // Startup spans: the first frame both renderers draw, timed on the GPU's side
+        // (`startup.gpu.handover_frame`): drawn, submitted and presented, before the commit.
+        let owed = crate::marks::spans_on() && handover_frame_owed(host.win.as_ref());
+        let begin = owed.then(crate::time::now);
+        host.gpu_draws_same_frame();
+        if begin.is_some() && handover_frame_drawn(host.win.as_ref()) {
+            crate::marks::span_end(begin, HANDOVER_FRAME);
         }
     }
 

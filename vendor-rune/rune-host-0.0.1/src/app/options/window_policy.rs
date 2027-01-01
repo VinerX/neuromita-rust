@@ -304,6 +304,51 @@ impl<S: 'static> App<S> {
     /// Leaving full screen returns to the frame it opened at, maximized if `maximized` is on too.
     pub fn full_screen(mut self, full_screen: bool) -> Self {
         self.open_as = self.open_as.full_screen(full_screen);
+        if !full_screen {
+            self.placement.full_screen_display = None;
+        }
+        self
+    }
+
+    /// Open the window full screen on `display`. If `display` is disconnected or unknown when the
+    /// window opens, falls back to the primary or compositor-chosen display (matching
+    /// [`DisplayTarget`](crate::DisplayTarget)). Leaving full screen returns to the frame it
+    /// opened at, maximized if `maximized` is on too.
+    pub fn full_screen_on(mut self, display: crate::DisplayTarget) -> Self {
+        self.open_as = self.open_as.full_screen(true);
+        self.placement.full_screen_display = Some(display);
+        self
+    }
+
+    /// Sets how a restored window frame (from [`Self::window_placement`] or a recreated hidden
+    /// window) is handled when it lies outside the connected displays.
+    ///
+    /// Defaults to [`OffscreenPlacement::Drop`](crate::OffscreenPlacement::Drop), which drops the
+    /// saved position when no connected display shows a grabbable portion of the frame's top strip
+    /// and leaves the saved size unchanged. Pass
+    /// [`OffscreenPlacement::ClampToNearest`](crate::OffscreenPlacement::ClampToNearest) to pick
+    /// the most-overlapping (or nearest) display, shrink an oversized frame proportionally to fit,
+    /// and shift the origin inside its work area before the first frame is shown.
+    ///
+    /// Applies on macOS, Windows, and X11; ignored on Wayland (where compositors own window
+    /// positions), web, iOS, and Android.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, OffscreenPlacement, WindowPlacement, el};
+    ///
+    /// let saved = WindowPlacement {
+    ///     position: (2000, 100),
+    ///     content_size: (1600, 1000),
+    ///     scale: 1.0,
+    ///     ..Default::default()
+    /// };
+    /// App::new(AppSpec::new("Notes", (640.0, 480.0), || (), |_, _| el()))
+    ///     .window_placement(saved)
+    ///     .offscreen_placement(OffscreenPlacement::ClampToNearest)
+    ///     .run();
+    /// ```
+    pub fn offscreen_placement(mut self, policy: crate::OffscreenPlacement) -> Self {
+        self.placement.offscreen_placement = policy;
         self
     }
 

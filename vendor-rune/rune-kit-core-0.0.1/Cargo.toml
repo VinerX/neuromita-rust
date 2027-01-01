@@ -76,6 +76,7 @@ studio = [
     "wheel-picker",
     "zoom-pan",
 ]
+subtitles = ["rune/media"]
 swipe-row = ["menu"]
 syntax = ["dep:rune-highlights"]
 table = []
@@ -90,6 +91,10 @@ path = "src/lib.rs"
 [[test]]
 name = "code_editor_gutter_typing_alloc"
 path = "tests/code_editor_gutter_typing_alloc.rs"
+
+[[test]]
+name = "stall_motion_overlays"
+path = "tests/stall_motion_overlays.rs"
 
 [dependencies.procwatch]
 path = '..\procwatch'
@@ -144,6 +149,7 @@ default-features = false
 
 [dependencies.rune-unicode]
 path = '..\rune-unicode'
+default-features = false
 
 [dev-dependencies.rune]
 path = '..\rune'
@@ -247,4 +253,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

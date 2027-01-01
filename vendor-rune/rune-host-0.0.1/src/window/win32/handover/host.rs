@@ -132,6 +132,17 @@ impl Host {
     /// after the first frame; a frame that needs the GPU makes it at normal priority with
     /// `urgent = true` and `defer_software = false`).
     fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, direct_warp_hwnd: bool) {
+        if !cfg!(feature = "dx12-backend") {
+            if let Some(w) = self.win.as_mut()
+                && let SurfaceMode::Cpu { job, .. } = &mut w.native.mode
+            {
+                *job = GpuJob::Failed;
+                if self.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu)) {
+                    w.request_redraw();
+                }
+            }
+            return;
+        }
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
         let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
@@ -170,6 +181,7 @@ impl Host {
     /// or stay on the CPU if it failed or deferred a software GPU. While handing over: the GPU
     /// finished a frame.
     #[doc(hidden)] pub fn gpu_ready(&mut self) {
+        if !cfg!(feature = "dx12-backend") { return; }
         if self.poll_gpu_loss() { return; }
         if self.win.as_ref().is_some_and(|w| matches!(w.native.mode, SurfaceMode::HandingOver { .. })) { return self.hand_over_if_done(); }
         let Some(w) = self.win.as_mut() else { return };
@@ -315,6 +327,9 @@ impl Host {
         // (`hand_over_if_done`). Named here, the hand-over frame's own prepare would start the
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
+        if let Some(bytes) = self.layer_cache_budget {
+            renderer.set_cache_budget(bytes);
+        }
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
             renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                 self.prewarm_effects,
@@ -411,6 +426,7 @@ impl Host {
             } else {
                 let rt = self.app.rt_mut();
                 renderer.set_fade_stops(rt.fade_stops());
+                renderer.set_dither(rt.dither());
                 crate::render::runtime_hooks::set_element_shaders(
                     &mut *renderer,
                     rt.element_shaders(),
@@ -419,7 +435,9 @@ impl Host {
                 renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
                 renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
                 renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
+                renderer.set_layer_render_effects(rt.layer_render_effects());
                 renderer.set_backdrop_filters(rt.backdrop_filters());
+                renderer.set_backdrop_blur_batching(rt.backdrop_blur_batching());
                 renderer.set_effect_backdrops(rt.effect_backdrops());
                 renderer.set_spatial_nodes(rt.spatial_nodes());
                 renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);

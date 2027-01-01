@@ -14,6 +14,7 @@
 
 mod area;
 mod diagram;
+mod fill_rule;
 mod gradient;
 mod live;
 mod path;
@@ -28,6 +29,7 @@ pub use diagram::{
     DiagramPathTransform, MAX_RECORD_OFFSET_TEXELS, PathBackendChoice, PathBudget, PathCommand,
     PathFallbackReason,
 };
+pub use fill_rule::{ClipOp, FillRule};
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 pub use live::LiveShape;
 pub use path::{Path, PathSample};
@@ -42,13 +44,16 @@ pub use stroke::{
 pub use stroke::{
     clear_stroke_scratch, expand_opaque_dashed_stroke_clipped_into,
     expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_clipped_into,
-    expand_stroke_into, trim_stroke_scratch,
+    expand_stroke_contours, expand_stroke_contours_with_tangents, expand_stroke_into, trim_stroke_scratch, try_expand_stroke_no_planar_into,
 };
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
-pub use triangulate::{triangulate, triangulate_compound};
+pub use triangulate::{triangulate, triangulate_compound, triangulate_compound_in_bounds};
 
+use std::sync::Arc;
+
+use rune_core::BlendMode;
 use rune_core::color::Color;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -62,29 +67,7 @@ pub enum LineCap {
     Square,
 }
 
-/// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
-/// SVG 2 / CSS `fill-rule` and HTML Canvas `CanvasFillRule` conventions.
-///
-/// ```
-/// use rune_core::Color;
-/// use rune_shape::{FillRule, Path, Shape};
-///
-/// let ring = Path::new()
-///     .move_to([0.0, 0.0]).line_to([40.0, 0.0]).line_to([40.0, 40.0]).line_to([0.0, 40.0]).close()
-///     .move_to([10.0, 10.0]).line_to([30.0, 10.0]).line_to([30.0, 30.0]).line_to([10.0, 30.0]).close();
-/// let shape = Shape::new().fill_path_with(&ring, FillRule::EvenOdd, Color::WHITE);
-/// assert!(!shape.is_empty());
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FillRule {
-    /// A point is inside when its signed winding number across all contours is non-zero
-    /// (CSS/SVG `nonzero`, the default).
-    #[default]
-    NonZero,
-    /// A point is inside when a ray from the point crosses an odd number of contour edges
-    /// (CSS/SVG `evenodd`).
-    EvenOdd,
-}
+
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +96,15 @@ pub struct TrisOp {
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
+pub struct ImageOp {
+    pub bytes: Arc<[u8]>,
+    pub size: [f32; 2],
+    pub transform: [f32; 6],
+    pub opacity: f32,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Stroke { points: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color },
     Segment { a: [f32; 2], b: [f32; 2], width: f32, cap: LineCap, color: Color },
@@ -129,6 +121,20 @@ pub enum Op {
     FillCompoundGradient { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, gradient: u32 },
     FillAreaGradient { area: Area, gradient: u32 },
     RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: u32 },
+    /// Opens an isolated opacity group so overlapping child ops blend once at `opacity`.
+    BeginGroup { opacity: f32 },
+    /// Opens an isolated layer with explicit blend mode and Gaussian blur sigma (shape units).
+    BeginLayer { opacity: f32, blend: BlendMode, blur: f32, isolated: bool },
+    /// Fills the innermost open layer's destination/scope bounds with `color` under `blend`.
+    FillLayer { color: Color, blend: BlendMode },
+    /// Closes the innermost [`Self::BeginGroup`] or [`Self::BeginLayer`] scope.
+    EndGroup,
+    /// Intersects the active scissor clip with axis-aligned `[x0, y0, x1, y1]` (shape coords).
+    PushClipRect([f32; 4]),
+    /// Restores the clip saved by the most recent [`Self::PushClipRect`].
+    PopClipRect,
+    /// Draws an embedded encoded raster image transformed by a column-major 2×3 affine.
+    Image(Box<ImageOp>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -290,14 +296,14 @@ impl Shape {
             .filter(|sub| sub.points.len() >= 3)
             .map(|sub| sub.points.clone())
             .collect();
-        if !contours.is_empty() {
+        if !contours.is_empty() || rule.is_inverse() {
             self.ops.push(Op::FillCompound { contours, rule, color, anti_alias });
         }
         self
     }
 
     fn push_fill_area(mut self, area: &Area, color: Color, anti_alias: bool) -> Shape {
-        if !area.is_empty() {
+        if !area.is_empty() || area.rule().is_inverse() {
             self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias });
         }
         self
@@ -549,7 +555,8 @@ impl Shape {
                 Op::Tris(tris) => std::mem::size_of::<TrisOp>()
                     .saturating_add(vec_bytes(tris.points.capacity(), std::mem::size_of::<[f32; 2]>()))
                     .saturating_add(vec_bytes(tris.colors.capacity(), std::mem::size_of::<Color>())),
-                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } => 0,
+                Op::Image(_) => std::mem::size_of::<ImageOp>(),
+                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => 0,
             };
             bytes = bytes.saturating_add(op_bytes);
         }
@@ -562,7 +569,7 @@ impl Shape {
     #[doc(hidden)]
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
-            Op::Hidden => 0,
+            Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => 0,
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
             Op::Segment { .. }
             | Op::StrokeStyled(..)
@@ -576,7 +583,8 @@ impl Shape {
             | Op::FillGradient { .. }
             | Op::FillCompoundGradient { .. }
             | Op::FillAreaGradient { .. }
-            | Op::RectGradient { .. } => 1,
+            | Op::RectGradient { .. }
+            | Op::Image(..) => 1,
         };
         self.ops.iter().map(pieces).sum::<usize>() > 1
     }
@@ -609,7 +617,10 @@ impl Shape {
             Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
-        let (from, at) = (start * total, t * total);
+        let (from, at) = (
+            if start <= 0.0 { 0.0 } else { start * total },
+            if t <= 0.0 { 0.0 } else { t * total },
+        );
         let mut done = 0.0;
         let mut ops = Vec::new();
         let mut gradients = Vec::new();
@@ -625,7 +636,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo {
+                    } else if hi > lo && l.is_finite() {
                         // Sized for the closing point up front, so pushing it never reallocates.
                         let mut ring = Vec::with_capacity(points.len() + usize::from(closed));
                         ring.extend_from_slice(points);
@@ -666,7 +677,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo && l > 0.0 {
+                    } else if hi > lo && l > 0.0 && l.is_finite() {
                         let k0 = ((lo - done) / l).clamp(0.0, 1.0);
                         let k1 = ((hi - done) / l).clamp(0.0, 1.0);
                         let lerp = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
@@ -675,9 +686,15 @@ impl Shape {
                     done += l;
                 }
                 Op::Hidden => ops.push(Op::Hidden),
+                Op::BeginGroup { opacity } => ops.push(Op::BeginGroup { opacity: *opacity }),
+                Op::BeginLayer { opacity, blend, blur, isolated } => ops.push(Op::BeginLayer { opacity: *opacity, blend: *blend, blur: *blur, isolated: *isolated }),
+                Op::FillLayer { color, blend } => ops.push(Op::FillLayer { color: *color, blend: *blend }),
+                Op::EndGroup => ops.push(Op::EndGroup),
+                Op::PushClipRect(r) => ops.push(Op::PushClipRect(*r)),
+                Op::PopClipRect => ops.push(Op::PopClipRect),
                 _ => {
                     let a = fill_fade(total, done, at, t);
-                    if a <= 0.0 {
+                    if !a.is_finite() || a <= 0.0 {
                         continue;
                     }
                     let mut next = op.clone();
@@ -695,7 +712,8 @@ impl Shape {
                         | Op::RectGradient { gradient, .. } => {
                             *gradient = push_gradient_into(&mut gradients, self.gradient(*gradient).with_alpha(a));
                         }
-                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden => unreachable!(),
+                        Op::Image(img) => img.opacity *= a,
+                        Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden | Op::BeginGroup { .. } | Op::BeginLayer { .. } | Op::FillLayer { .. } | Op::EndGroup | Op::PushClipRect(_) | Op::PopClipRect => unreachable!(),
                     }
                     ops.push(next);
                 }
@@ -746,12 +764,14 @@ pub fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 
 #[doc(hidden)]
 pub fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    (dx * dx + dy * dy).sqrt()
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 /// Segments for a curve whose control polygon is `length` long.
 fn segments(length: f32) -> usize {
+    if !length.is_finite() || length <= 0.0 {
+        return if length == f32::INFINITY { 256 } else { 1 };
+    }
     ((length / TOLERANCE).sqrt() * 0.5).ceil().clamp(1.0, 256.0) as usize
 }
 
@@ -762,10 +782,13 @@ fn fill_fade(total: f32, done: f32, at: f32, t: f32) -> f32 {
         1.0
     } else {
         let ramp = DRAW_RAMP.min(done);
-        ((at - (done - ramp)) / ramp).clamp(0.0, 1.0)
+        let a = ((at - (done - ramp)) / ramp).clamp(0.0, 1.0);
+        if a.is_finite() { a } else { 0.0 }
     }
 }
 
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod inverse_hairline_tests;

@@ -5,6 +5,14 @@ use super::*;
 
 // Slot indices on shared headless/desktop variants are only read by the native event loop;
 // wasm32's virtual_desktop matches by variant.
+/// Requested full-screen transition for [`WakeEvent::FullScreen`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[doc(hidden)] pub enum FullScreenTarget {
+    Exit,
+    Enter(Option<Box<crate::DisplayTarget>>),
+}
+
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 #[doc(hidden)] pub enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
@@ -14,6 +22,8 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     Live(usize),
     Window(usize, WindowRequest),
+    /// Releases a window's deferred first presentation (`WindowOptions::defer_first_present`).
+    ReleaseFirstPresent(usize),
     Focus(usize),
     #[cfg(not(target_arch = "wasm32"))]
     Flash(usize, Option<Attention>),
@@ -45,7 +55,13 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     AppColorScheme,
+    /// Windows/Linux: process-wide app icon changed (`set_app_icon` / `set_app_icon_choice` /
+    /// `set_app_icon_resource`); every open window applies the newest choice.
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    AppIconChanged,
     Place(usize, Box<crate::windows::PlaceRequest>),
+    /// Enters or exits borderless full screen, optionally targeting a specific display.
+    FullScreen(usize, FullScreenTarget),
     Frame(usize, crate::window::frame::FrameRequest),
     Opacity(usize, crate::window::opacity::OpacityRequest),
     BindOpacity(usize, Box<crate::live::Bound>),
@@ -130,6 +146,12 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
     NetworkStatus(crate::NetworkStatus, u64),
+    /// OS active keyboard input source or IME conversion mode change
+    /// (`crate::platform::input_source`); refreshes and delivers to `Cx::input_source` and
+    /// `App::on_input_source_change`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    InputSourceChanged,
     /// System wall-clock, time-zone, or sleep/wake change (`crate::clock`); updates
     /// `Cx::clock_generation`, invalidates views/memos, re-evaluates wall-clock deadlines, and
     /// runs `App::on_clock_change` on every live host.
@@ -197,6 +219,9 @@ use super::*;
     /// Whether this host is inside a Windows modal size-move loop
     /// (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), where winit's `about_to_wait` does not run.
     fn is_in_win32_size_move(&self) -> bool { false }
+    /// macOS CPU work-interval budget when this host is visible and unoccluded.
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> { None }
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host owns a live Wayland layer-shell surface sharing winit's `wl_display`.
@@ -246,6 +271,12 @@ use super::*;
     fn has_pending_shared_windows(&self) -> bool { false }
     /// Promotes this host to shared state if needed and returns queued shared secondary windows.
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    /// Whether this host has pending `Tx::in_window(key, f)` callbacks.
+    fn has_pending_window_txs(&self) -> bool { false }
+    /// Takes all pending `Tx::in_window(key, f)` callbacks queued on this host in call order.
+    fn take_pending_window_txs(&mut self) -> Vec<crate::el::WindowTxRequest> { Vec::new() }
+    /// Runs a `Tx::in_window` callback scoped to this host's runtime (overlays are no-ops).
+    fn apply_window_tx(&mut self, _event_loop: &ActiveEventLoop, _f: Box<dyn FnOnce(&mut crate::Tx)>) {}
     /// Whether this host has a pending `Tx::focus_window(key)` request.
     fn has_pending_focus_window(&self) -> bool { false }
     /// Takes the latest `Tx::focus_window(key)` request and its monotonic call order.
@@ -308,10 +339,17 @@ use super::*;
     fn stop_pacing(&mut self) {}
     /// False for hosts that must not keep the loop running alone (overlays).
     fn keeps_loop(&self) -> bool { true }
+    /// Whether this host retired its native window while keep-alive shared peers continue.
+    fn is_retired_owner(&self) -> bool { false }
+    /// Finishes this host when it is a retired owner with no live shared peers left.
+    fn reap_if_orphaned_owner(&mut self) -> bool { false }
     /// An app window's key; overlays have none.
     fn key(&self) -> Option<&str> { None }
     /// How reopening the app sees it; overlays never come back.
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate { Default::default() }
+    /// Whether this host's shown window sits on the currently active macOS Space.
+    #[cfg(target_os = "macos")]
+    fn is_on_active_space(&self) -> bool { false }
     /// Runs `App::on_reopen` as an update; true when it handled the reopen.
     fn reopen_hook(&mut self, _event_loop: &ActiveEventLoop, _has_visible_windows: bool) -> bool { false }
     /// Whether this live host has `App::on_power` registered (overlays return false).
@@ -328,6 +366,10 @@ use super::*;
     fn wants_network_watch(&self) -> bool { false }
     /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
     fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus, _watch_gen: u64) {}
+    /// Whether this live host watches the active keyboard input source (`App::on_input_source_change` or `Cx::input_source`).
+    fn wants_input_source_watch(&self) -> bool { false }
+    /// Delivers a host keyboard input source update to `Cx::input_source` and `App::on_input_source_change`.
+    fn input_source_changed(&mut self, _event_loop: &ActiveEventLoop, _source: &crate::InputSource, _watch_gen: u64) {}
     /// Whether this live host watches wall-clock or time-zone changes (`App::on_clock_change`,
     /// `Cx::clock_generation`, or an armed wall-clock wake).
     fn wants_clock_watch(&self) -> bool { false }
@@ -353,6 +395,9 @@ use super::*;
     /// Syncs this host's native window theme with the current process-wide `app_color_scheme()`.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn apply_app_color_scheme(&mut self) {}
+    /// Windows/Linux: applies the current process-wide app icon to this host's open window.
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    fn apply_app_icon(&mut self) {}
     /// Windows: reconciles `El::system_material` native vs fallback state after a system effects
     /// policy notification.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

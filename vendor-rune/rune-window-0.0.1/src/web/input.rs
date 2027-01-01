@@ -3,14 +3,15 @@
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use rune_alloc::bitflags;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    Event, FocusEvent, HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent,
-    Window,
+    Document, Element, Event, EventTarget, FocusEvent, HtmlCanvasElement, KeyboardEvent,
+    MouseEvent, Node, PointerEvent, WheelEvent, Window,
 };
 
 use crate::dpi::{LogicalPosition, PhysicalPosition, Position};
@@ -20,9 +21,9 @@ use crate::event::{
 };
 use crate::keyboard::{Modifiers, ModifiersState};
 
-use super::canvas::EventListenerHandle;
+use super::canvas::{EventListenerHandle, OwnedFocusPredicate};
 use super::event_loop::{EventBatchGuard, RunnerCore};
-use super::turn_queue::dedup_focus_change;
+use super::turn_queue::{WebFocusAction, WebFocusInput, step_web_focus};
 use super::{BrowserEngine, browser_engine, keyboard, scale_factor};
 
 /// Zero-extends a signed 32-bit DOM `PointerEvent.pointerId` via `u32` so negative iOS Safari
@@ -30,6 +31,11 @@ use super::{BrowserEngine, browser_engine, keyboard, scale_factor};
 #[inline]
 const fn web_pointer_id(raw: i32) -> u64 {
     raw as u32 as u64
+}
+
+#[inline]
+fn event_time(event: &Event) -> Option<Duration> {
+    Duration::try_from_secs_f64(event.time_stamp() / 1000.0).ok()
 }
 
 #[inline]
@@ -223,6 +229,13 @@ pub(crate) fn wheel_delta(window: &Window, event: &WheelEvent) -> Option<MouseSc
     }
 }
 
+fn wheel_inverted(event: &WheelEvent) -> Option<bool> {
+    thread_local! {
+        static KEY: JsValue = JsValue::from_str("webkitDirectionInvertedFromDevice");
+    }
+    KEY.with(|key| js_sys::Reflect::get(event.as_ref(), key).ok()?.as_bool())
+}
+
 struct ModifierAtoms {
     caps_lock: JsValue,
     num_lock: JsValue,
@@ -263,6 +276,32 @@ extern "C" {
     type PointerTypeExt;
     #[wasm_bindgen(method, getter, js_name = pointerType)]
     fn pointer_type_raw(this: &PointerTypeExt) -> JsValue;
+
+    type ShadowRootHostExt;
+    #[wasm_bindgen(method, getter, js_name = host)]
+    fn shadow_host(this: &ShadowRootHostExt) -> Option<Element>;
+}
+
+fn canvas_shadow_root(canvas: &HtmlCanvasElement, document: &Document) -> Option<(Node, EventTarget)> {
+    let root = canvas.get_root_node();
+    let doc_node: &Node = document.as_ref();
+    let canvas_node: &Node = canvas.as_ref();
+    if root == *doc_node || root == *canvas_node {
+        return None;
+    }
+    let mut host = root.unchecked_ref::<ShadowRootHostExt>().shadow_host()?;
+    loop {
+        let parent_root = host.get_root_node();
+        let host_node: &Node = host.as_ref();
+        if parent_root == *doc_node || parent_root == *host_node {
+            break;
+        }
+        let Some(outer) = parent_root.unchecked_ref::<ShadowRootHostExt>().shadow_host() else {
+            break;
+        };
+        host = outer;
+    }
+    Some((root, host.into()))
 }
 
 #[inline]
@@ -335,6 +374,7 @@ fn emit_chorded_button_diff(
     next: ButtonsState,
     skip: Option<MouseButton>,
     device_id: DeviceId,
+    time: Option<Duration>,
     emit: &dyn Fn(WindowEvent),
 ) {
     let diff = prev ^ next;
@@ -344,7 +384,7 @@ fn emit_chorded_button_diff(
     for (bit, btn) in STANDARD_BUTTON_BITS {
         if diff.contains(bit) && skip != Some(btn) {
             let state = if next.contains(bit) { ElementState::Pressed } else { ElementState::Released };
-            emit(WindowEvent::MouseInput { device_id, state, button: btn });
+            emit(WindowEvent::MouseInput { device_id, state, button: btn, time });
         }
     }
 }
@@ -386,8 +426,10 @@ impl CanvasInputListeners {
     pub(crate) fn attach(
         &mut self,
         window: Window,
+        document: Document,
         canvas: HtmlCanvasElement,
         has_focus: Rc<Cell<bool>>,
+        owned_focus_target: OwnedFocusPredicate,
         prevent_default: Rc<Cell<bool>>,
         core: Weak<RunnerCore>,
         emit: Rc<dyn Fn(WindowEvent)>,
@@ -450,11 +492,13 @@ impl CanvasInputListeners {
                         }));
                     } else if let Some(button) = mouse_button(&e) {
                         let pos = mouse_offset_position(&e).to_physical(scale);
-                        emit(WindowEvent::CursorMoved { device_id, position: pos });
+                        let time = event_time(&e);
+                        emit(WindowEvent::CursorMoved { device_id, position: pos, time });
                         emit(WindowEvent::MouseInput {
                             device_id,
                             state: if pressed { ElementState::Pressed } else { ElementState::Released },
                             button,
+                            time,
                         });
                         if pressed && is_mouse {
                             canvas.set_pointer_capture(raw_id).ok();
@@ -484,14 +528,15 @@ impl CanvasInputListeners {
                         canvas.focus().ok();
                     }
                     let pos = mouse_offset_position(&e).to_physical(scale);
+                    let time = event_time(&e);
                     let state = if next_buttons.contains(button.into()) { ElementState::Pressed } else { ElementState::Released };
-                    emit(WindowEvent::CursorMoved { device_id, position: pos });
-                    emit(WindowEvent::MouseInput { device_id, state, button });
-                    emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, emit.as_ref());
+                    emit(WindowEvent::CursorMoved { device_id, position: pos, time });
+                    emit(WindowEvent::MouseInput { device_id, state, button, time });
+                    emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, time, emit.as_ref());
                     return;
                 }
                 if !is_touch {
-                    emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, emit.as_ref());
+                    emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, event_time(&e), emit.as_ref());
                 }
                 let origin = canvas_origin(&canvas);
                 for_each_pointer_move(e, |sample| {
@@ -502,7 +547,7 @@ impl CanvasInputListeners {
                             force: Some(Force::Normalized(f64::from(sample.pressure()))), id,
                         }));
                     } else {
-                        emit(WindowEvent::CursorMoved { device_id, position: pos });
+                        emit(WindowEvent::CursorMoved { device_id, position: pos, time: event_time(&sample) });
                     }
                 });
             }
@@ -530,7 +575,7 @@ impl CanvasInputListeners {
                     if prevent.get() { e.prevent_default(); }
                     sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
                     if let Some(delta) = wheel_delta(&window, &e) {
-                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown });
+                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: wheel_inverted(&e), momentum: None, may_begin: None, momentum_follows: None, time: event_time(&e) });
                     }
                 }
             }),
@@ -545,39 +590,119 @@ impl CanvasInputListeners {
                         if prevent.get() { e.prevent_default(); }
                         sync_mods(keyboard_modifiers(&e), &mods, emit.as_ref());
                         emit(WindowEvent::KeyboardInput {
-                            device_id: DeviceId::dummy(), event: keyboard::build_key_event(&e, state), is_synthetic: false,
+                            device_id: DeviceId::dummy(), event: keyboard::build_key_event(&e, state), is_synthetic: false, time: event_time(&e),
                         });
                     }
                 }),
             )));
         }
 
-        // focus / blur (blur clears tracked modifiers & buttons to match OS focus-loss parity)
+        // focus / blur / focusin / focusout / window blur:
+        // keep window focus and held modifiers across handoffs to owned companion DOM elements
+        // (such as hidden text inputs, a11y mirrors, or popup menus), and clear tracked modifiers
+        // & buttons when focus leaves all owned targets or the browser window blurs.
+        let is_owned: Rc<dyn Fn(&EventTarget) -> bool> = {
+            let canvas_target: EventTarget = canvas.clone().into();
+            Rc::new(move |target: &EventTarget| {
+                if *target == canvas_target {
+                    return true;
+                }
+                let pred = owned_focus_target.try_borrow().ok().and_then(|slot| slot.clone());
+                pred.is_some_and(|f| f(target))
+            })
+        };
+        let apply_focus: Rc<dyn Fn(WebFocusInput)> = {
+            let (has_focus, mods, active_buttons, emit) = (
+                Rc::clone(&has_focus), Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
+            );
+            Rc::new(move |input: WebFocusInput| match step_web_focus(&has_focus, input) {
+                WebFocusAction::Unchanged => {}
+                WebFocusAction::Gained => emit(WindowEvent::Focused(true)),
+                WebFocusAction::Lost => {
+                    active_buttons.set(ButtonsState::empty());
+                    sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
+                    emit(WindowEvent::Focused(false));
+                }
+            })
+        };
         self.handles.push(Box::new(EventListenerHandle::new(
             canvas.clone(), "focus",
             Closure::<dyn FnMut(FocusEvent)>::new({
-                let (has_focus, emit) = (Rc::clone(&has_focus), Rc::clone(&emit));
-                move |_: FocusEvent| {
-                    if dedup_focus_change(&has_focus, true) {
-                        emit(WindowEvent::Focused(true));
-                    }
-                }
+                let apply_focus = Rc::clone(&apply_focus);
+                move |_: FocusEvent| apply_focus(WebFocusInput::CanvasFocus)
             }),
         )));
         self.handles.push(Box::new(EventListenerHandle::new(
             canvas.clone(), "blur",
             Closure::<dyn FnMut(FocusEvent)>::new({
-                let (has_focus, mods, active_buttons, emit) = (
-                    Rc::clone(&has_focus), Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
-                );
-                move |_: FocusEvent| {
-                    if dedup_focus_change(&has_focus, false) {
-                        active_buttons.set(ButtonsState::empty());
-                        sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
-                        emit(WindowEvent::Focused(false));
-                    }
+                let (is_owned, apply_focus) = (Rc::clone(&is_owned), Rc::clone(&apply_focus));
+                move |e: FocusEvent| {
+                    let related_owned = e.related_target().is_some_and(|t| is_owned(&t));
+                    apply_focus(WebFocusInput::CanvasBlur { related_owned });
                 }
             }),
+        )));
+        let shadow = canvas_shadow_root(&canvas, &document);
+        let shadow_host = shadow.as_ref().map(|(_, host)| host.clone());
+        if let Some((shadow_root, _)) = shadow {
+            self.handles.push(Box::new(EventListenerHandle::new(
+                shadow_root.clone(), "focusin",
+                Closure::<dyn FnMut(FocusEvent)>::new({
+                    let (is_owned, apply_focus) = (Rc::clone(&is_owned), Rc::clone(&apply_focus));
+                    move |e: FocusEvent| {
+                        let target_owned = e.target().is_some_and(|t| is_owned(&t));
+                        apply_focus(WebFocusInput::RootFocusIn { target_owned });
+                    }
+                }),
+            )));
+            self.handles.push(Box::new(EventListenerHandle::new(
+                shadow_root, "focusout",
+                Closure::<dyn FnMut(FocusEvent)>::new({
+                    let (is_owned, apply_focus) = (Rc::clone(&is_owned), Rc::clone(&apply_focus));
+                    move |e: FocusEvent| {
+                        let target_owned = e.target().is_some_and(|t| is_owned(&t));
+                        let related_owned = e.related_target().is_some_and(|t| is_owned(&t));
+                        apply_focus(WebFocusInput::RootFocusOut { target_owned, related_owned });
+                    }
+                }),
+            )));
+        }
+        self.handles.push(Box::new(EventListenerHandle::new(
+            document.clone(), "focusin",
+            Closure::<dyn FnMut(FocusEvent)>::new({
+                let (is_owned, apply_focus, shadow_host) = (
+                    Rc::clone(&is_owned), Rc::clone(&apply_focus), shadow_host.clone(),
+                );
+                move |e: FocusEvent| {
+                    let target = e.target();
+                    if shadow_host.is_some() && target == shadow_host {
+                        return;
+                    }
+                    let target_owned = target.is_some_and(|t| is_owned(&t));
+                    apply_focus(WebFocusInput::RootFocusIn { target_owned });
+                }
+            }),
+        )));
+        self.handles.push(Box::new(EventListenerHandle::new(
+            document, "focusout",
+            Closure::<dyn FnMut(FocusEvent)>::new({
+                let (is_owned, apply_focus) = (Rc::clone(&is_owned), Rc::clone(&apply_focus));
+                move |e: FocusEvent| {
+                    let target = e.target();
+                    if shadow_host.is_some() && target == shadow_host {
+                        return;
+                    }
+                    let target_owned = target.is_some_and(|t| is_owned(&t));
+                    let related_owned = e.related_target().is_some_and(|t| {
+                        shadow_host.as_ref().is_some_and(|h| *h == t) || is_owned(&t)
+                    });
+                    apply_focus(WebFocusInput::RootFocusOut { target_owned, related_owned });
+                }
+            }),
+        )));
+        self.handles.push(Box::new(EventListenerHandle::new(
+            window, "blur",
+            Closure::<dyn FnMut(Event)>::new(move |_: Event| apply_focus(WebFocusInput::WindowBlur)),
         )));
 
         self.sync_prevent_default(&canvas, prevent_default.get());

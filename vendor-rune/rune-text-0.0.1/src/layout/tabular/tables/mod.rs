@@ -34,6 +34,9 @@ pub(super) fn verify_run_tables(
     observed_digits: &[[u32; 10]],
     observed_fixed: &[(usize, u32)],
 ) -> bool {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return false;
+    }
     let Ok(font) = FontRef::from_index(font_data, font_index) else {
         return false;
     };
@@ -119,7 +122,12 @@ fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> 
             tags.retain(|&t| t != tag);
         }
     }
-    for feat in crate::fonts::css::parse_css_feature_list(style.features).flatten() {
+    if matches!(style.family, Family::Mono | Family::SystemMono) {
+        for off in [*b"liga", *b"clig", *b"calt", *b"dlig"].map(Tag::new) {
+            tags.retain(|&t| t != off);
+        }
+    }
+    for feat in crate::fonts::css::parse_css_feature_list(style.features).map_while(Result::ok) {
         let tag = Tag::new(feat.tag);
         if feat.value != 0 {
             if !tags.contains(&tag) {
@@ -127,11 +135,6 @@ fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> 
             }
         } else {
             tags.retain(|&t| t != tag);
-        }
-    }
-    if matches!(style.family, Family::Mono | Family::SystemMono) {
-        for off in [*b"liga", *b"clig", *b"calt", *b"dlig"].map(Tag::new) {
-            tags.retain(|&t| t != off);
         }
     }
     tags
@@ -181,3 +184,6 @@ fn collect_active_lookups(
 fn flag_skips_bases_or_ligs(flag: LookupFlag) -> bool {
     flag.contains(LookupFlag::IGNORE_BASE_GLYPHS) || flag.contains(LookupFlag::IGNORE_LIGATURES)
 }
+
+#[cfg(test)]
+mod tests;

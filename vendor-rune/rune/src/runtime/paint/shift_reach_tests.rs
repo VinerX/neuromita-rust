@@ -45,7 +45,7 @@ fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
         group_rect_moved: false, outer_fade_origin: crate::render::NO_CLIP, outer_paint_fade_origin: crate::render::NO_CLIP, fade_origin_changed: false,
         inh_base: 0, inh_full: 0, flags, contain: 0, contain_x_shifted: false,
         outer_snap_steady_x: 0.0, outer_snap_contain_x: 0.0, snap_layer: 0, edge_clipped: false,
-        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0, eff_opacity_base_xor: 0,
+        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0, eff_opacity_base_xor: 0, moving: MovingInhPlan::NONE,
     };
     let shifted = |q: Instance, flags: u16| { let mut q = q; layers::shift_instance_at_depth(&mut q, &plan(flags), &mut 0); q };
     let wrapped = Instance { border: [12.0, 34.0, 50.0, 60.0], params: [0.0, KIND_IMAGE, 1.0, 3.0], ..quad(KIND_IMAGE, 0.0, 1.0) };
@@ -61,6 +61,60 @@ fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
     let inner = Instance { clip: [0.0, 50.0, 400.0, 600.0], ..rect };
     assert_eq!(shifted(inner, INNER_CLIP).clip, [0.0, 26.0, 400.0, 600.0]);
     assert_eq!(shifted(inner, 0).clip, inner.clip);
+
+    // Hidden shape placeholder slots (`Shape::hidden` / `fixed_arity`) translate their origin
+    // while keeping their sentinel `[0.0; 4]` clip across inner clips, reclips, and inner layers.
+    let hidden = Instance {
+        rect: [100.0, 100.0, 0.0, 0.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: [0.0; 4],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let mut offset_outer = plan(INNER_CLIP);
+    offset_outer.old_outer_paint_clip = [0.0, 32.0, 400.0, 600.0];
+    offset_outer.outer_paint_clip = [0.0, 32.0, 400.0, 600.0];
+    let mut h_inner = hidden;
+    layers::shift_instance_at_depth(&mut h_inner, &offset_outer, &mut 0);
+    assert_eq!((h_inner.rect, h_inner.clip), ([100.0, 76.0, 0.0, 0.0], [0.0; 4]));
+
+    let mut reclip_plan = plan(INNER_CLIP);
+    reclip_plan.clip_changed = true;
+    reclip_plan.outer_paint_clip = [12.0, 16.0, 380.0, 580.0];
+    let mut h_reclip = hidden;
+    layers::shift_instance_at_depth(&mut h_reclip, &reclip_plan, &mut 0);
+    assert_eq!((h_reclip.rect, h_reclip.clip), ([100.0, 76.0, 0.0, 0.0], [0.0; 4]));
+
+    let mut h_layer = hidden;
+    let mut depth = 1u32;
+    layers::shift_instance_at_depth(&mut h_layer, &plan(0), &mut depth);
+    assert_eq!((h_layer.rect, h_layer.clip), ([100.0, 76.0, 0.0, 0.0], [0.0; 4]));
+
+    let mut subtree = [
+        hidden,
+        Instance::begin_layer([0.0, 40.0, 200.0, 200.0], [0.0, 32.0, 400.0, 600.0], Default::default()),
+        hidden,
+        Instance::end_layer(),
+    ];
+    layers::translate_subtree_instances(&mut subtree, [0.0, 32.0, 400.0, 600.0], true, 8.0, -16.0);
+    assert_eq!((subtree[0].rect, subtree[0].clip), ([108.0, 84.0, 0.0, 0.0], [0.0; 4]));
+    assert_eq!((subtree[2].rect, subtree[2].clip), ([108.0, 84.0, 0.0, 0.0], [0.0; 4]));
+
+    // Non-placeholder rects still shift their clips, and real mismatches are still caught.
+    let zero_size_real_clip = Instance { rect: [100.0, 100.0, 0.0, 0.0], clip: [0.0, 50.0, 400.0, 600.0], ..rect };
+    assert_eq!(shifted(zero_size_real_clip, INNER_CLIP).clip, [0.0, 26.0, 400.0, 600.0]);
+    let sized_zero_clip = Instance { clip: [0.0; 4], ..rect };
+    let mut sz = sized_zero_clip;
+    layers::shift_instance_at_depth(&mut sz, &offset_outer, &mut 0);
+    assert_eq!(sz.clip, [0.0, -24.0, 0.0, -24.0]);
+    #[cfg(debug_assertions)]
+    {
+        let fresh_hidden = Instance { rect: [100.0, 76.0, 0.0, 0.0], ..hidden };
+        assert!(layers::instances_match_shifted(&[fresh_hidden], &[hidden], &offset_outer));
+        let wrong_clip = Instance { clip: [0.0, -24.0, 0.0, -24.0], ..fresh_hidden };
+        assert!(!layers::instances_match_shifted(&[wrong_clip], &[hidden], &offset_outer));
+        let wrong_origin = Instance { rect: [100.0, 77.0, 0.0, 0.0], ..fresh_hidden };
+        assert!(!layers::instances_match_shifted(&[wrong_origin], &[hidden], &offset_outer));
+    }
 }
 
 #[test]

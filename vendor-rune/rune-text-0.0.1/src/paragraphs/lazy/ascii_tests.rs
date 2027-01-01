@@ -178,7 +178,7 @@ fn exhaustive_pair_matrix_and_negative_zero_match_zero_ulp() {
             fast_break: AsciiFastBreak::Ineligible,
             fixed_pitch: false,
             all_positive: false,
-            has_letter_spacing: base_ascii.has_letter_spacing,
+            has_letter_spacing: base_ascii.has_letter_spacing, ltr_substitutions_keep_advances: false, extents: base_ascii.extents, span_cells: Default::default(),
             empty: Rc::clone(&base_ascii.empty),
         };
         let cache = warm_pair_cache(PAIR_TABLE_MIN_BYTES);
@@ -697,7 +697,7 @@ fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
             fast_break: AsciiFastBreak::Ineligible,
             fixed_pitch: false,
             all_positive: true,
-            has_letter_spacing: false,
+            has_letter_spacing: false, ltr_substitutions_keep_advances: false, extents: base_rc.extents, span_cells: Default::default(),
             empty: Rc::clone(&base_rc.empty),
         };
         assert!(synth.one_line("a->b", Some(1_000.0), 500.0, true).is_none(), "unbounded !can_shape must fail closed even under floor shortcut");
@@ -841,7 +841,7 @@ fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects()
 
     // Missing shape table (neither shape_plan/kern/Guarded nor Unconditional) rejects deferral.
     let base = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
-    let no_table = AsciiLine {
+    let mut no_table = AsciiLine {
         advance: base.advance,
         widest: base.widest,
         height: base.height,
@@ -855,15 +855,18 @@ fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects()
         fast_break: AsciiFastBreak::Ineligible,
         fixed_pitch: false,
         all_positive: true,
-        has_letter_spacing: false,
+        has_letter_spacing: false, ltr_substitutions_keep_advances: false, extents: base.extents, span_cells: Default::default(),
         empty: Rc::clone(&base.empty),
     };
     assert!(no_table.one_line("hello", Some(1_000.0), 0.0, false).is_none());
     assert!(no_table.one_line("hello", Some(1_000.0), 500.0, true).is_none());
     assert!(no_table.one_line("hello", None, 0.0, false).is_none());
+    no_table.fixed_pitch = true;
+    assert!(no_table.one_line("hello", None, 0.0, false).is_some() && no_table.one_line("hello", Some(1_000.0), 0.0, false).is_some());
     let mono = ts.ascii_line_with(TextStyle::new(13.0, 400.0).mono(), scale, false, &[]).expect("mono ascii");
     assert!(mono.one_line("hello", Some(1_000.0), 0.0, false).is_some());
 }
+
 
 #[test]
 fn deferred_selection_geometry_is_invariant_across_cache_warming() {
@@ -983,8 +986,8 @@ fn sixty_third_wrapped_row_reuses_shaped_cache_on_second_visual_line() {
     let _ = take_fallback_shape_calls();
     let all_boxes = flow.range_boxes(0, doc.len(), false);
     assert_eq!(all_boxes.len(), 600);
-    // 63 non-partial deferred rows consume slots 64 -> 1; slot 1 stays reserved and row 63's
-    // second visual line must hit ShapedRowCache without spending an extra slot.
+    // 63 non-endpoint deferred rows consume slots 64 -> 1; row 63's second visual line hits
+    // ShapedRowCache without spending an extra slot, and the last row is already in EAGER_END.
     assert_eq!(take_fallback_shape_calls(), 63);
 
     // Compare row 63's two visual lines against an unbudgeted single-row selection (including

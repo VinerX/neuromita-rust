@@ -33,7 +33,9 @@ impl Running {
         rt.cancel_timer_frame();
         rt.refuse_file_dialog("the GPU device was lost");
         rt.refuse_share("the GPU device was lost");
+        rt.refuse_auth_session("the GPU device was lost");
         rt.refuse_user_presence();
+        rt.refuse_payment("the GPU device was lost");
         let _ = rt.pointer_lock_lost();
         input::cancel_ime(&self.input.handle);
         input::hide_menu(&self.input.handle);
@@ -88,6 +90,11 @@ impl Browser {
             CpuFallbackOutcome::UpdatedReason => {
                 let tier = r.draw.cpu_render_tier();
                 let tier_changed = r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
+                let scale_changed = window.or(self.window.as_ref()).is_some_and(|w| r.sync_surface_scale(w));
+                if scale_changed {
+                    r.frame_touch.mark_full();
+                    r.app.rt_mut().invalidate();
+                }
                 let (native_scale, paint_native) = {
                     let rt = r.app.rt();
                     (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
@@ -102,7 +109,7 @@ impl Browser {
                     r.frame_touch.mark_full();
                     r.note_covered_dirty();
                 }
-                if (upgrade || tier_changed || blocked) && let Some(w) = window {
+                if (upgrade || tier_changed || blocked || scale_changed) && let Some(w) = window.or(self.window.as_ref()) {
                     r.request_redraw(w);
                 }
                 return CpuCanvasFallback::UpdatedReason;
@@ -477,7 +484,7 @@ impl Browser {
                     gpu::GpuSideConfig {
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
-                            !r.shared.is_visible(),
+                            r.is_doc_hidden(),
                             r.suspended,
                             r.raf_wake.is_occluded(),
                         ),

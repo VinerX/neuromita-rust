@@ -398,8 +398,10 @@ impl CpuSurface {
             )
             .lcd(!transparent && rt.text.atlas.lcd)
             .srgb_blend(rt.srgb_blend())
+            .dither(rt.dither())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
+            .layer_render_effects(rt.layer_render_effects())
             .effect_backdrops(rt.effect_backdrops())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(page.has_compositor())
@@ -415,7 +417,7 @@ impl CpuSurface {
                 Err(why) if why.is_degradable() => {
                     if !self.logged_degraded {
                         self.logged_degraded = true;
-                        eprintln!(
+                        rune_core::eprintln_lossy!(
                             "rune: android CPU fallback degraded GPU-only feature ({})",
                             why.name()
                         );

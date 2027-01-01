@@ -52,6 +52,7 @@ pub(crate) struct PreparedImage<'p> {
     gamut: u8,
     wrap: u32,
     fill_finite: bool,
+    linear: bool,
     tables: &'static ([f32; 256], [f32; 256]),
     direct_1to1: Option<Direct1to1>,
     interior: Option<Solid>,
@@ -202,10 +203,21 @@ impl<'p> PreparedImage<'p> {
             gamut,
             wrap,
             fill_finite: i.fill.iter().all(|v| v.is_finite()),
+            linear: false,
             tables: srgb_tables(),
             direct_1to1,
             interior,
         })
+    }
+
+    /// Switches texel decoding to premultiplied linear light for `Bgra8UnormSrgb` targets.
+    #[inline]
+    pub(crate) fn with_linear(mut self, linear: bool) -> Self {
+        self.linear = linear;
+        if linear {
+            self.direct_1to1 = None;
+        }
+        self
     }
 
     #[inline]
@@ -277,6 +289,14 @@ impl<'p> PreparedImage<'p> {
         let Some(c) = row.get(at..at + 4) else {
             return [0.0; 4];
         };
+        if self.linear {
+            return crate::software_fx::blend::decode_image_texel_linear(
+                [c[0], c[1], c[2], c[3]],
+                self.premultiplied,
+                self.gamut,
+                &self.tables.0,
+            );
+        }
         decode_texel_bytes(
             [c[0], c[1], c[2], c[3]],
             self.premultiplied,
@@ -438,6 +458,82 @@ impl<'p> ImageRow<'p> {
         } else {
             scale4(c, prep.fill[3])
         }
+    }
+
+    /// Samples a contiguous interior span `x0..x0 + out.len()` into `out`, returning the count
+    /// of non-zero (`!= [0.0; 4]`) pixels written. Hoists mode/bounds checks for the common
+    /// clamped bilinear sRGB untinted path while keeping exact bit-for-bit parity with
+    /// [`Self::sample_interior`].
+    #[inline]
+    pub(crate) fn sample_interior_row(
+        &self,
+        prep: &PreparedImage<'p>,
+        x0: u32,
+        out: &mut [[f32; 4]],
+    ) -> u64 {
+        if prep.wrap <= 1
+            && !prep.nearest_at_centres
+            && !prep.linear
+            && prep.gamut == 0
+            && !prep.tinted
+            && !prep.invert
+            && prep.lo[0] >= 0
+            && (prep.hi[0] as u32) < prep.page_width
+            && let (Some(r0), Some(r1)) = (self.row0, self.row1)
+        {
+            let (r0, r1) = (r0.as_chunks::<4>().0, r1.as_chunks::<4>().0);
+            let end_px = (prep.hi[0] as usize).saturating_add(1);
+            if r0.len() >= end_px && r1.len() >= end_px {
+                let (rect_x, uv_w, rect_w) = (prep.rect[0], prep.uv[2], prep.rect[2]);
+                let (lo, hi) = (prep.lo[0], prep.hi[0]);
+                let (fy, alpha, pm, tables) = (self.fy, prep.fill[3], prep.premultiplied, prep.tables);
+                let mut non_zero = 0u64;
+                for (k, dst) in out.iter_mut().enumerate() {
+                    let px = (x0 + k as u32) as f32 + 0.5;
+                    let uv_x = (px - rect_x) * uv_w / rect_w;
+                    if !uv_x.is_finite() {
+                        *dst = [0.0; 4];
+                        continue;
+                    }
+                    let local_x = uv_x - 0.5;
+                    let base_x = local_x.floor();
+                    let fx = local_x - base_x;
+                    let bx = lo.saturating_add(base_x as i32);
+                    let tx0 = bx.clamp(lo, hi) as usize;
+                    let tx1 = bx.saturating_add(1).clamp(lo, hi) as usize;
+                    let (c00, c10, c01, c11) = (r0[tx0], r0[tx1], r1[tx0], r1[tx1]);
+                    let c = if (c00[3] & c10[3] & c01[3] & c11[3]) == 255 {
+                        let dec = |b: [u8; 4]| {
+                            [b[0] as f32 / 255.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, 1.0]
+                        };
+                        mix4(mix4(dec(c00), dec(c10), fx), mix4(dec(c01), dec(c11), fx), fy)
+                    } else {
+                        let top = mix4(
+                            decode_texel_bytes(c00, pm, 0, tables),
+                            decode_texel_bytes(c10, pm, 0, tables),
+                            fx,
+                        );
+                        let bottom = mix4(
+                            decode_texel_bytes(c01, pm, 0, tables),
+                            decode_texel_bytes(c11, pm, 0, tables),
+                            fx,
+                        );
+                        mix4(top, bottom, fy)
+                    };
+                    let c = if alpha == 1.0 { c } else { scale4(c, alpha) };
+                    non_zero += u64::from(c != [0.0; 4]);
+                    *dst = c;
+                }
+                return non_zero;
+            }
+        }
+        let mut non_zero = 0u64;
+        for (k, dst) in out.iter_mut().enumerate() {
+            let c = self.sample_interior(prep, (x0 + k as u32) as f32 + 0.5);
+            non_zero += u64::from(c != [0.0; 4]);
+            *dst = c;
+        }
+        non_zero
     }
 
     /// Samples an edge/corner pixel with exact `sd_rounded` coverage.

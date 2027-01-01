@@ -86,7 +86,24 @@ impl El {
                 if t.truncate || t.truncate_fade { TextSpec::ensure_unsealed_isolates(t); }
                 t.wrap = false;
                 t.set_wrap_anywhere(false);
+                if let Some(extra) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) && extra.wrap_trailing_spaces { extra.wrap_trailing_spaces = false; t.clear_shape(); }
             }
+        };
+        /// Sets the line-wrapping style for this element and its descendants
+        /// ([`TextWrap::Greedy`](crate::text::TextWrap::Greedy),
+        /// [`TextWrap::Pretty`](crate::text::TextWrap::Pretty), or
+        /// [`TextWrap::Balance`](crate::text::TextWrap::Balance)), matching CSS `text-wrap-style`.
+        ///
+        /// Overrides the process-wide [`crate::text::set_pretty_wrap`] default and any ancestor's
+        /// `text_wrap`. A descendant can override it again with `text_wrap` or opt out with
+        /// [`El::wrap_greedy`]. `Balance` applies to short paragraphs (up to
+        /// [`TextWrap::BALANCE_MAX_LINES`](crate::text::TextWrap::BALANCE_MAX_LINES) lines) and
+        /// falls back to greedy wrapping on longer ones.
+        [fn(e)] text_wrap / set_text_wrap(mode: crate::text::TextWrap) => {
+            if let Some(t) = &mut e.text {
+                t.set_text_wrap_mode(mode);
+            }
+            e.cold_mut().text_wrap = Some(mode);
         };
         /// One line, cut with "…" when wider than the element. Sets `flex-shrink: 1` and lowers an
         /// automatic `min-width` to `0` while preserving any explicit [`El::min_w`] and leaving
@@ -137,7 +154,7 @@ impl El {
         /// Break this text's lines greedily when the app wraps text prettily
         /// ([`crate::text::set_pretty_wrap`]): text that grows while it's read, such as a reply
         /// still streaming in, whose last lines would move as each word arrives.
-        [text(t)] wrap_greedy() => t.flags.set(crate::el::text_spec::TextFlags::GREEDY, true);
+        [text(t)] wrap_greedy() => t.set_text_wrap_mode(crate::text::TextWrap::Greedy);
         /// [`El::truncate`] keeping both ends: "…" replaces the middle, as AppKit's
         /// `NSLineBreakByTruncatingMiddle` does for paths and file names. Cuts fall between
         /// graphemes and refit when the element resizes; copying and the accessibility text keep
@@ -199,6 +216,40 @@ impl El {
             #[cfg(debug_assertions)]
             crate::tooling::perf_warn::text_wrap_ignored(
                 ".wrap_anywhere()",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// Wrap text at the element's width and move overflowing trailing spaces, tabs, and
+    /// ideographic spaces onto the next line instead of letting them hang past the right edge,
+    /// matching CSS `white-space: break-spaces`.
+    ///
+    /// Preserved spaces remain non-hanging (they count toward line width and alignment), and a
+    /// soft break opportunity exists after every preserved space, tab, or ideographic space so
+    /// runs of spaces wrap cleanly with or without [`El::wrap_anywhere`]. Default is off, keeping
+    /// trailing whitespace hanging with zero extra allocation. Ignored on [`El::single_line`]
+    /// inputs and cleared by [`El::nowrap`], [`El::single_line`], and single-line truncation.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`). In debug builds,
+    /// calling this on a non-text element logs a once-per-call-site warning on stderr (silenced
+    /// by `RUNE_PERF_WARN=0`).
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn wrap_trailing_spaces(mut self) -> Self {
+        if self.cold.input.as_ref().is_some_and(|i| i.single_line) {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+            if !t.cold.wrap_trailing_spaces {
+                t.cold.wrap_trailing_spaces = true;
+                t.clear_shape();
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_wrap_ignored(
+                ".wrap_trailing_spaces()",
                 std::panic::Location::caller(),
             );
         }
@@ -361,6 +412,7 @@ impl El {
             TextSpec::ensure_unsealed_isolates(t);
             t.wrap = false;
             t.set_wrap_anywhere(false);
+            if let Some(extra) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) && extra.wrap_trailing_spaces { extra.wrap_trailing_spaces = false; t.clear_shape(); }
             t.max_lines = 0;
             cut(t);
         }
@@ -450,6 +502,62 @@ impl El {
         self.with_static_elide(Elide::Head, clear_middle_truncate_cold)
     }
 
+    /// Sets the ellipsis string drawn when [`El::truncate`], [`El::truncate_head`],
+    /// [`El::truncate_middle`], [`El::elide_head`], [`El::elide_middle`], or [`El::max_lines`]
+    /// cuts overflowing text, measured with the text's own style (default `"…"`).
+    ///
+    /// Copying, selection, and accessibility keep the full authored string. When combined with
+    /// [`El::truncate_middle_with`] or [`El::elide_middle_with`], an explicit `El::ellipsis` takes
+    /// precedence. When combined with [`El::ellipsis_el`], this string is drawn immediately before
+    /// the element (by default `ellipsis_el` inserts no text ellipsis of its own). A
+    /// [`text_input`] ignores it.
+    pub fn ellipsis(mut self, marker: &str) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            t.cold.ellipsis = Some(Box::from(marker));
+        }
+        self
+    }
+
+    /// Places an inline element (such as a pressable, keyed `"… Show more"` button) in the
+    /// ellipsis slot when end truncation ([`El::truncate`] or [`El::max_lines`]) cuts overflowing
+    /// text.
+    ///
+    /// The cut moves back until the remaining text on the last visible line plus `child` fit
+    /// within the text's content width, and `child` is positioned immediately after the cut text
+    /// on that line with full painting, hit testing, keyboard focus, and accessibility. When
+    /// nothing is cut, `child` is hidden and takes no space or input. Copying, selection, and the
+    /// paragraph's accessible text keep the full authored string.
+    ///
+    /// By default no text ellipsis is inserted alongside `child`; call [`El::ellipsis`] as well to
+    /// draw a text marker (such as `"… "`) in the paragraph's own style right before `child`.
+    /// Calling `ellipsis_el` again replaces the previous element. Ignored on a [`text_input`] or
+    /// non-text element.
+    pub fn ellipsis_el(mut self, child: El) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let memo_len = self.memo_children().map_or(0, |m| m.children.len());
+        let has_memo = self.cold.has_memo();
+        let Some(t) = self.text.as_mut() else { return self };
+        if let Some(prev) = t.cold.ellipsis_el
+            && !has_memo
+            && (prev as usize) < self.children.len()
+        {
+            self.children[prev as usize] = child;
+            self.recompute_propagated_flags();
+        } else {
+            self.flags.propagate_from(child.flags);
+            self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+            let ord = memo_len + self.children.len();
+            self.children.push(child);
+            t.cold.ellipsis_el = Some(ord as u32);
+        }
+        self
+    }
+
     /// One line, clipped horizontally with a 1.5 em trailing fade only when it overflows. No
     /// ellipsis. Sets `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving
     /// any explicit [`El::min_w`] and leaving `min-height` untouched. A [`text_input`] ignores it.
@@ -495,6 +603,7 @@ impl El {
             if let Some(t) = &mut self.text {
                 t.wrap = false;
                 t.set_wrap_anywhere(false);
+                if let Some(extra) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) && extra.wrap_trailing_spaces { extra.wrap_trailing_spaces = false; t.clear_shape(); }
                 if !t.cold.line_widgets.is_empty() {
                     t.cold.line_widgets.clear();
                     t.clear_shape();

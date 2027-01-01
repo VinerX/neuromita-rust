@@ -270,6 +270,7 @@ impl Place {
     #[doc(hidden)] pub dirty: bool,
     #[doc(hidden)] pub count: usize,
     #[doc(hidden)] pub reused: bool,
+    #[doc(hidden)] pub contents: bool,
 }
 
 /// Active retained-sibling miss range tracked while flattening its direct children.
@@ -303,12 +304,16 @@ impl Place {
 #[doc(hidden)] pub struct ColdMeta {
     #[doc(hidden)] pub custom_role: Option<&'static str>,
     #[doc(hidden)] pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub memo: Option<(Rc<str>, u64)>,
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
+    #[doc(hidden)] pub private_input: bool,
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
+    #[doc(hidden)] pub calibrate_baseline: bool,
     #[doc(hidden)] pub mirror: bool,
     #[doc(hidden)] pub mirror_shadows: bool,
     #[doc(hidden)] pub pixel_aspect: Option<f32>,

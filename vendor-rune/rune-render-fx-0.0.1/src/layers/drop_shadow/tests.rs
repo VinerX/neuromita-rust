@@ -52,7 +52,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         motion_blur_reach: [0.0; 2],
         scroll_fade_blur: None,
         drop_shadow: None,
-        drop_shadow_reach: [0.0; 4],
+        drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         fade_stops: None,
         support: 0.0,
         cache: None,
@@ -63,7 +63,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 
@@ -159,15 +159,15 @@ fn uniform_slab_planner_rotates_in_flight_defers_empty_and_caps_buffer_size() {
 fn blur_and_composite_uniform_slots_are_distinct_across_multiple_shadows() {
     crate::install_fx_bootstrap();
     let mut blur_u = Vec::new();
-    let (d0, idx0) = push_blur_pass_uniforms(&mut blur_u, 2.0, 6.0, [76.0, 60.0], [76.0, 60.0], [1.0, 1.0], [0.0, 0.0, 64.0, 48.0], false);
+    let (d0, idx0) = push_blur_pass_uniforms(&mut blur_u, 2.0, 6.0, [76.0, 60.0], [76.0, 60.0], [1.0, 1.0], [0.0, 0.0, 64.0, 48.0], false, false);
     assert!(d0);
     assert_eq!(&idx0[..2], &[0, 1]);
 
-    let (d1, idx1) = push_blur_pass_uniforms(&mut blur_u, 12.0, 36.0, [136.0, 120.0], [34.0, 30.0], [4.0, 4.0], [0.0, 0.0, 64.0, 48.0], false);
+    let (d1, idx1) = push_blur_pass_uniforms(&mut blur_u, 12.0, 36.0, [136.0, 120.0], [34.0, 30.0], [4.0, 4.0], [0.0, 0.0, 64.0, 48.0], false, false);
     assert!(!d1);
     assert_eq!(idx1, [2, 3, 4]);
 
-    let (d2, idx2) = push_blur_pass_uniforms(&mut blur_u, 1.5, 5.0, [40.0, 40.0], [40.0, 40.0], [1.0, 1.0], [0.0, 0.0, 30.0, 30.0], true);
+    let (d2, idx2) = push_blur_pass_uniforms(&mut blur_u, 1.5, 5.0, [40.0, 40.0], [40.0, 40.0], [1.0, 1.0], [0.0, 0.0, 30.0, 30.0], true, false);
     assert!(d2);
     assert_eq!(&idx2[..2], &[5, 6]);
     assert_eq!(blur_u.len(), 7);
@@ -950,4 +950,25 @@ fn inline_cutout_upload_defers_shrink_while_in_flight() {
     assert_eq!((pipes.capacity(), pipes.shrink_pending()), (128, false));
     pipes.upload_with_shrink(&device, &staging, &big[..16], ctx, &mut commit, true);
     assert_eq!((pipes.capacity(), pipes.shrink_pending()), (32, false));
+}
+
+#[test]
+fn build_gaussian_uniforms_clamps_extreme_and_non_finite_sigma() {
+    let max_u = super::build_gaussian_uniforms(super::MAX_DROP_SHADOW_SIGMA);
+    let min_u = super::build_gaussian_uniforms(0.001);
+    for sigma in [f32::INFINITY, 1e30, f32::MAX] {
+        let u = super::build_gaussian_uniforms(sigma);
+        assert_eq!(u.config[3], max_u.config[3]);
+        assert_eq!(u.taps[0], max_u.taps[0]);
+    }
+    for sigma in [f32::NEG_INFINITY, f32::NAN, -5.0, 0.0] {
+        let u = super::build_gaussian_uniforms(sigma);
+        let count = u.config[3] as usize;
+        assert!((1..=super::BLUR_TAPS).contains(&count));
+        assert_eq!(u.config[3], min_u.config[3]);
+        assert_eq!(u.taps[0], min_u.taps[0]);
+        for tap in &u.taps[..count] {
+            assert!(tap[0].is_finite() && tap[1].is_finite());
+        }
+    }
 }

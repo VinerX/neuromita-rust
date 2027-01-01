@@ -106,6 +106,7 @@ impl window_requests::HostState {
         set_has_native_menubar(bool) => has_native_menubar;
         set_window_backdrop(crate::WindowBackdrop) => window_backdrop;
         set_window_backdrop_supported_mask(u8) => window_backdrop_supported;
+        set_native_view_under_supported(bool) => native_view_under_supported;
         set_backdrop_opaque_fallback(bool) => backdrop_opaque_fallback;
         set_system_accent(crate::SystemAccent) => system_accent;
         set_system_contrast(Option<crate::SystemContrast>) => system_contrast;
@@ -123,6 +124,7 @@ impl window_requests::HostState {
         set_differentiate_without_color(bool) => system_differentiate_without_color;
         set_invert_colors(bool) => system_invert_colors;
         set_large_content_viewer_enabled(bool) => large_content_viewer_enabled;
+        set_natural_scrolling(Option<bool>) => natural_scrolling;
     }
 
     host_settings! { @set_scroll
@@ -264,6 +266,7 @@ impl window_requests::HostState {
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }
+
 
     #[doc(hidden)] pub fn animate_keyboard_inset(
         &mut self,
@@ -412,6 +415,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn differentiate_without_color -> bool => system_differentiate_without_color;
         /// What [`Cx::invert_colors`] currently reports.
         #[doc(hidden)] pub fn invert_colors -> bool => system_invert_colors;
+        /// What [`Cx::natural_scrolling`] currently reports.
+        #[doc(hidden)] pub fn natural_scrolling -> Option<bool> => natural_scrolling;
         /// The last stored [`crate::WindowManagerState`].
         #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
         #[doc(hidden)] pub fn window_manager_state -> crate::WindowManagerState => wm_state;
@@ -537,6 +542,8 @@ impl RuntimeCore {
         pub fn set_system_reduced_transparency(reduced: bool);
         /// Returns whether the stored reduced-motion preference changed.
         pub fn set_system_reduced_motion(reduced: bool);
+        /// Sets what [`Cx::natural_scrolling`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_natural_scrolling(enabled: Option<bool>);
         /// Sets what [`Cx::bold_text`] reports; a change marks the view dirty and invalidates memos.
         pub fn set_bold_text(enabled: bool);
         /// Sets what [`Cx::button_shapes`] reports; a change marks the view dirty and invalidates memos.
@@ -653,6 +660,22 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.host.window_backdrop_supported)
+    }
+
+    /// Sets what [`Cx::native_view_under_supported`] reports; a change re-runs the view, its
+    /// memos, and forces a fresh paint so runtime-gated `El::native_view_under` draws update.
+    #[inline]
+    pub fn set_native_view_under_supported(&mut self, supported: bool) {
+        if self.host.set_native_view_under_supported(supported) {
+            self.commit.dirty = true;
+            crate::runtime::hooks::paint::set_keep_off_once(&mut self.paint);
+        }
+    }
+
+    /// Whether `El::native_view_under` is currently reported supported on this window.
+    #[inline]
+    #[doc(hidden)] pub fn native_view_under_supported(&self) -> bool {
+        self.host.native_view_under_supported
     }
 
     /// What [`Cx::renderer_kind`] reports; a change re-runs the view and its memos. The image

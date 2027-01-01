@@ -185,6 +185,14 @@ impl FrameHost for OverlayFrame<'_> {
 
     fn gate(&mut self) -> Gate { gate(self) }
 
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.prewarm { return None; }
+        let now = crate::time::now();
+        let period = self.core.surface.live().and_then(|l| l.pacing.as_ref()).map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, self.target, now))
+    }
+
     fn needs_reblend(&self) -> bool { needs_reblend(self) }
 
     fn reblend(&mut self) -> bool { reblend(self) }
@@ -734,6 +742,7 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<rune_gpu::SurfaceTexture> 
 
 #[inline]
 fn step_runtime(overlay: &mut OverlayFrame<'_>) -> StepInfo {
+    overlay.core.flush_placement(overlay.app);
     let now = crate::time::now();
     overlay.now = Some(now);
     #[cfg(not(target_os = "macos"))]

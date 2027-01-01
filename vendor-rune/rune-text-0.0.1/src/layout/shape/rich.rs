@@ -18,7 +18,7 @@ use crate::layout::shape_styles::SpanLetterSpacings;
 use crate::{BreakReason, HangingIndent, SpanStyle};
 
 use super::super::compose::{
-    ComposeScratch, InlineFeatures, Prop, SpanArena, push_inline_boxes, push_span_props,
+    ComposeScratch, InlineFeatures, Prop, ResolvedVariations, SpanArena, push_inline_boxes, push_span_props,
     resolve_default_features, resolve_family_stack, resolve_family_stack_split,
 };
 use super::super::*;
@@ -45,13 +45,7 @@ impl TrakSpacing {
 
 #[inline]
 fn same_span_style_attrs(a: &SpanStyle, b: &SpanStyle) -> bool {
-    a.span_family() == b.span_family()
-        && a.span_features() == b.span_features()
-        && a.span_baseline_offset().map(f32::to_bits) == b.span_baseline_offset().map(f32::to_bits)
-        && a.span_expand_line_height() == b.span_expand_line_height()
-        && a.span_line_height_mode() == b.span_line_height_mode()
-        && a.span_letter_spacing().map(f32::to_bits) == b.span_letter_spacing().map(f32::to_bits)
-        && a.span_lang() == b.span_lang()
+    a.same_attrs(b)
 }
 
 /// Borrows `styles` when empty, all-ineffective, or already sorted, disjoint, and non-coalescable,
@@ -180,6 +174,8 @@ pub(super) struct BuildTargets<'a> {
     pub(super) fonts: &'a Collection,
     pub(super) aliases: &'a FamilyAliases,
     pub(super) preferred_emoji: Option<&'a str>,
+    pub(super) family_size_adjust: &'a crate::fonts::family_size_adjust::FamilySizeAdjustMap,
+    pub(super) family_size_adjust_blobs: &'a mut rune_core::HashMap<(u64, u32), Option<f32>>,
 }
 
 pub(super) struct BuildBuffers<'a> {
@@ -244,11 +240,13 @@ pub(super) fn run_build_pass(
     };
     let mut default_span = SpanInput::plain(ctx.sans_ids.clone(), style.size * ctx.scale);
     default_span.weight = FontWeight::new(style.weight);
+    default_span.width = ctx.spec.font_width;
     default_span.font_style = if style.italic { FontStyle::Italic } else { FontStyle::Normal };
     default_span.line_height = default_lh;
     default_span.vertical_align = default_va;
     default_span.letter_spacing = ctx.base_spacing * ctx.scale;
-    default_span.word_spacing = if ctx.fit { -justify::BASE_EM * style.size * ctx.scale } else { 0.0 };
+    let base_ws = if ctx.fit { -justify::BASE_EM * style.size * ctx.scale } else { 0.0 };
+    default_span.word_spacing = if ctx.spec.word_spacing == 0.0 { base_ws } else { base_ws + ctx.spec.word_spacing * ctx.scale };
     default_span.locale = ctx.engine_lang;
     default_span.features = default_feats.as_slice();
     default_span.variations = ctx.default_vars;
@@ -300,7 +298,7 @@ pub(super) fn run_build_pass(
                     },
                 )
             }));
-        let shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
+        let mut shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
             ctx.text, ctx.sans, ctx.mono, ctx.mono_style, ctx.spec.spans,
             &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
             ctx.selected_emoji_sans, ctx.selected_emoji_mono,
@@ -310,12 +308,31 @@ pub(super) fn run_build_pass(
                 )
             },
         );
+        if !ctx.spec.font_synthesis.is_all()
+            && let Some(s) = std::sync::Arc::get_mut(&mut shaped)
+        {
+            for face in &mut s.faces {
+                ctx.spec.font_synthesis.apply(&mut face.synthesis);
+            }
+        }
         **final_certified_ascii = sys.engine_scratch.shaper.take_last_certified_ascii_table();
-        line_break::break_new(
+        if !sys.family_size_adjust.is_empty()
+            && apply_family_size_adjust(
+                &mut shaped,
+                sys.fonts,
+                sys.aliases,
+                sys.family_size_adjust,
+                sys.family_size_adjust_blobs,
+            )
+        {
+            sys.engine_scratch.shaper.clear_last_ascii_table();
+            **final_certified_ascii = None;
+        }
+        line_break::break_new_with_trailing(
             sys.engine_scratch, sys.target, shaped, ctx.spec.content, ctx.spec.blocks,
             ctx.spec.code_block, ctx.spec.text_indent, ctx.spec.hanging_indent,
             ctx.spec.line_layouts, ctx.indented, style.size, ctx.scale, ctx.max_width,
-            ctx.spec.wrap_anywhere, ctx.pretty, &ctx.scratch.no_wrap,
+            ctx.spec.wrap_anywhere, ctx.spec.wrap_trailing_spaces, ctx.pretty, &ctx.scratch.no_wrap,
             ctx.fit.then_some(-justify::BASE_EM * style.size * ctx.scale), ctx.align,
         );
     });
@@ -346,6 +363,18 @@ fn populate_span_arena(
         ctx.rel_ratio, mono_stack_idx, mono_feats_idx, ctx.base_axes, ctx.base_spacing,
         ctx.mono_style, corrected, ctx.scratch,
     );
+    for &(ref range, width) in &ctx.scratch.resolved_styles.widths {
+        arena.push(range.clone(), Prop::Width(width));
+    }
+    if ctx.flat_styles.iter().any(|s| !s.span_variations().is_empty()) {
+        for (range, vars) in crate::layout::shape_styles::resolve_span_style_variations(
+            ctx.text, ctx.spec.spans, ctx.flat_styles, style, ctx.base_axes,
+            &ctx.scratch.span_axes, ctx.default_vars,
+        ) {
+            let vi = arena.intern_variations(ResolvedVariations::Many(vars));
+            arena.push(range, Prop::Variations(vi));
+        }
+    }
     for ov in pass.family_overrides {
         let reenable = !ov.is_mono && style.tracking == 0.0 && corrected;
         let fi = arena.intern_features(InlineFeatures::from_slice_with_ligatures(&ov.features, reenable));
@@ -389,6 +418,7 @@ fn populate_span_arena(
     }
     for (range, v) in &ctx.span_ls.pushed { arena.push(range.clone(), Prop::LetterSpacing(*v * scale)); }
     for (range, v) in pass.exact { arena.push(range.clone(), Prop::LetterSpacing(*v * scale)); }
+    for (range, v) in &ctx.scratch.resolved_styles.word_spacings { arena.push(range.clone(), Prop::WordSpacing(*v * scale)); }
     for (range, v) in ctx.widen { arena.push(range.clone(), Prop::WordSpacing(*v * scale)); }
     let exact_map = if pass.bold.is_empty() || pass.exact.is_empty() {
         SpanMap::empty()
@@ -431,8 +461,61 @@ fn build_correction_pass(
         target, engine_scratch: &mut sys.engine_scratch,
         fonts: &sys.font_state.fonts, aliases: &sys.font_state.family_aliases,
         preferred_emoji: sys.font_state.preferred_emoji.as_deref(),
+        family_size_adjust: &sys.font_state.family_size_adjust,
+        family_size_adjust_blobs: &mut sys.font_state.family_size_adjust_blobs,
     };
     run_build_pass(ctx, &mut targets, bufs, None, pass);
+}
+
+/// Scales runs resolved to a family with a registered `size-adjust` multiplier (glyph draw size,
+/// offsets, and advances) while leaving `span_metrics` untouched so the line box keeps the run's
+/// own unadjusted metrics.
+#[cold]
+#[inline(never)]
+fn apply_family_size_adjust(
+    shaped: &mut Arc<crate::ShapedParagraph>,
+    fonts: &Collection,
+    aliases: &FamilyAliases,
+    map: &crate::fonts::family_size_adjust::FamilySizeAdjustMap,
+    cache: &mut rune_core::HashMap<(u64, u32), Option<f32>>,
+) -> bool {
+    let Some(para) = Arc::get_mut(shaped) else {
+        return false;
+    };
+    let mut changed = false;
+    for run in &mut para.runs {
+        if run.font_size <= 0.0 || crate::is_hidden_size(run.font_size) {
+            continue;
+        }
+        let face = &para.faces[run.face_id as usize];
+        let Some(factor) = crate::fonts::family_size_adjust::resolve_face_size_adjust(
+            map, aliases, fonts, &face.blob, face.index, face.family, cache,
+        ) else {
+            continue;
+        };
+        changed = true;
+        run.font_size *= factor;
+        for g in &mut para.glyphs[run.glyph_start as usize..run.glyph_end as usize] {
+            g.x *= factor;
+            g.y *= factor;
+            g.advance *= factor;
+        }
+        let mut run_adv = 0.0_f32;
+        for c in &mut para.clusters[run.cluster_start as usize..run.cluster_end as usize] {
+            c.advance *= factor;
+            run_adv += c.advance;
+        }
+        run.advance = run_adv;
+        if let Some(rare) = para.rare.as_deref_mut() {
+            let cr = run.cluster_start..run.cluster_end;
+            for (ci, adv) in &mut rare.ligature_advances {
+                if cr.contains(ci) {
+                    *adv *= factor;
+                }
+            }
+        }
+    }
+    changed
 }
 
 #[inline(never)]
@@ -452,6 +535,8 @@ fn merge_guarded_symbol_spacing(
         && ctx.spec.hanging_indent == HangingIndent::None
         && !ctx.fit
         && !ctx.pretty
+        && !ctx.spec.balance
+        && ctx.spec.text_box_trim == crate::TextBoxTrim::None
         && ctx.align == Alignment::Start
         && (ctx.max_width.is_none()
             || (!layout.is_rtl()
@@ -574,6 +659,7 @@ impl TextSystem {
             });
         }
         let bolds = corr.system
+            && ctx.spec.font_synthesis.weight
             && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
         let bold = if bolds {
             let wanted = |at: usize| corr.weight_map.get(at).unwrap_or(style.weight);

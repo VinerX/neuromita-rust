@@ -527,3 +527,399 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
     assert!(rt.core().kbd.swap_topo.is_empty());
     assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
 }
+
+#[test]
+fn focus_return_prefers_inner_container_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        outer: bool,
+        inner: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col()
+            .size(600.0, 400.0)
+            .child(btn("outer-trigger"))
+            .child(btn("inner-trigger"))
+            .child(
+                col()
+                    .key("list")
+                    .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+            );
+        if s.outer {
+            let mut outer = col()
+                .key("outer-pop")
+                .size(200.0, 200.0)
+                .focus_return("outer-trigger");
+            if s.inner {
+                outer = outer.child(
+                    col()
+                        .key("inner-pop")
+                        .size(120.0, 120.0)
+                        .focus_return("inner-trigger")
+                        .child(btn("inner-btn")),
+                );
+            }
+            root = root.child(outer);
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<S>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    let mut rt = Runtime::new(
+        S { rows: 20, ..S::default() },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| s.outer = true);
+    settle(&mut rt);
+    rt.update(|s, _| s.rows = 2);
+    settle(&mut rt);
+    rt.update(|s, tx| {
+        s.inner = true;
+        tx.focus("inner-btn", true);
+    });
+    settle(&mut rt);
+
+    let outer_slot = slot_of(&rt, "outer-pop");
+    let inner_slot = slot_of(&rt, "inner-pop");
+    assert!(inner_slot < outer_slot, "expected inner-pop ({inner_slot}) < outer-pop ({outer_slot})");
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-btn"));
+
+    rt.update(|s, _| {
+        s.outer = false;
+        s.inner = false;
+    });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-trigger"));
+}
+
+#[test]
+fn key_layer_and_default_button_prefer_later_sibling_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        first: bool,
+        second: bool,
+        layers: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(600.0, 400.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+        );
+        if s.first {
+            root = if s.layers {
+                root.child(el().key("first").size(80.0, 28.0).key_layer(|_: &mut S, _, _| false))
+            } else {
+                root.child(btn("first").default_button().on_press(|st: &mut S| st.log.push("first")))
+            };
+        }
+        if s.second {
+            root = if s.layers {
+                root.child(el().key("second").size(80.0, 28.0).key_layer(|_: &mut S, _, _| false))
+            } else {
+                root.child(btn("second").default_button().on_press(|st: &mut S| st.log.push("second")))
+            };
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<S>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    for layers in [true, false] {
+        let mut rt = Runtime::new(
+            S { rows: 20, layers, ..S::default() },
+            view,
+            (600.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        rt.update(|s, _| s.first = true);
+        settle(&mut rt);
+        rt.update(|s, _| s.rows = 2);
+        settle(&mut rt);
+        rt.update(|s, _| s.second = true);
+        settle(&mut rt);
+
+        let first = slot_of(&rt, "first");
+        let second = slot_of(&rt, "second");
+        assert!(second < first, "layers={layers}: expected second ({second}) < first ({first})");
+        if layers {
+            assert_eq!(rt.core().active_key_layer(), Some(second));
+        } else {
+            rt.key(crate::KeyEvent { key: crate::Key::Enter, mods: crate::Mods::default() });
+            settle(&mut rt);
+            assert_eq!(rt.state.log, ["second"]);
+        }
+    }
+}
+
+#[test]
+fn exempt_scoped_modal_walks_parent_slot_above_live_len() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        open: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(600.0, 400.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+        );
+        if s.open {
+            root = root.child(
+                col()
+                    .key("host")
+                    .size(300.0, 200.0)
+                    .child(
+                        el().key("scoped-m")
+                            .size(100.0, 100.0)
+                            .role("dialog")
+                            .label("Scoped")
+                            .modal_trap()
+                            .modal_scope("host"),
+                    )
+                    .child(btn("exempt-btn").modal_exempt(true)),
+            );
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<S>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    let mut rt = Runtime::new(
+        S { rows: 20, open: false },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    rt.update(|s, tx| {
+        s.rows = 2;
+        tx.focus("exempt-btn", true);
+    });
+    settle(&mut rt);
+
+    let host = slot_of(&rt, "host");
+    let live_len = rt.core().tree.live_len();
+    assert!(host >= live_len, "expected sparse host slot ({host}) >= live_len ({live_len})");
+    assert_eq!(focused_key(&rt).as_deref(), Some("exempt-btn"));
+    assert_eq!(rt.core().modal_tab_scope(), Some(slot_of(&rt, "scoped-m")));
+}
+
+#[test]
+fn focus_return_keeps_offscreen_virtual_row_focus_and_restores_on_close() {
+    struct S {
+        edit: crate::TextEdit,
+        editing: bool,
+        wrap_return: bool,
+        pane_open: bool,
+        show_pane: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(320.0, 200.0)
+            .child(btn("trigger"))
+            .child(btn("pane-trigger"));
+        if s.show_pane {
+            let mut pane = col().key("pane").size(320.0, 120.0).focus_return("pane-trigger");
+            if s.pane_open {
+                pane = pane.child(
+                    el().key("pane-open")
+                        .size(0.0, 0.0)
+                        .a11y_hidden()
+                        .focus_return("pane-trigger"),
+                );
+            }
+            let list = col()
+                .key("rows")
+                .w_full()
+                .growth(crate::GrowthSpec::default())
+                .virtual_rows(
+                    120,
+                    30.0,
+                    |_: &S, i| std::borrow::Cow::Owned(format!("r{i}")),
+                    |s: &S, i| match i {
+                        0 if s.editing => {
+                            let field = crate::text_input(&s.edit, crate::TextStyle::new(14.0, 400.0))
+                                .key("field")
+                                .label("field")
+                                .w_full()
+                                .h(30.0)
+                                .on_edit(|s: &mut S| &mut s.edit);
+                            if s.wrap_return {
+                                col().w_full().h(30.0).child(
+                                    col().key("wrap").w_full().h(30.0).focus_return("trigger").child(field),
+                                )
+                            } else {
+                                col().w_full().h(30.0).child(field.focus_return("trigger"))
+                            }
+                        }
+                        1 => col().w_full().h(30.0).child(btn("row-btn").focus_return("trigger")),
+                        _ => el().w_full().h(30.0),
+                    },
+                );
+            root = root.child(
+                pane.child(
+                    col()
+                        .key("viewport")
+                        .size(320.0, 100.0)
+                        .scroll(crate::ScrollSpec { stick_bottom: false })
+                        .child(list),
+                ),
+            );
+        }
+        root
+    }
+
+    let type_text = |rt: &mut Runtime<S>, ch: &str| {
+        rt.key(crate::KeyEvent { key: crate::Key::Text(ch.into()), mods: crate::Mods::default() });
+        rt.frame(0.0);
+    };
+
+    for wrap_return in [false, true] {
+        let mut rt = Runtime::new(
+            S {
+                edit: crate::TextEdit::new("a"),
+                editing: true,
+                wrap_return,
+                pane_open: true,
+                show_pane: true,
+            },
+            view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.edit.focused = true);
+        rt.frame(0.0);
+        type_text(&mut rt, "b");
+        assert_eq!(rt.state.edit.text, "ab", "wrap_return={wrap_return}");
+
+        // Scrolling row 0 out of the mounted window must not trigger focus_return.
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 2500.0));
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_none(), "wrap_return={wrap_return}: row 0 should be culled");
+        assert!(rt.core().focused_input().is_some(), "wrap_return={wrap_return}: field stays live offscreen");
+
+        type_text(&mut rt, "c");
+        assert_eq!(rt.state.edit.text, "abc", "wrap_return={wrap_return}: typing continues offscreen");
+
+        // Scrolling back and genuinely closing the field still returns focus to its trigger.
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 0.0));
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("field"), "wrap_return={wrap_return}");
+        rt.update(|s, _| {
+            s.editing = false;
+            s.edit.focused = false;
+        });
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("trigger"), "wrap_return={wrap_return}");
+    }
+
+    // Removing a still-mounted outer pane's zero-size sentinel or unmounting the outer pane still
+    // returns focus while the focused virtual-row field is offscreen.
+    for unmount_pane in [false, true] {
+        let mut rt = Runtime::new(
+            S {
+                edit: crate::TextEdit::new("a"),
+                editing: true,
+                wrap_return: false,
+                pane_open: true,
+                show_pane: true,
+            },
+            view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.edit.focused = true);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 2500.0));
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_none() && rt.core().focused_input().is_some());
+        rt.update(|s, _| {
+            if unmount_pane { s.show_pane = false; } else { s.pane_open = false; }
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("pane-trigger"),
+            "unmount_pane={unmount_pane}: outer focus_return still restores focus",
+        );
+    }
+
+    // A focused non-input control with focus_return in a culled virtual row also keeps focus.
+    let mut rt = Runtime::new(
+        S {
+            edit: crate::TextEdit::new(""),
+            editing: false,
+            wrap_return: false,
+            pane_open: true,
+            show_pane: true,
+        },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("row-btn", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-btn"));
+    rt.update(|_, tx| tx.scroll_to_instant("viewport", 0.0, 2500.0));
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) { break; }
+    }
+    assert!(rt.core().focused_index().is_none(), "row 1 should be culled");
+    assert_eq!(rt.core().focused_key().as_deref(), Some("row-btn"), "non-input control keeps focus offscreen");
+    rt.update(|_, tx| tx.scroll_to_instant("viewport", 0.0, 0.0));
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) { break; }
+    }
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-btn"));
+}

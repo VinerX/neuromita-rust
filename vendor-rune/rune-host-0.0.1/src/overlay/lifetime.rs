@@ -94,18 +94,25 @@ impl OverlayCore {
 
     #[doc(hidden)] pub fn show_fading(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, fade: Duration) {
         if self.poll_terminal_gpu_loss(app) { return; }
-        if self.presence.shown() { return; }
+        if self.presence.shown() {
+            #[cfg(target_os = "macos")]
+            if self.panel.as_ref().is_some_and(|panel| panel.rejoin_if_stranded()) {
+                self.refresh_macos_occlusion_after_order_in(app);
+            }
+            return;
+        }
         self.last_pointer = None;
         self.refresh_preferences_for_show(app.rt_mut());
+        let size = self.at.size;
         if !self.presence.fading() { self.fit_for_show_in(app, Some(event_loop)); }
         #[cfg(target_os = "windows")]
         if self.wayland_surface != crate::WaylandSurface::SessionLock && self.uses_cpu_layered(app) && self.show_cpu(app, event_loop, fade) { return; }
         // Shown again mid fade-out: the window is still up with current pixels, and its motion
         // carries on rather than settling.
         let fading = self.presence.fading();
-        let size = self.at.size;
         self.resolve_size(event_loop);
         let was_live = self.surface.live().is_some();
+        let was_parked = self.surface.parked().is_some();
         let was_pending = self.has_pending_layer();
         if !was_live && !was_pending {
             self.prepare(app, event_loop, true);
@@ -115,6 +122,7 @@ impl OverlayCore {
             if was_pending && size != self.at.size {
                 self.resize_pending_layer();
             }
+            self.pending_scale = None;
             self.resume_live(app);
             if !fading { self.settle_before_reveal(app.rt_mut()); }
             let effects = self.presence.step(presence::Event::Show, self.release);
@@ -131,14 +139,16 @@ impl OverlayCore {
         }
         if self.surface.live().is_none() { return; }
         self.resume_live(app);
-        if size != self.at.size { self.resized(app, event_loop); }
+        let prev_origin = self.origin;
+        if (was_live || was_parked) && size != self.at.size { self.resized(app, event_loop); }
         if self.surface.live().is_none() { return; }
         if !fading { self.settle_before_reveal(app.rt_mut()); }
         if let Some(Backing::Window(window)) = self.surface.live().map(|l| &l.backing) {
             let window = window.clone();
             if self.position_owner.is_managed() { self.place_window(app.rt_mut(), event_loop, &window); }
             else { self.sync_origin(app.rt_mut(), &window); }
-            if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, crate::window::backing_scale(&window)); }
+            let scale = self.take_show_scale(crate::window::backing_scale(&window), self.origin != prev_origin);
+            if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, scale); }
             if self.surface.live().is_none() { return; }
             #[cfg(target_os = "macos")]
             if self.restore_hidden_drawable_internal() {
@@ -165,6 +175,7 @@ impl OverlayCore {
                 surface.show();
             }
         }
+        self.pending_scale = None;
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -175,15 +186,18 @@ impl OverlayCore {
         self.backoff_step(crate::window::BackoffEvent::Revealed);
         // Shown onto sleeping displays or under another window, the panel stays occluded.
         #[cfg(target_os = "macos")]
-        {
-            self.occlusion_read = false;
-            // AppKit updates `occlusionState` some milliseconds after the order-in.
-            if self.panel.is_some() { self.prime.arm(); }
-            self.sync_occlusion(app);
-            if !self.presence.occluded() { self.ensure_pacing(); }
-        }
+        self.refresh_macos_occlusion_after_order_in(app);
         if !self.retained() || app.rt().has_pending_after_presented() { self.dirty = true; }
         self.idle &= !(app.rt().animating || app.compositor_animating());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_macos_occlusion_after_order_in(&mut self, app: &mut dyn OverlayApp) {
+        self.occlusion_read = false;
+        // AppKit updates `occlusionState` some milliseconds after the order-in.
+        if self.panel.is_some() { self.prime.arm(); }
+        self.sync_occlusion(app);
+        if !self.presence.occluded() { self.ensure_pacing(); }
     }
 
     /// Makes the overlay's native window and GPU surface: at startup for a prewarmed overlay
@@ -208,6 +222,10 @@ impl OverlayCore {
         if !surface && !parks { return; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.owned_display.is_none() {
+            self.owned_display = Some(event_loop.owned_display_handle());
+        }
         if wayland {
             match self.start_layer(event_loop, showing, app.rt()) {
                 super::layer_configure::StartLayer::Started => {
@@ -249,6 +267,7 @@ impl OverlayCore {
         match outcome {
             PrepareOutcome::Live(live) => {
                 self.surface.made(live);
+                self.sync_raw_handles();
                 // An earlier attempt's failure no longer holds.
                 crate::sync::lock_unpoisoned(&self.shared.failure).take();
                 // The surface was made before the panel was adopted and placed; its display's
@@ -318,6 +337,7 @@ impl OverlayCore {
         allow(dead_code)
     )]
     #[doc(hidden)] pub fn layer_closed(&mut self, app: &mut dyn OverlayApp, reason: Option<&str>) {
+        self.clear_raw_handles();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             if let Some(blur) = self.surface.live_mut().and_then(|l| l.wayland_backdrop.as_mut()) {
@@ -340,6 +360,7 @@ impl OverlayCore {
         allow(dead_code)
     )]
     #[doc(hidden)] pub fn layer_output_gone(&mut self, app: &mut dyn OverlayApp) {
+        self.clear_raw_handles();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(blur) = self.surface.live_mut().and_then(|l| l.wayland_backdrop.as_mut()) {
             blur.mark_closed();

@@ -446,7 +446,23 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
-        if self.arena_pointer_down(app, id, (x, y), time, true, None) { let _ = self.disarm_space_for_pointer(None); return; }
+        if self.front_is_text_menu() { self.dismiss_front_text_menu(); }
+        let starts_arena_press = !self.pointer.touch.state.is_active()
+            && !self.pointer.gesture_arena.has_touch_contact()
+            && !self.pointer.any_button_down() && !self.pointer.captured() && !self.pointer.autoscroll_active();
+        let q_before = self.frame.queue.len();
+        if self.arena_pointer_down(app, id, (x, y), time, true, None) {
+            if starts_arena_press {
+                if self.tree.has_any_press {
+                    let tail = self.frame.queue.split_off(q_before);
+                    let (px, py) = self.locked_point(x, y);
+                    self.queue_any_press(crate::PointerButton::Primary, px, py, true, None);
+                    for q in tail { self.frame.queue.push_queued(q); }
+                }
+                self.dismiss_help();
+            }
+            let _ = self.disarm_space_for_pointer(None); return;
+        }
         if self.pointer.touch.state.is_active() {
             let _ = self.disarm_space_for_pointer(None);
             let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
@@ -475,26 +491,23 @@ impl RuntimeCore {
             || self.modal_blocking_point(x, y).is_some()
             || match (target, start.caught) {
                 (None, _) => self.host.titlebar.in_native_band(y),
-                (Some(ti), Some(caught)) => self.touch_target_bypasses_catch(ti, caught.id),
+                (Some(ti), Some(caught)) => self.touch_target_bypasses_catch(ti, caught.id, caught.horizontal),
                 (Some(_), None) => false,
             };
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
             // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
-            // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
+            // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold,
+            // while still notifying passive `on_any_press` observers and dismissing open tooltips.
+            self.kbd.access_keys.disarm_alt_tap();
             self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
+            self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
+            let (px, py) = self.locked_point(x, y);
+            self.queue_any_press(crate::PointerButton::Primary, px, py, true, None);
+            self.dismiss_help(); self.pointer.press_hover_delays();
             let caught_vel = self.caught_finger_velocity(caught);
-            (
-                Mode::Caught {
-                    scroll,
-                    edge,
-                    caught_id: caught.id,
-                    caught_horizontal: caught.horizontal,
-                    caught_vel,
-                },
-                false,
-            )
+            (Mode::Caught { scroll, edge, caught_id: caught.id, caught_horizontal: caught.horizontal, caught_vel }, false)
         } else {
             let tap_focus = self.press_down(app, x, y, true);
             if self.host.titlebar.resize.is_some() {
@@ -556,14 +569,15 @@ impl RuntimeCore {
                 rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                     let across = horizontal_bias.then(|| rt.touch_scroll_at_axis(origin.0, origin.1, true)).flatten();
                     let same_axis_scroll = if horizontal_bias { across } else { scroll };
-                    let (press_drags, drag_axis) = (rt.press_drags(), rt.effective_touch_drag_axis(horizontal_bias, same_axis_scroll));
+                    let delta = (x - origin.0, y - origin.1);
+                    let (press_drags, drag_axis) = (rt.press_drags(), rt.effective_touch_drag_axis(horizontal_bias, same_axis_scroll, delta));
                     let claim = match caught_axis {
                         Some(caught_h) => (horizontal_bias != caught_h)
-                            .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
+                            .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll, delta))
                             .flatten(),
                         None => {
                             let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
-                            can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten()
+                            can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll, delta)).flatten()
                         }
                     };
                     SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }
@@ -685,14 +699,14 @@ impl RuntimeCore {
 
     /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
     /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
-    pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
+    pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize, horizontal: bool) -> bool {
         focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
                 let n = self.tree.node(p);
                 let h = &*n.handlers;
                 let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
-                let has_drag = !self.drags_out(n) && h.on_drag.is_some();
+                let has_drag = !self.drags_out(n) && h.on_drag.is_some() && (h.touch_at_once || h.touch_drag_axis.is_none_or(|axis| axis == horizontal));
                 has_drag || (h.touch_at_once && has_payload)
             })
     }
@@ -734,7 +748,10 @@ impl RuntimeCore {
         self.move_pointer(app, x, y, false, false);
         if self.pointer.press.held().is_some_and(|h| !h.inside() || h.modified_press.is_some()) { return; }
         let target = self.primary_target(x, y);
-        if target.and_then(|t| self.textbox_input(t)).is_none() { self.edit.clear_input_click(); }
+        if target.and_then(|t| self.textbox_input(t)).is_none() {
+            self.edit.clear_input_click();
+            self.queue_press_finish_ime();
+        }
         self.press_selection(target, x, y);
         if target.is_some_and(|t| {
             let h = &self.tree.node(t).handlers;
@@ -754,6 +771,7 @@ impl RuntimeCore {
         }
         let on_link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging()).is_some();
         self.apply_press_focus(ti, x, y, on_link);
+        if !on_link { self.note_app_ime_tap(ti); }
     }
 
     /// Whether the held press suppresses touch long-press recognition: `El::touch_drags_at_once`

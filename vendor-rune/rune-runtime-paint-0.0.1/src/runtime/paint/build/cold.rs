@@ -121,7 +121,8 @@ use super::*;
         (Option<Color>, f32),
     ),
     o: f32,
-    (rect, clip): ([f32; 4], [f32; 4]),
+    (rect, clip, hit_clip): ([f32; 4], [f32; 4], [f32; 4]),
+    (cutouts, k_px, in_cache): (&[[f32; 4]], f32, bool),
 ) -> ((Color, f32), Option<f32>, Option<f32>) {
     if cand.native_hole.is_some() {
         return ((Color::TRANSPARENT, 0.0), None, None);
@@ -142,13 +143,37 @@ use super::*;
             // Wayland's blur region while opacity stays at or above the threshold.
             wayland_blur_hole = Some(hole_r);
             if material_opacity >= crate::system_material::WAYLAND_BLUR_MIN_OPACITY {
+                let mut blur_cutouts = Vec::new();
+                if !cutouts.is_empty() && k_px.is_finite() && k_px > 0.0 {
+                    for &c in cutouts {
+                        let outer = c[3].max(c[2]) * k_px;
+                        let cx = rect[0] + c[0] * k_px;
+                        let cy = rect[1] + c[1] * k_px;
+                        if cx.is_finite() && cy.is_finite() && outer.is_finite() && outer > 0.0 {
+                            blur_cutouts.push([cx, cy, outer]);
+                        }
+                    }
+                }
+                // `open_cutout_layers_cold` moves the ancestor clip onto the cutout layer marker
+                // and resets `clip` to `NO_CLIP`, so intersect `hit_clip` outside `El::cache()`.
+                let blur_clip = if !cutouts.is_empty() && !in_cache {
+                    [
+                        clip[0].max(hit_clip[0]),
+                        clip[1].max(hit_clip[1]),
+                        clip[2].min(hit_clip[2]),
+                        clip[3].min(hit_clip[3]),
+                    ]
+                } else {
+                    clip
+                };
                 paint
                     .wayland_material_blurs
                     .push(crate::system_material::WaylandMaterialBlur {
                         rect,
                         radius,
-                        clip,
+                        clip: blur_clip,
                         opacity: material_opacity,
+                        cutouts: blur_cutouts,
                     });
             }
         }
@@ -348,24 +373,30 @@ impl PaintBuildColdCoreExt for RuntimeCore {
             let snap_px = |pt: f32| grid(pt, s) * s;
             [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
         };
+        let (vr_win, mut off_pt) = (vr, [0.0f64; 2]);
         if self.paint.spatial.has_open() {
             let (cur_sid, vp_sid) = (self.paint.spatial.cur_sid_of(node_idx), self.paint.spatial.cur_sid_of(v));
             if cur_sid != vp_sid
-                && self.paint.spatial.entries.get(usize::from(cur_sid)).is_some_and(|e| e.is_scroll() && e.node_idx == v && e.parent == vp_sid)
+                && let Some(e) = self.paint.spatial.entries.get(usize::from(cur_sid))
+                && e.is_scroll() && e.node_idx == v && e.parent == vp_sid
                 && let (Some(cn), Some(pn)) = (self.paint.spatial.nodes.get(usize::from(cur_sid)), self.paint.spatial.nodes.get(usize::from(vp_sid)))
             {
                 let (rx, ry) = (cn.offset[0] - pn.offset[0], cn.offset[1] - pn.offset[1]);
-                if rx.is_finite() && ry.is_finite() { vr = [vr[0] - rx, vr[1] - ry, vr[2] - rx, vr[3] - ry]; }
+                if rx.is_finite() && ry.is_finite() { vr = [vr[0] - rx, vr[1] - ry, vr[2] - rx, vr[3] - ry]; off_pt = e.offset_pt; }
             }
         }
+        // `pixel_snap::round` breaks .5 ties toward +inf, so snapping a half-pixel rest edge and
+        // half-pixel scroll shift separately can push a flush leading edge 1 px inside `vr`.
+        let exact = (!snap_disabled && !self.paint.is_snapshot())
+            .then(|| self.paint.drawn.get(node_idx).copied()).flatten().filter(|d| d[2] > 0.0 || d[3] > 0.0);
         let axes = self.tree.node(v).scroll_axes;
-        if axes.x() {
-            mask[0] = mask[0].max(vr[0]);
-            mask[2] = mask[2].min(vr[2]);
-        }
-        if axes.y() {
-            mask[1] = mask[1].max(vr[1]);
-            mask[3] = mask[3].min(vr[3]);
+        for (k, on) in [(0, axes.x()), (1, axes.y())] {
+            if !on { continue; }
+            if let Some(d) = exact && mask[k] > vr[k] && mask[k] - vr[k] <= 1.0 && grid((f64::from(d[k]) + off_pt[k]) as f32, s) * s <= vr_win[k] + 1e-3 {
+                mask[k] = vr[k];
+            }
+            mask[k] = mask[k].max(vr[k]);
+            mask[k + 2] = mask[k + 2].min(vr[k + 2]);
         }
         mask
     }
@@ -540,9 +571,10 @@ pub(super) fn try_spatial_pure_scroll_frame(rt: &mut RuntimeCore, s: f32) -> Opt
     let prev_hit = rt.tree.hit_geom_gen;
     let track_link = !rt.paint.is_snapshot() && rt.pointer.pos.is_some();
     let prev_link = track_link.then(|| rt.hovered_link()).flatten();
+    let prev_span_hover = track_link.then(|| rt.hovered_span_hover()).flatten();
     rt.try_spatial_pure_scroll(s).then(|| {
         let mut changed = rt.finish_spatial_pure_scroll_interaction(rt.tree.hit_geom_gen != prev_hit);
-        if track_link && rt.hovered_link() != prev_link {
+        if track_link && (rt.hovered_link() != prev_link || rt.hovered_span_hover() != prev_span_hover) {
             rt.paint.spatial.pure_scroll_stamp = None;
             rt.paint.repaint_pending = true;
             rt.paint.fast.or_insert().last_build_interaction = true;
@@ -647,17 +679,18 @@ pub(super) fn try_self_origin_contain_cold(rt: &RuntimeCore, i: usize, (s, anima
 }
 
 #[cold] #[inline(never)]
-pub(super) fn open_snap_layer_cold(pixel_snap: &mut paint_state::PixelSnapSlot, id: NodeId, pose_args: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], eff_shift: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
-    pixel_snap.or_insert().layer_with_shift(id, pose_args, rigid, eff_shift, shift_int_y, cached)
+pub(super) fn open_snap_layer_cold(pixel_snap: &mut paint_state::PixelSnapSlot, id: NodeId, pose_args: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], eff_shift: [f32; 2], shift_int_y: i64, instant: bool) -> u32 {
+    pixel_snap.or_insert().layer_with_shift(id, pose_args, rigid, eff_shift, shift_int_y, instant)
 }
 
 #[cold] #[inline(never)]
 pub(super) fn resolve_own_turn_cold(n: &Node, p: &rune_motion::Presented, (flight_dest, gpu_presence_k, rx, ry, press_xy): (Option<crate::runtime::motion::tracks::FlightDest>, Option<f32>, f32, f32, Option<[f32; 2]>), (rect_pt, centre_to, pivot_y_px, sc, s): ([f32; 4], [f32; 2], Option<f32>, f32, f32)) -> Option<crate::render::LayerTransform> {
     let mut turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
     if flight_dest.is_none() && let Some(py) = pivot_y_px { turn_pivot[1] = py; }
+    let size_px = [((rect_pt[2] - rect_pt[0]) * s).max(0.0), ((rect_pt[3] - rect_pt[1]) * s).max(0.0)];
     match gpu_presence_k {
         Some(k) => resolve_presence_scale_turn(k, turn_pivot),
-        None => resolve_own_turn(p.transform.rotate, rx, ry, &n.vis, press_xy, turn_pivot, sc * s),
+        None => resolve_own_turn(p.transform.rotate, rx, ry, &n.vis, press_xy, turn_pivot, size_px, sc * s),
     }
 }
 

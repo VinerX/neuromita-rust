@@ -31,11 +31,13 @@ use super::*;
     #[doc(hidden)] pub eff_brightness: f32,
     #[doc(hidden)] pub eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
     #[doc(hidden)] pub smart_invert_exempt: bool,
+    #[doc(hidden)] pub eff_font_smoothing: Option<crate::text::FontSmoothing>,
     #[doc(hidden)] pub cover_offset: [f32; 2],
     #[doc(hidden)] pub pressed: f32,
     #[doc(hidden)] pub press_to: Option<Color>,
     #[doc(hidden)] pub group_rect: [f32; 4],
     #[doc(hidden)] pub group_hidden: bool,
+    #[doc(hidden)] pub target_opacity_hidden: bool,
     #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub scale_motion: ScaleMotion,
     #[doc(hidden)] pub held_moving: bool,
@@ -393,23 +395,31 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 layers,
             );
             if loop_drawn {
-                let root_inh = self.root_inh();
-                self.paint.note_slide(
-                    &self.tree,
-                    self.tree.geom(&self.commit.layout),
-                    &self.motion,
-                    &self.scene,
-                    self.instances.len(),
-                    s,
-                    self.viewport,
-                    self.reduced_motion,
-                    root_inh,
-                    i,
-                    outer,
-                    rect_pt,
-                    rs,
-                    (if unscaled { 1.0 } else { sc }, sc),
-                );
+                // Skip counter-slide recording when either half has ended: `build` omits ended
+                // tracks from `drawn_loops`, so recording a 2-loop slide would exceed it.
+                let ended = |j: usize| {
+                    let id = self.tree.node(j).id;
+                    self.motion.loop_track(id).is_some_and(|tr| tr.has_ended(self.scene.store().node_time(id)))
+                };
+                if !ended(i) && !crate::runtime::paint::helpers::tree_sole_child(&self.tree, i).is_some_and(ended) {
+                    let root_inh = self.root_inh();
+                    self.paint.note_slide(
+                        &self.tree,
+                        self.tree.geom(&self.commit.layout),
+                        &self.motion,
+                        &self.scene,
+                        self.instances.len(),
+                        s,
+                        self.viewport,
+                        self.reduced_motion,
+                        root_inh,
+                        i,
+                        outer,
+                        rect_pt,
+                        rs,
+                        (if unscaled { 1.0 } else { sc }, sc),
+                    );
+                }
             }
         } else if n.collapsing() {
             *clip = intersect(r, *clip);
@@ -536,7 +546,24 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 next_rigid[0] -= st.drawn_x;
             }
         }
-        self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
+        let parent_sid = self.paint.spatial.cur_sid();
+        let is_scroll_node = {
+            let n = self.tree.node(i);
+            n.scroll.is_some() || n.scroll_axes.x()
+        };
+        if parent_sid != 0
+            && is_scroll_node
+            && !pc_orig.in_scroll
+            && let Some(anc) =
+                scroll_pose::spatial_ancestor_scroll_rigid(&self.paint.spatial.entries, parent_sid)
+        {
+            let (mut step_pc, mut step_cold, mut step_rigid) = (pc_orig, next_cold, *next_rigid);
+            scroll_pose::apply_spatial_ancestor_rigid(&mut step_pc, &mut step_cold, &mut step_rigid, anc);
+            self.step_node_rigid_glide(i, &step_pc, &mut step_cold, step_rigid, scroll_y, s);
+            (next_cold.rigid_corr, next_cold.rigid_gliding) = (step_cold.rigid_corr, step_cold.rigid_gliding);
+        } else {
+            self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
+        }
         if open_cache && sc > 1e-4 {
             *dx += (r_exact[0] / s - rect_pt[0]) / sc;
             let off_y = (r_exact[1] / s - rect_pt[1]) / sc;
@@ -626,11 +653,13 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         next_cold.brightness = a.eff_brightness;
         next_cold.color_matrix = a.eff_color_matrix;
         next_cold.smart_invert_exempt = a.smart_invert_exempt;
+        next_cold.font_smoothing = a.eff_font_smoothing;
         next_cold.cover = a.cover_offset;
         next_cold.pressed = a.pressed;
         next_cold.press_to = a.press_to;
         next_cold.group_rect = a.group_rect;
         next_cold.group_hidden = a.group_hidden;
+        next_cold.target_opacity_hidden = a.target_opacity_hidden;
         if a.scale_motion == ScaleMotion::Still {
             next_cold.still = (a.scale, a.anchor, a.anchor_to);
         }

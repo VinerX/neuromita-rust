@@ -57,6 +57,10 @@ web-color-icons = [
     "web-browser",
     "rune-svg/svg",
 ]
+web-platform-text = [
+    "web-browser",
+    "rune-text-fonts/web-platform-text",
+]
 
 [lib]
 name = "rune_text_raster"
@@ -141,6 +145,8 @@ path = '..\rune-win32'
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.191"
+features = ["std"]
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -181,4 +187,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

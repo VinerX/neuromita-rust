@@ -258,6 +258,7 @@ impl ActivationTokens {
     pub follow_pointer: Option<bool>,
     pub placement: Option<Option<crate::OverlayPlacement>>,
     pub pointer_edge: Option<crate::PointerEdgePolicy>,
+    pub pointer_insets: Option<[f32; 4]>,
     pub display: Option<crate::DisplayTarget>,
     /// `request_keys` or `release_keys`: the latest wins.
     pub keys: Option<KeyRequest>,
@@ -291,6 +292,10 @@ impl ActivationTokens {
     /// The `setup` waker fired.
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub woken: bool,
+    /// A poll-only wake fired (for example, a child popup event on a layer-shell overlay); runs
+    /// `poll` without invalidating or redrawing the overlay unless `poll` changes visible state.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub poll: bool,
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -298,7 +303,7 @@ impl ActivationTokens {
 impl Requests {
     #[doc(hidden)] pub fn has_pending(&self) -> bool {
         self.input.is_some() || self.follow_pointer.is_some() || self.placement.is_some()
-            || self.pointer_edge.is_some() || self.display.is_some() || self.keys.is_some()
+            || self.pointer_edge.is_some() || self.pointer_insets.is_some() || self.display.is_some() || self.keys.is_some()
             || self.refollow
             || self.visibility.is_some() || self.edge.is_some() || self.margin.is_some()
             || self.align.is_some() || self.size.is_some() || self.fit_size.is_some()
@@ -308,7 +313,7 @@ impl Requests {
             || self.suspend_during_file_dialog.is_some()
             || self.outside.is_some() || self.wayland_layer.is_some()
             || self.exclusive_zone.is_some() || self.span_edge.is_some()
-            || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken
+            || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken || self.poll
     }
 }
 

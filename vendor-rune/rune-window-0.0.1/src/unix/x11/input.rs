@@ -77,6 +77,16 @@ pub(crate) const fn ignores_xinput2_focus(mode: NotifyMode, detail: NotifyDetail
     ) || matches!(detail, NotifyDetail::POINTER)
 }
 
+/// Filters spurious core X11 `FocusIn`/`FocusOut` notifications caused by grabs or pointer
+/// crossings while preserving `Normal` and `WhileGrabbed` transitions.
+pub(crate) const fn ignores_core_focus(
+    mode: xproto::NotifyMode,
+    detail: xproto::NotifyDetail,
+) -> bool {
+    matches!(mode, xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB)
+        || matches!(detail, xproto::NotifyDetail::POINTER)
+}
+
 /// Converts an XI2 `Fp1616` fixed-point value to `f64`.
 #[inline]
 pub(crate) fn fp1616_to_f64(v: i32) -> f64 {
@@ -118,6 +128,18 @@ pub(crate) struct ValuatorInfo {
     pub(crate) last_value: Option<f64>,
 }
 
+/// Returns `true` when an XI2 `DeviceChanged` event reports an actual capability change rather than
+/// a master pointer/keyboard switching between existing slave devices (`XISlaveSwitch`).
+///
+/// Scroll valuators are keyed by slave `sourceid`, and `XI_Hierarchy` refreshes the map when slaves
+/// are added, removed, enabled, or disabled. Refreshing on `XISlaveSwitch` would drop or race the
+/// incoming slave's scroll baseline against the `XI_Motion` event queued right behind it (for
+/// example on XWayland when moving the pointer and then turning the mouse wheel).
+#[inline]
+pub(crate) const fn should_refresh_on_device_changed(ev: &xinput::DeviceChangedEvent) -> bool {
+    ev.reason.0 != xinput::ChangeReason::SLAVE_SWITCH.0
+}
+
 /// Per-device XI2 scroll valuator map keyed by `(source_device_id, valuator_number)` and
 /// classified physical scroll-device source per slave device ID.
 #[derive(Debug, Default)]
@@ -127,8 +149,9 @@ pub(crate) struct DeviceValuators {
 }
 
 impl DeviceValuators {
-    /// Queries XI2 device classes to discover horizontal/vertical scroll valuators and classify
-    /// each scrolling slave pointer as a wheel, touchpad, or unknown source.
+    /// Queries XI2 device classes to discover horizontal/vertical scroll valuators (seeded with
+    /// each axis's current `XIValuatorClass` position) and classify each scrolling slave pointer as
+    /// a wheel, touchpad, or unknown source.
     pub(crate) fn refresh(&mut self, xconn: &XConnection) {
         self.scroll.clear();
         self.sources.clear();
@@ -142,34 +165,7 @@ impl DeviceValuators {
         let Ok(reply) = cookie.reply() else {
             return;
         };
-        let mut candidates = Vec::new();
-        for info in reply.infos {
-            let mut has_scroll = false;
-            let mut has_touch_class = false;
-            for class in info.classes {
-                if class.type_ == XI_TOUCH_CLASS {
-                    has_touch_class = true;
-                }
-                if let Some(scroll) = class.data.as_scroll() {
-                    let axis = match scroll.scroll_type {
-                        xinput::ScrollType::HORIZONTAL => ScrollAxis::Horizontal,
-                        xinput::ScrollType::VERTICAL => ScrollAxis::Vertical,
-                        _ => continue,
-                    };
-                    let inc = fp3232_to_f64(scroll.increment);
-                    if inc.is_finite() && inc != 0.0 {
-                        has_scroll = true;
-                        self.scroll.insert(
-                            (info.deviceid, scroll.number),
-                            ValuatorInfo { axis, increment: inc, last_value: None },
-                        );
-                    }
-                }
-            }
-            if has_scroll && matches!(info.type_, XI_SLAVE_POINTER | XI_FLOATING_SLAVE) {
-                candidates.push((info.deviceid, has_touch_class));
-            }
-        }
+        let candidates = self.apply_device_infos(&reply.infos);
         if candidates.is_empty() {
             return;
         }
@@ -199,13 +195,202 @@ impl DeviceValuators {
         self.sources.get(&sourceid).copied().unwrap_or(MouseScrollSource::Unknown)
     }
 
-    pub(crate) fn reset_device(&mut self, device_id: u16) {
-        for ((dev, _), val) in &mut self.scroll {
-            if *dev == device_id {
-                val.last_value = None;
+    /// Replaces tracked scroll valuators from `XIQueryDevice` infos, seeding each axis's
+    /// `last_value` from its matching `XIValuatorClass` regardless of class order, and returns
+    /// `(deviceid, has_touch_class)` for scrolling slave/floating pointers that need source
+    /// classification.
+    pub(crate) fn apply_device_infos(&mut self, infos: &[xinput::XIDeviceInfo]) -> Vec<(u16, bool)> {
+        self.scroll.clear();
+        let mut candidates = Vec::new();
+        for info in infos {
+            let mut has_scroll = false;
+            let mut has_touch_class = false;
+            for class in &info.classes {
+                if class.type_ == XI_TOUCH_CLASS {
+                    has_touch_class = true;
+                }
+                if let Some(scroll) = class.data.as_scroll() {
+                    let axis = match scroll.scroll_type {
+                        xinput::ScrollType::HORIZONTAL => ScrollAxis::Horizontal,
+                        xinput::ScrollType::VERTICAL => ScrollAxis::Vertical,
+                        _ => continue,
+                    };
+                    let inc = fp3232_to_f64(scroll.increment);
+                    if inc.is_finite() && inc != 0.0 {
+                        has_scroll = true;
+                        self.scroll.insert(
+                            (info.deviceid, scroll.number),
+                            ValuatorInfo { axis, increment: inc, last_value: None },
+                        );
+                    }
+                }
+            }
+            if has_scroll {
+                for class in &info.classes {
+                    if let Some(val) = class.data.as_valuator()
+                        && let Some(entry) = self.scroll.get_mut(&(info.deviceid, val.number))
+                    {
+                        entry.last_value = Some(fp3232_to_f64(val.value));
+                    }
+                }
+                if matches!(info.type_, XI_SLAVE_POINTER | XI_FLOATING_SLAVE) {
+                    candidates.push((info.deviceid, has_touch_class));
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Re-seeds `last_value` for all tracked scroll valuators from the server's current
+    /// `XIValuatorClass` positions (for example on `XI_Enter`).
+    ///
+    /// Syncs every tracked slave rather than only `XI_Enter.sourceid` because servers such as
+    /// XWayland can deliver pointer motion and wheel scrolling from separate slave devices. Any
+    /// valuator missing from the reply (or all of them when the query fails) is cleared to `None`
+    /// so scrolling outside the window never causes a spurious jump.
+    pub(crate) fn sync_baselines(&mut self, xconn: &XConnection) {
+        if self.scroll.is_empty() {
+            return;
+        }
+        let reply = xconn
+            .xi2_opcode()
+            .and_then(|_| xconn.xcb().xinput_xi_query_device(0u16 /* XIAllDevices */).ok())
+            .and_then(|cookie| cookie.reply().ok());
+        self.apply_baseline_sync(reply.as_ref().map(|r| r.infos.as_slice()));
+    }
+
+    /// Clears all tracked `last_value` baselines and re-populates them from `infos` when present.
+    pub(crate) fn apply_baseline_sync(&mut self, infos: Option<&[xinput::XIDeviceInfo]>) {
+        for val in self.scroll.values_mut() {
+            val.last_value = None;
+        }
+        let Some(infos) = infos else {
+            return;
+        };
+        for info in infos {
+            for class in &info.classes {
+                if let Some(val) = class.data.as_valuator()
+                    && let Some(entry) = self.scroll.get_mut(&(info.deviceid, val.number))
+                {
+                    entry.last_value = Some(fp3232_to_f64(val.value));
+                }
             }
         }
     }
+}
+
+/// Tracks root-window XInput2 raw-event subscription state alongside window focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RawEventSync {
+    focused: bool,
+    selected: bool,
+}
+
+/// Core X11 pointer event bits selected on a window only when XInput2 is unavailable.
+pub(super) const CORE_POINTER_EVENT_MASK: xproto::EventMask = xproto::EventMask(
+    xproto::EventMask::BUTTON_PRESS.bits()
+        | xproto::EventMask::BUTTON_RELEASE.bits()
+        | xproto::EventMask::POINTER_MOTION.bits()
+        | xproto::EventMask::ENTER_WINDOW.bits()
+        | xproto::EventMask::LEAVE_WINDOW.bits(),
+);
+
+/// Core X11 event mask selected when creating an application window.
+///
+/// Includes [`CORE_POINTER_EVENT_MASK`] only when `xi2_active` is `false` so servers without
+/// XInput2 (such as XInput 1.3) still deliver mouse input without duplicating XI2 pointer events
+/// on modern servers.
+#[inline]
+pub(super) fn window_core_event_mask(xi2_active: bool) -> xproto::EventMask {
+    let base = xproto::EventMask::EXPOSURE
+        | xproto::EventMask::STRUCTURE_NOTIFY
+        | xproto::EventMask::VISIBILITY_CHANGE
+        | xproto::EventMask::KEY_PRESS
+        | xproto::EventMask::KEY_RELEASE
+        | xproto::EventMask::PROPERTY_CHANGE
+        | xproto::EventMask::FOCUS_CHANGE;
+    if xi2_active { base } else { base | CORE_POINTER_EVENT_MASK }
+}
+
+/// XInput2 event mask selected on an application window for `XIAllMasterDevices`.
+///
+/// Touch events were added in XInput 2.2, so they are omitted on XI 2.0/2.1 servers to keep
+/// `XISelectEvents` from failing with `BadValue`.
+#[inline]
+pub(super) fn window_xinput_event_mask(xi2_version: (u16, u16)) -> xinput::XIEventMask {
+    let mut mask = xinput::XIEventMask::BUTTON_PRESS
+        | xinput::XIEventMask::BUTTON_RELEASE
+        | xinput::XIEventMask::MOTION
+        | xinput::XIEventMask::ENTER
+        | xinput::XIEventMask::LEAVE
+        | xinput::XIEventMask::FOCUS_IN
+        | xinput::XIEventMask::FOCUS_OUT;
+    if xi2_version >= (2, 2) {
+        mask |= xinput::XIEventMask::TOUCH_BEGIN
+            | xinput::XIEventMask::TOUCH_UPDATE
+            | xinput::XIEventMask::TOUCH_END;
+    }
+    mask
+}
+
+/// XInput2 mask always selected on the root window for `XIAllDevices` so scroll valuators stay
+/// current across device hotplug and reconnects.
+#[inline]
+pub(super) fn root_xinput_event_mask() -> xinput::XIEventMask {
+    xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED
+}
+
+/// XInput2 raw-input mask selected on the root window for `XIAllMasterDevices` so each physical
+/// movement is delivered once instead of duplicating slave and master events.
+#[inline]
+pub(super) fn root_xinput_raw_event_mask(raw: bool) -> xinput::XIEventMask {
+    if raw {
+        xinput::XIEventMask::RAW_MOTION
+            | xinput::XIEventMask::RAW_BUTTON_PRESS
+            | xinput::XIEventMask::RAW_BUTTON_RELEASE
+            | xinput::XIEventMask::RAW_KEY_PRESS
+            | xinput::XIEventMask::RAW_KEY_RELEASE
+    } else {
+        xinput::XIEventMask::default()
+    }
+}
+
+/// Returns whether the X11 root window should subscribe to raw XInput2 events for `policy`.
+#[inline]
+pub(super) const fn should_select_raw_device_events(
+    policy: crate::event::DeviceEvents,
+    focused: bool,
+) -> bool {
+    match policy {
+        crate::event::DeviceEvents::Always => true,
+        crate::event::DeviceEvents::WhenFocused => focused,
+        crate::event::DeviceEvents::Never => false,
+    }
+}
+
+/// Applies root-window `XIAllMasterDevices` raw-event selection only when the desired state flips.
+pub(super) fn sync_root_raw_events(
+    xconn: &XConnection,
+    sync: &std::cell::Cell<RawEventSync>,
+    policy: crate::event::DeviceEvents,
+    focused: Option<bool>,
+) {
+    let mut st = sync.get();
+    if let Some(f) = focused {
+        st.focused = f;
+    }
+    let want = should_select_raw_device_events(policy, st.focused);
+    if st.selected != want {
+        st.selected = want;
+        let root = xconn.default_root().root;
+        xconn.select_xinput_events(
+            root,
+            xinput::Device::ALL_MASTER.into(),
+            root_xinput_raw_event_mask(want),
+        );
+        xconn.xcb().flush().ok();
+    }
+    sync.set(st);
 }
 
 #[cfg(test)]

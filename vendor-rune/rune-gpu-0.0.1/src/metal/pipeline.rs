@@ -20,12 +20,10 @@ use super::builtin::BuiltinKey;
 use super::cache::{ArchiveInner};
 use super::format::{compact_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw};
+use super::pipeline_check::{MAX_BUFFERS, try_vertex_slot};
 use super::resource::{Live, compare};
 use super::shader::{CompileError, CompileErrorKind, ResourceBinding};
 use super::{Obj, Shared, send_sync};
-
-/// Metal's buffer slots per stage; vertex buffers count down from the last.
-const MAX_BUFFERS: usize = 31;
 
 #[derive(Debug)]
 pub(crate) struct RenderPipeline {
@@ -191,6 +189,8 @@ impl XrSpecializer {
 
 #[derive(Debug)]
 pub(crate) struct PipelineRaw {
+    /// Owning logical `MetalDevice` identity (`Shared::device_id`).
+    pub(super) device_id: usize,
     /// `None` when pipeline creation failed inside an active wgpu error scope.
     pub(super) state: Option<Obj<MTLRenderPipelineState>>,
     /// Present only for valid pipelines targeting `Rgba16Float` on `Apple3+` devices.
@@ -283,7 +283,10 @@ impl PipelineRaw {
     }
 }
 
-pub(super) fn vertex_slot(index: u32) -> usize { MAX_BUFFERS - 1 - index as usize }
+#[track_caller]
+pub(super) fn vertex_slot(index: u32) -> usize {
+    try_vertex_slot(index).expect("Metal vertex buffer slot out of bounds (must be < 31)")
+}
 
 fn blend_factor(factor: crate::types::BlendFactor) -> MTLBlendFactor {
     use MTLBlendFactor as M;

@@ -670,6 +670,7 @@ fn keep_begin_same_topo_and_consolidated_keep_copy_match_fresh_paint() {
         let label = format!("tick-{step}");
         copy.state.badge.set(label.clone());
         fresh.state.badge.set(label);
+        copy.core_mut().paint.fast.or_insert().clear_idle_stamp();
         copy.frame(dt);
         fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
@@ -811,6 +812,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
                         }),
                         fallbacks: Vec::new(),
                         explicit: false,
+                        viewport_was: None,
                     },
                 ),
             ),

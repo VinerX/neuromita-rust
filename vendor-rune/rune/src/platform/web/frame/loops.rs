@@ -285,6 +285,7 @@ impl Running {
             if self.unconfigure_webgpu_surface() {
                 dirty_from_rest = true;
             }
+            dirty_from_rest |= self.sync_occluded_document_band(window);
             let mut should_end = self.flush_pending_unseen_rest(window);
             if self.in_canvas.step_rest_unseen() {
                 self.last_presented = None;
@@ -618,6 +619,7 @@ impl Running {
             added_overlay = true;
         }
         let res = self.in_canvas.manager.drain_all(primary_focus_req);
+        self.doc_scope.record_focus(res.unhandled_focus);
         if !res.removed_slots.is_empty() {
             self.in_canvas.drop_slot_caches(&res.removed_slots);
             self.input.invalidate_copy_stamp();
@@ -702,7 +704,7 @@ impl Running {
         self.apply_gpu_resource_requests(window);
         if !web_math::raf_wake::web_timer_wake_covered(
             self.raf_wake,
-            !self.shared.is_visible(),
+            self.is_doc_hidden(),
             self.suspended,
         ) {
             self.sync_prewarm_shaders();
@@ -744,6 +746,8 @@ impl Running {
         let rt = self.app.rt_mut();
         super::super::file_dialog::flush(rt, &self.input.handle);
         rt.refuse_user_presence();
+        rt.refuse_auth_session("in-app authentication sessions are not supported on web");
+        rt.refuse_payment("payment sheets are unavailable on web");
         if rt.share_requested() {
             let shared = self.shared.clone();
             if let Some(shown) = rt.take_share(std::sync::Arc::new(move || shared.wake_app())) {
@@ -763,7 +767,7 @@ impl Running {
         }
         super::super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
-        let _ = rt.host.document_edited.take_change();
+        let _ = rt.host.document_edited.take_change(); let _ = rt.host.standard_undo_state.take_change();
         let _ = rt.host.system_chrome.take_change();
         if let Some(&confirm) = rt.host.confirm_leave.take_change() {
             self.lifecycle.set_confirm_leave(confirm);
@@ -772,21 +776,15 @@ impl Running {
         if !self.embedded
             && !self.input.click_through.is_enabled()
             && let Some(title) = rt.host.window_title.take_change()
-            && let Some(doc) = web_sys::window().and_then(|w| w.document())
+            && let Some(doc) = self.doc_scope.doc.clone().or_else(|| web_sys::window().and_then(|w| w.document()))
         {
             doc.set_title(title);
         }
         // A page's height is the mirror's, which `sync_input` keeps; the canvas stays the band.
         if self.document {
             rt.host.window_frame = None;
-        } else if let Some(req) = rt.host.window_frame.take()
-            && let Some((_, h)) = req.size
-            && let Some(canvas) = window.html_canvas()
-        {
-            canvas
-                .style()
-                .set_property("height", super::super::page::fmt_px(h).as_str())
-                .ok();
+        } else if let Some(req) = rt.host.window_frame.take() {
+            super::super::islands::popup::apply_window_frame(self.doc_scope.popup_js.as_ref(), req, window);
         }
     }
 }

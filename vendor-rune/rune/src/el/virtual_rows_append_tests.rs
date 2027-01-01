@@ -360,13 +360,18 @@ fn append_only_broken_unmounted_middle_row_is_safe_and_warns_when_scrolled_into_
         rt.frame(1.0 / 60.0);
     }
 
-    // Mutate an unmounted non-probe middle row (index 333) alongside an append.
-    rt.update(|s, _| {
-        s.keys[333] = "changed-333".into();
-        s.keys.push("r1000".into());
-    });
+    // Perform one valid append first so demand-driven prefix bootstrap (#10230) hydrates row 333.
+    rt.update(|s, _| s.keys.push("r1000".into()));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.virtuals()["scroll/rows-broken-offscreen"].keys.len(), 1_001);
+
+    // Mutate an unmounted non-probe middle row (index 333) alongside a subsequent append.
+    rt.update(|s, _| {
+        s.keys[333] = "changed-333".into();
+        s.keys.push("r1001".into());
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.virtuals()["scroll/rows-broken-offscreen"].keys.len(), 1_002);
 
     // Scrolling to row 333 remains safe and (in debug builds) warns once when row 333 mounts.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 333.0 * 20.0));
@@ -606,7 +611,22 @@ fn frame0_prefix_bootstrap_versioned_update_skips_full_key_scan_until_version_or
     rt.frame(1.0 / 60.0);
     assert_eq!(KEY_CALLS.get(), 0, "covered prefix window should make zero key calls");
 
-    // Bumping version hydrates and refreshes all keys cleanly.
+    // Bumping version with unchanged row count and keys (e.g. a theme swap) re-checks only the
+    // hydrated prefix instead of enumerating all 10,000 keys.
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        s.tick += 1;
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        KEY_CALLS.get() < 200,
+        "same-key version bump on prefix-bootstrapped list must stay O(prefix) (got {})",
+        KEY_CALLS.get(),
+    );
+    assert!(rt.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix());
+
+    // Bumping version when prefix keys actually change hydrates and refreshes all keys cleanly.
     rt.update(|s, _| {
         s.prefix = "b";
         s.version += 1;

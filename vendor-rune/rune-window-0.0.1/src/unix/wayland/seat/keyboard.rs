@@ -186,7 +186,7 @@ pub(crate) fn fire_repeat_timer(state: &mut WaylandState, seat_id: &ObjectId, ti
     if let Some(mut ctx) = kb.xkb.key_context() {
         let event = ctx.process_key_event(keycode, ElementState::Pressed, true);
         state.events_sink.push_window_event(
-            WindowEvent::KeyboardInput { device_id: WAYLAND_DEVICE_ID, event, is_synthetic: false },
+            WindowEvent::KeyboardInput { device_id: WAYLAND_DEVICE_ID, event, is_synthetic: false, time: None },
             window_id,
         );
     }
@@ -275,6 +275,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 };
                 let gained_focus = win.lock().unwrap().add_seat_focus(seat_id.clone());
                 kb.focused_window = Some(window_id);
+                kb.xkb.sync_active_layout();
                 if gained_focus {
                     state.events_sink.push_window_event(WindowEvent::Focused(true), window_id);
                 }
@@ -307,7 +308,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     }
                 }
             }
-            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Key { serial, time, key, state: WEnum::Value(KeyState::Pressed) } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_key(seat_global, serial, true);
                 let Some(keycode) = evdev_to_xkb_keycode(key) else {
                     return;
@@ -327,6 +328,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                             device_id: WAYLAND_DEVICE_ID,
                             event: ev,
                             is_synthetic: false,
+                            time: (time != 0).then(|| Duration::from_millis(u64::from(time))),
                         },
                         window_id,
                     );
@@ -345,7 +347,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     state.repeat_timer_seats.insert(id, seat_id);
                 }
             }
-            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(KeyState::Released), .. } => {
+            wl_keyboard::Event::Key { serial, time, key, state: WEnum::Value(KeyState::Released) } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_key(seat_global, serial, false);
                 let Some(keycode) = evdev_to_xkb_keycode(key) else {
                     return;
@@ -362,6 +364,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                                 device_id: WAYLAND_DEVICE_ID,
                                 event: ev,
                                 is_synthetic: false,
+                                time: (time != 0).then(|| Duration::from_millis(u64::from(time))),
                             },
                             window_id,
                         );
@@ -393,6 +396,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 match focused_window_id(&state.windows, &state.closed_flags, &mut kb.focused_window)
                 {
                     Some(window_id) => {
+                        kb.xkb.sync_active_layout();
                         seat.modifiers_pending = false;
                         state.events_sink.push_window_event(
                             WindowEvent::ModifiersChanged(Modifiers::from(seat.modifiers)),

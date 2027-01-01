@@ -205,13 +205,20 @@ fn parse_diff_line(child_path: &str) -> Option<usize> {
 }
 
 #[inline]
-fn strip_pad_wrapper(path: &str) -> &str {
-    path.strip_prefix("#0/").unwrap_or(path)
+fn strip_pad_wrapper(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("#0/") {
+        path = rest;
+    }
+    path
 }
 
 #[inline]
 fn parse_quote_step(rel_path: &str) -> Option<(usize, &str)> {
-    let rest = strip_pad_wrapper(rel_path).strip_prefix("#1/")?;
+    let p = strip_pad_wrapper(rel_path);
+    let rest = p
+        .strip_prefix("#1/")
+        .or_else(|| p.strip_prefix("details-summary/"))
+        .or_else(|| p.strip_prefix("details-body/"))?;
     let (seg, tail) = rest.split_once('/').unwrap_or((rest, ""));
     Some((seg.strip_prefix('b')?.parse::<usize>().ok()?, tail))
 }
@@ -261,7 +268,7 @@ fn is_first_selectable_leaf(block: &Block, map: &BlockMap, rel_path: &str, cfg: 
                 let Some((idx, tail)) = parse_quote_step(path) else { return false };
                 if Some(idx) != inner.iter().position(|b| ast_has_selectable_text(b, cfg)) { return false; }
                 cur_b = &inner[idx];
-                cur_m = match m { BlockMap::Quote(im) => im.get(idx).unwrap_or(&BlockMap::None), _ => &BlockMap::None };
+                cur_m = match m { BlockMap::Quote(im, _) => im.get(idx).unwrap_or(&BlockMap::None), _ => &BlockMap::None };
                 path = tail;
             }
             (Block::List { items, .. }, m) => {
@@ -322,7 +329,7 @@ fn is_last_selectable_leaf_end(block: &Block, map: &BlockMap, rel_path: &str, by
                 let Some((idx, tail)) = parse_quote_step(path) else { return false };
                 if Some(idx) != inner.iter().rposition(|b| ast_has_selectable_text(b, cfg)) { return false; }
                 cur_b = &inner[idx];
-                cur_m = match m { BlockMap::Quote(im) => im.get(idx).unwrap_or(&BlockMap::None), _ => &BlockMap::None };
+                cur_m = match m { BlockMap::Quote(im, _) => im.get(idx).unwrap_or(&BlockMap::None), _ => &BlockMap::None };
                 path = tail;
             }
             (Block::List { items, .. }, m) => {
@@ -422,7 +429,7 @@ impl EndpointCtx<'_> {
                 }
                 let (idx, tail) = parse_quote_step(rel_path)?;
                 if idx >= inner.len() { return None; }
-                let inner_maps = match m { BlockMap::Quote(im) => im.as_slice(), _ => &[] };
+                let inner_maps = match m { BlockMap::Quote(im, _) => im.as_slice(), _ => &[] };
                 let mut task = task_at + inner[..idx].iter().map(memo::task_count).sum::<usize>();
                 self.append_start(
                     &inner[idx], inner_maps.get(idx).unwrap_or(&BlockMap::None), task, cols, lists,
@@ -539,7 +546,7 @@ impl EndpointCtx<'_> {
                 }
                 let (idx, tail) = parse_quote_step(rel_path)?;
                 if idx >= inner.len() { return None; }
-                let inner_maps = match m { BlockMap::Quote(im) => im.as_slice(), _ => &[] };
+                let inner_maps = match m { BlockMap::Quote(im, _) => im.as_slice(), _ => &[] };
                 let mut task = task_at;
                 let end_lead = if idx > 0 {
                     plain::append_blocks_in_context(

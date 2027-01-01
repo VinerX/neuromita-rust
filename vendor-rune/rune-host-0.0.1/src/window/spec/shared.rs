@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{LinuxWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
+use super::{LinuxWindowOptions, MacWindowOptions, OffscreenPlacement, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -17,7 +17,8 @@ use crate::{CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mo
 /// Closing a shared secondary window drops only that window (and its retained tree, focus, and
 /// surface) without dropping `S` or closing the primary window, so the same key can be opened
 /// again later. Opt into hide-on-close with [`Self::keep_running`] when you want
-/// [`WindowHandle::open`] to re-show the same retained tree instead.
+/// [`WindowHandle::open`] to re-show the same retained tree instead. Secondary windows do not
+/// keep the app running alone unless [`Self::keep_app_alive`] is set.
 pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub key: String,
     #[doc(hidden)] pub title: String,
@@ -32,7 +33,12 @@ pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     #[doc(hidden)] pub on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<crate::clock::OnClockChange<S>>,
+    #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)>,
+    #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, rune_el::popup_menu::FieldMenuRequest, &mut Tx)>,
+    #[allow(clippy::type_complexity)]
+    #[doc(hidden)] pub on_file_drag: Option<std::sync::Arc<dyn Fn(&mut S, bool, &mut Tx) + Send + Sync>>,
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
@@ -61,7 +67,11 @@ pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub transient: TransientSpec,
     #[doc(hidden)] pub chrome: crate::app::Chrome,
     #[doc(hidden)] pub titlebar: Option<Titlebar>,
-    #[doc(hidden)] pub color_scheme: ColorScheme,
+    #[doc(hidden)] pub color_scheme: Option<ColorScheme>,
+    #[doc(hidden)] pub in_window_popup_menus: Option<bool>,
+    #[doc(hidden)] pub modifier_keys: Option<bool>,
+    #[doc(hidden)] pub tab_visits_controls: Option<bool>,
+    #[doc(hidden)] pub wheel_glide: Option<bool>,
     #[doc(hidden)] pub inhibit_shortcuts: bool,
     #[doc(hidden)] pub window_backdrop: WindowBackdrop,
     #[doc(hidden)] pub srgb_blend: Option<bool>,
@@ -72,6 +82,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub retain_large_damage: Option<bool>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -85,10 +97,15 @@ pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub fit_content_height: bool,
     #[doc(hidden)] pub open_inactive: bool,
     #[doc(hidden)] pub keep_running: bool,
+    #[doc(hidden)] pub keep_app_alive: bool,
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_created: Option<Box<dyn FnOnce(WindowHandle) + Send>>,
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_ready: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+    #[allow(clippy::type_complexity)]
+    #[doc(hidden)] pub on_window: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+    #[allow(clippy::type_complexity)]
+    #[doc(hidden)] pub on_window_released: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_frame_encoded: Option<Box<dyn FnMut(&crate::FrameEncoded) + Send>>,
@@ -177,7 +194,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         Self {
             key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
-            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
+            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_input_source_change: None, on_clock_change: None,
+            on_popup_menu: None, on_field_menu: None, on_file_drag: None, on_frame_landed: None, on_ime: None,
             on_back_gesture: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
@@ -189,11 +207,13 @@ impl<S: 'static> SharedWindowSpec<S> {
             windows_window: WindowsWindowOptions::default(), linux_window: LinuxWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: crate::app::Chrome::DEFAULT, titlebar: None,
-            color_scheme: ColorScheme::System, inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
-            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, retain_large_damage: None, ambient_period: None,
+            color_scheme: None, in_window_popup_menus: None, modifier_keys: None, tab_visits_controls: None, wheel_glide: None,
+            inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
+            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, retain_large_damage: None, layer_cache_budget: None, ambient_period: None,
             unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
-            fit_content_height: false, open_inactive: false, keep_running: false,
-            on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
+            fit_content_height: false, open_inactive: false, keep_running: false, keep_app_alive: false,
+            on_created: None, on_ready: None, on_window: None, on_window_released: None,
+            on_frame_encoded: None, on_frame_presented: None,
             on_frame_drawn: None, on_frame_stage: None, on_frame_observation: None, compositor: None,
         }
     }
@@ -232,10 +252,11 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Linux/BSD native window policy, like [`App::linux_window`](crate::App::linux_window).
         /// Retained across native recreation and ignored on other platforms.
         linux_window(options: LinuxWindowOptions) => linux_window;
+        /// Windows native window policy, like [`App::windows_window`](crate::App::windows_window).
+        /// Retained across native recreation and ignored on other platforms.
+        windows_window(options: WindowsWindowOptions) => windows_window;
         /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
         chrome(chrome: crate::app::Chrome) => chrome;
-        /// Overrides the light/dark appearance for this window.
-        color_scheme(scheme: ColorScheme) => color_scheme;
         /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
         inhibit_shortcuts(inhibit: bool) => inhibit_shortcuts;
         /// Sets the whole-window system backdrop material for this window.
@@ -253,8 +274,18 @@ impl<S: 'static> SharedWindowSpec<S> {
         srgb_blend(enabled: bool) => srgb_blend;
         /// Overrides [`App::retain_large_damage`](crate::App::retain_large_damage) for this window (defaults to the primary app's setting).
         retain_large_damage(enabled: bool) => retain_large_damage;
+        /// Overrides [`App::layer_cache_budget`](crate::App::layer_cache_budget) for this window (defaults to the primary app's setting).
+        layer_cache_budget(bytes: u64) => layer_cache_budget;
         /// Overrides font smoothing for this window (defaults to the primary app's setting).
         font_smoothing(mode: FontSmoothing) => font_smoothing;
+        /// Overrides the light/dark appearance for this window (defaults to the primary app's setting).
+        color_scheme(scheme: ColorScheme) => color_scheme;
+        /// Overrides in-window pop-up menu routing for this window (defaults to the primary app's setting).
+        in_window_popup_menus(enabled: bool) => in_window_popup_menus;
+        /// Overrides [`App::tab_visits_controls`](crate::App::tab_visits_controls) for this window.
+        tab_visits_controls(on: bool) => tab_visits_controls;
+        /// Overrides [`App::wheel_glide`](crate::App::wheel_glide) for this window.
+        wheel_glide(on: bool) => wheel_glide;
         /// How long this shared window stays idle after presenting a frame before giving back
         /// unused renderer and runtime caches (defaults to the primary app's
         /// [`App::rest_after`](crate::App::rest_after), which defaults to `2 s`).
@@ -279,6 +310,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_core::render_used::mark_layer_isolation;
         /// Runs when modifier keys change while this window has focus.
         on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_core::render_used::mark_layer_isolation;
+        /// Routes text-field context menus in this window to `f`, like [`App::on_field_menu`](crate::App::on_field_menu).
+        on_field_menu(f: fn(&mut S, rune_el::popup_menu::FieldMenuRequest, &mut Tx)) => on_field_menu; crate::runtime::hooks::register_edit;
     }
 
     spec_setters! { @opt
@@ -286,9 +319,13 @@ impl<S: 'static> SharedWindowSpec<S> {
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => on_network_change;
+        /// Runs when the active OS keyboard input source or IME conversion mode changes, like [`App::on_input_source_change`].
+        on_input_source_change(f: fn(&mut S, crate::InputSource, &mut Tx)) => on_input_source_change;
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
+        /// Routes pop-up and context menus in this window to `f`, like [`App::on_popup_menu`](crate::App::on_popup_menu).
+        on_popup_menu(f: fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)) => on_popup_menu;
     }
 
     /// Handles IME events for a custom editor in this window.
@@ -296,6 +333,14 @@ impl<S: 'static> SharedWindowSpec<S> {
     pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
         crate::runtime::hooks::register_edit();
         self.on_ime = Some(f);
+        self
+    }
+
+    /// Sends modifier keys pressed and released on their own to key handlers in this window,
+    /// like [`App::modifier_keys`](crate::App::modifier_keys).
+    #[inline]
+    pub fn modifier_keys(mut self) -> Self {
+        self.modifier_keys = Some(true);
         self
     }
 
@@ -332,8 +377,14 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// Leaves foreground focus where it is when this window first opens.
         open_inactive => open_inactive;
         /// Closing this window hides it instead of dropping it so [`WindowHandle::open`] can
-        /// re-show the same retained tree. It still never keeps the app running alone.
+        /// re-show the same retained tree. It still never keeps the app running alone unless
+        /// [`Self::keep_app_alive`] is set.
         keep_running => keep_running;
+        /// Treats this shared window as a peer main window that keeps the app running after the
+        /// primary window closes, until the last peer window closes. While a peer remains open,
+        /// closing the primary window releases its native window and GPU resources while keeping
+        /// [`AppHandle`](crate::AppHandle), app-level hooks, and the shared native menu bar alive.
+        keep_app_alive => keep_app_alive;
     }
 
     spec_setters! { @box
@@ -344,6 +395,12 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// [`Tx::after_presented`](crate::Tx::after_presented) or
         /// [`Self::on_frame_presented`] for display confirmation).
         on_ready(f: impl FnMut(&WindowHandle) + Send + 'static) => on_ready;
+        /// Runs on the UI thread whenever this window's native window is created (including
+        /// recreation after a hide or GPU release), like [`App::on_window`](crate::App::on_window).
+        on_window(f: impl FnMut(&WindowHandle) + Send + 'static) => on_window;
+        /// Runs on the UI thread just before this window's native window is released or dropped,
+        /// like [`App::on_window_released`](crate::App::on_window_released).
+        on_window_released(f: impl FnMut(&WindowHandle) + Send + 'static) => on_window_released;
         /// Runs on the UI thread after each frame of this window, like
         /// [`App::on_frame_encoded`](crate::App::on_frame_encoded).
         on_frame_encoded(f: impl FnMut(&crate::FrameEncoded) + Send + 'static) => on_frame_encoded;
@@ -395,6 +452,9 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
         /// (`DisplayLink`), Windows, and Linux/BSD windows.
         unfocused_fps(fps: f32) => unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
+        /// Heard when OS file drags start and end over this window, like
+        /// [`App::on_file_drag`](crate::App::on_file_drag).
+        on_file_drag(f: impl Fn(&mut S, bool, &mut Tx) + Send + Sync + 'static) => on_file_drag = Some(std::sync::Arc::new(f));
         /// Called once when a programmatic window frame request settles (or is superseded mid-flight)
         /// on this shared secondary window, like [`App::on_frame_landed`](crate::App::on_frame_landed).
         on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync + 'static) => on_frame_landed = Some(std::sync::Arc::new(f));
@@ -453,6 +513,13 @@ impl<S: 'static> SharedWindowSpec<S> {
         self.placement.initial_placement = Some(placement);
         self.placement.centered = false;
         self.open_as = OpenAs::Normal.maximized(placement.maximized).full_screen(placement.full_screen);
+        self
+    }
+
+    /// Sets how a restored window frame is handled when it lies outside the connected displays,
+    /// like [`App::offscreen_placement`](crate::App::offscreen_placement).
+    pub fn offscreen_placement(mut self, policy: OffscreenPlacement) -> Self {
+        self.placement.offscreen_placement = policy;
         self
     }
 
@@ -519,7 +586,6 @@ impl<S: 'static> SharedWindowSpec<S> {
 
 type SharedWindowPayload = (Box<dyn std::any::Any>, WindowHandle);
 
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub fn new_shared_window_request<S: 'static>(
     spec: SharedWindowSpec<S>,
     handle: WindowHandle,
@@ -539,13 +605,7 @@ impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
 
     fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
         let handle = WindowHandle::new(&self.key);
-        #[cfg(not(target_arch = "wasm32"))]
         let request = Some(new_shared_window_request(self, handle.clone()));
-        #[cfg(target_arch = "wasm32")]
-        let request = {
-            let _ = self;
-            None
-        };
         (handle, request)
     }
 }

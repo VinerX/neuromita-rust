@@ -23,7 +23,7 @@ fn pin_get_mut_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TableState> + '
 fn empty_table_core(role: Option<TableRole>) -> TableCore {
     TableCore {
         columns: Vec::new(), header_els: HashMap::default(), zebra: false, stick_bottom: false,
-        cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, scroll_bar: ViewportScrollBar::None,
+        cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, resize_handle_hit_slop: 0.0, scroll_bar: ViewportScrollBar::None,
         scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
         frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
         tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
@@ -78,7 +78,7 @@ impl<S: 'static> Table<S> {
             core: empty_table_core(role),
             handlers: TableHandlers {
                 get, get_mut, len, row_id,
-                cell: None, fit_measure: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
+                cell: None, fit_measure: None, header_cell: None, row: None, rows_version: None, row_version: None, row_heights: None, row_heights_version: None, row_nesting: None,
                 on_sort: None, on_select: None, on_open: None, on_toggle: None,
                 on_header_secondary_press: None, on_column_fit: None, on_column_fit_with: None,
                 on_column_resize_end: None, fit_on_double_click: false, on_reorder: None,
@@ -109,7 +109,7 @@ impl<S: 'static> Table<S> {
     ///
     /// Interactive chrome stays enabled (unlike [`Self::new_static`]). When `get` returns `None`,
     /// builds fall back to a default [`TableState`] with zero rows and skip `len`, `row_id`,
-    /// `cell`, `virtual_row_heights`, `row_nesting`, and `header_cell`. When `get_mut` returns `None`,
+    /// `cell`, `row_version`, `virtual_row_heights`, `row_nesting`, and `header_cell`. When `get_mut` returns `None`,
     /// handlers exit without invoking callbacks, key handlers return `false`, and none call
     /// `Tx::live_only`.
     pub fn new_opt(
@@ -320,6 +320,9 @@ impl<S: 'static> Table<S> {
         /// `Escape` restores the widths from when the divider gained focus. Committed keyboard
         /// changes invoke [`Self::on_column_resize_end`] once on key release or blur.
         [set] keyboard_resize(on: bool) => core.keyboard_resize;
+        /// Optional extra pointer hit-area outset (in points) added to each column resize divider
+        /// via [`El::hit_slop`](rune::El::hit_slop) without changing layout or visuals (default `0.0`).
+        [set] resize_handle_hit_slop(points: f32) => core.resize_handle_hit_slop;
         /// Fades the table's internal scroll viewport edges where content is hidden under them,
         /// forwarding `fade` to [`El::scroll_fade`](rune::El::scroll_fade) before any scroll bars
         /// wrap it (off by default).

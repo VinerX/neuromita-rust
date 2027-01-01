@@ -71,6 +71,14 @@ impl OverlayCore {
             return;
         }
         let Some(window) = self.live_window().cloned() else { return };
+        #[cfg(target_os = "macos")]
+        if super::drop_target::should_yield_cursor_to_drag(
+            rt.dragging_files(),
+            self.drop_target.is_registered() && crate::platform::macos::drop::is_over(&window),
+        ) {
+            if let Some(panel) = &self.panel { panel.yield_cursor(); }
+            return;
+        }
         let Some(cursor) = &mut self.cursor else { return };
         cursor.apply(&window, want, active);
         #[cfg(target_os = "macos")]
@@ -154,13 +162,31 @@ impl OverlayCore {
         self.apply_cursor(rt);
     }
 
-    /// Dispatches file-drop steps gathered from winit `HoveredFile` / `DroppedFile` events on a
-    /// window-backed overlay, sampling the system pointer while a drag hovers over it.
+    /// Dispatches file-drop steps gathered from native drop targets (macOS AppKit, Windows OLE)
+    /// and winit `HoveredFile` / `DroppedFile` events on a window-backed overlay, sampling the
+    /// system pointer while a winit fallback drag hovers over it.
     #[doc(hidden)] pub fn flush_files(&mut self, app: &mut dyn OverlayApp) {
         let Some(window) = self.live_window().cloned() else {
             self.files = Default::default();
             return;
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let native = self.drop_target.take_steps(&window);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let native: Vec<crate::window::FileStep> = Vec::new();
+        if !self.presence.shown() {
+            self.files = Default::default();
+            return;
+        }
+        if self.options.input.resolved(self.interactive) == OverlayInput::None {
+            self.files = Default::default();
+            if app.rt().dragging_files() {
+                app.rt_mut().drag_files_leave();
+                self.dirty = true;
+                self.release_frame_hold();
+            }
+            return;
+        }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let x11_gen = if self.x11_drag_window.is_some() {
             winit::platform::x11::WindowExtX11::x11_dnd_feedback_gen(window.as_ref())
@@ -169,7 +195,11 @@ impl OverlayCore {
         };
         let rt = app.rt_mut();
         let zoom = rt.zoom();
-        let steps = std::mem::take(&mut self.files.steps);
+        let steps = if native.is_empty() {
+            std::mem::take(&mut self.files.steps)
+        } else {
+            native.into_iter().chain(std::mem::take(&mut self.files.steps)).collect()
+        };
         let mut queued = self.files.dispatch_steps(
             rt,
             steps,
@@ -468,8 +498,13 @@ impl OverlayCore {
         false
     }
 
-    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
+    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to the native drop
+    /// target (macOS AppKit, Windows OLE, X11, or Wayland layer-shell).
     #[doc(hidden)] pub fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(window) = self.live_window() {
+            self.drop_target.set_feedback(window, rt.drop_feedback());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.sync_layer_drop_interest(rt);
@@ -478,6 +513,10 @@ impl OverlayCore {
             if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
                 if publish {
                     layer.set_drop_feedback(rt.drop_feedback());
+                }
+                let _ = rt.take_drop_read_cancels();
+                for req in rt.take_drop_read_requests() {
+                    let _ = rt.complete_drop_read(req.read_id, Err(crate::el::DropReadError::Unavailable));
                 }
                 for (_, op) in rt.take_drop_finishes() {
                     layer.finish_drop(op);
@@ -491,11 +530,15 @@ impl OverlayCore {
                 && let Some(fb) = rt.drop_feedback()
             {
                 use winit::platform::x11::WindowExtX11;
-                window.set_x11_dnd_feedback_for_gen(
-                    !fb.accepted_operations().is_empty(),
+                window.set_x11_dnd_feedback_action_for_gen(
+                    crate::window::chrome::platform_sync::x11_dnd_action_from_feedback(fb),
                     self.files.x11_dnd_gen,
                 );
             }
+        }
+        let _ = rt.take_drop_read_cancels();
+        for req in rt.take_drop_read_requests() {
+            let _ = rt.complete_drop_read(req.read_id, Err(crate::el::DropReadError::Unavailable));
         }
         let _ = rt.take_drop_finishes();
     }
@@ -522,7 +565,13 @@ impl OverlayCore {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(&regions, live.scale); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Backing::Layer(layer) = &live.backing { return layer.input_regions(&regions, self.interactive); }
+        match &live.backing {
+            Backing::Layer(layer) => return layer.input_regions(&regions, self.interactive),
+            Backing::Window(window) if super::toplevel::is_toplevel(window) => {
+                super::toplevel::apply_input_regions(window, self.options.input.resolved(self.interactive), &regions);
+            }
+            _ => {}
+        }
         let _ = (live, rt);
         false
     }
@@ -540,6 +589,10 @@ impl OverlayCore {
         if let Some(panel) = &self.panel { panel.set_input(resolved); }
         #[cfg(target_os = "windows")]
         if let Some(native) = &mut self.native { native.set_input(resolved); }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if resolved == OverlayInput::None {
+            self.clear_native_drop_target();
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -548,9 +601,7 @@ impl OverlayCore {
                 Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_input(resolved),
                 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Some(Live { backing: Backing::Xwayland(surface), .. }) => surface.set_input(resolved),
-                // A Wayland toplevel's input region is all or nothing.
                 Some(Live { backing: Backing::Window(window), .. }) if super::toplevel::is_toplevel(window) => {
-                    window.set_cursor_hittest(resolved != OverlayInput::None).ok();
                     let caps = super::toplevel::toplevel_capabilities(resolved);
                     crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
                 }

@@ -423,11 +423,11 @@ pub struct ProtocolError {
 
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Protocol error {} on object {}@{}: {}",
-            self.code, self.object_interface, self.object_id, self.message
-        )
+        let (code, iface, id) = (self.code, &self.object_interface, self.object_id);
+        if self.message.is_empty() {
+            return write!(f, "Protocol error {code} on object {iface}@{id}");
+        }
+        write!(f, "Protocol error {code} on object {iface}@{id}: {}", self.message)
     }
 }
 
@@ -553,6 +553,13 @@ impl<T: TryFrom<u32>> From<u32> for WEnum<T> {
     }
 }
 
+impl<T: Into<u32>> From<WEnum<T>> for u32 {
+    #[inline]
+    fn from(value: WEnum<T>) -> Self {
+        value.into_result().map_or_else(|raw| raw, Into::into)
+    }
+}
+
 impl<T> WEnum<T> {
     /// Converts this wrapper into `Ok(T)` or `Err(raw_u32)`.
     #[inline]
@@ -611,7 +618,7 @@ impl ProxyInner {
 
     /// Sends a non-constructor request, silently ignoring dead/inert proxies (matching `wayland-client`).
     #[inline]
-    pub(crate) fn send(&self, opcode: u16, args: &[SendArg<'_>]) {
+    pub fn send(&self, opcode: u16, args: &[SendArg<'_>]) {
         if let Some(backend) = self.backend.upgrade() {
             backend.send_request(&self.id, opcode, args, None, None).ok();
         }
@@ -619,7 +626,7 @@ impl ProxyInner {
 
     /// Sends a constructor request, returning an inert proxy if the parent or backend is dead.
     #[inline]
-    pub(crate) fn send_ctor<I: Proxy>(
+    pub fn send_ctor<I: Proxy>(
         &self,
         opcode: u16,
         args: &[SendArg<'_>],

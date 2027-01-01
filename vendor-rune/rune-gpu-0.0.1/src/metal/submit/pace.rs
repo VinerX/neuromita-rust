@@ -130,7 +130,7 @@ impl PaceWake {
 }
 
 impl ArmedPaceWake {
-    fn run(&self) {
+    pub(in super::super) fn run(&self) {
         match self {
             Self::Plain(f) => f(),
             Self::Ticketed { ticket, wake } => wake(*ticket),
@@ -355,7 +355,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter
         }
         for wake in std::mem::take(&mut ready) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.run())).is_err() {
-                eprintln!("rune-gpu: Metal pace wake callback panicked");
+                rune_core::eprintln_lossy!("rune-gpu: Metal pace wake callback panicked");
             }
         }
     }

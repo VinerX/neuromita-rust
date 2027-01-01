@@ -21,7 +21,7 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line: false,
         by_paragraph: true,
         dir, language: None,
@@ -150,7 +150,7 @@ fn rich_input<'a>(
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line,
         by_paragraph: true,
         dir, language: None,
@@ -254,7 +254,7 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
         Span::new(starts[160].0, starts[160].1).color(Color::WHITE),
         Span::new(starts[170].1, starts[170].1 + 1).underline(Color::BLACK),
         Span::new(starts[200].0, starts[200].1).bold().size(22.0),
-        Span::new(starts[280].0 + 2, starts[282].1 - 2).italic(),
+        Span::new(starts[280].0 + 2, starts[282].1 - 2).italic().underline(Color::BLACK),
     ];
     let mut ts = mono_text_system();
     let tl = ts.layout_text(&rich_input(&content, &disjoint, style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);

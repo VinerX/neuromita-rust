@@ -18,7 +18,7 @@ pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
-pub use rune_el::runtime::elements::{ElementInfo, LayoutNode, ResolvedTextStyle};
+pub use rune_el::runtime::elements::{ElementInfo, LayoutNode, ResolvedTextStyle, ShownLink};
 
 /// One `El::matched` handover completed on the last frame: `from` left the tree at `from_rect`
 /// as `to` took over on the same frame at `to_rect`.
@@ -509,17 +509,16 @@ impl RuntimeCore {
     #[inline(never)]
     fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
         self.capture_highlight_read_anchors(tx);
-        let mut elements: Option<Vec<ElementInfo>> = None;
-        let mut frame_damage: Option<FrameDamage> = None;
-        let mut ran_shared = false;
-        let mut dirtied = false;
-        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
+        let (mut elements, mut frame_damage) = (None::<Vec<ElementInfo>>, None::<FrameDamage>);
+        let (mut ran_shared, mut dirtied) = (false, false);
+        for read in self.take_pick_reads(tx) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
             // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
             // motion on `live_only`) so neither suppresses outer peer wakes or alters outer motion.
             let outer = (tx.live_only, tx.local_only, tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion);
-            tx.live_only = false;
-            tx.local_only = false;
+            let outer_mods = (tx.mods, tx.key_modifier_state, tx.key_platform);
+            (tx.live_only, tx.local_only) = (false, false);
+            (tx.mods, tx.key_modifier_state, tx.key_platform) = (self.kbd.held_mods, self.kbd.key_modifier_state, Some(self.kbd.key_platform));
             let mut ran_cb = false;
             let ok = self.run_guarded_handler(app, tx, |this, app, out| {
                 use crate::el::PickRead as P;
@@ -530,7 +529,10 @@ impl RuntimeCore {
                     P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&within, true); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
                     P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, false); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
+                    P::TextCaretGeometry { key, byte, affinity, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_caret_geometry(&key, byte, affinity); f(app.states(), v, out); },
+                    P::TextRangeRects { key, range, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_range_rects(&key, range); f(app.states(), v, out); },
                     P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Links { prefix, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = this.links(&prefix); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
@@ -542,7 +544,7 @@ impl RuntimeCore {
                 }
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
-            (tx.live_only, tx.local_only) = (outer.0, outer.1);
+            (tx.live_only, tx.local_only, tx.mods, tx.key_modifier_state, tx.key_platform) = (outer.0, outer.1, outer_mods.0, outer_mods.1, outer_mods.2);
             if !ok { self.commit.note_state_mutated(); ran_shared = true; dirtied = true; break; }
             if ran_cb {
                 if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
@@ -550,8 +552,7 @@ impl RuntimeCore {
                 if !stayed_local { ran_shared = true; }
             }
         }
-        let had_gpu = !self.host.companion.gpu_resources_hosted()
-            && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
+        let had_gpu = !self.host.companion.gpu_resources_hosted() && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
         self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
         dirtied |= had_gpu;
         if ran_shared { app.notify_state_changed(); }

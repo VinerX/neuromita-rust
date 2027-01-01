@@ -383,7 +383,7 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
         .press_scale(0.98)
         .press_offset(0.0, 1.0);
     let shared_btn = btn.clone();
-    let non_modal = btn.modal_click_outside(true).modal_wheel_outside(true);
+    let non_modal = btn.modal_click_outside(true).modal_wheel_outside(true).modal_wheel_through(true);
     assert!(
         crate::cold::Cold::ptr_eq(&shared_btn.handlers, &non_modal.handlers),
         "non-modal modifiers must not CoW-clone shared Handlers"
@@ -549,6 +549,16 @@ fn layer_host_stays_compact_and_independent_of_state_size() {
     assert_eq!(large, unit, "LayerHost<S> size must not grow with state S");
     #[cfg(target_pointer_width = "64")]
     assert!(unit <= 256, "LayerHost<()> must stay compact on 64-bit (<= 256 bytes), got {unit}");
+}
+
+/// `Renderer` boxes both `RendererCore` and `GpuHost`, keeping `Renderer` and `Option<Renderer>`
+/// two pointers wide so passing them by value across `Host::create_gpu` and surface-setup fallback
+/// branches stays within Windows' 1 MiB default main-thread stack in unoptimized builds (#11769).
+#[test]
+fn renderer_stays_two_pointers_wide() {
+    let expected = 2 * std::mem::size_of::<usize>();
+    assert_eq!(std::mem::size_of::<crate::render::Renderer>(), expected);
+    assert_eq!(std::mem::size_of::<Option<crate::render::Renderer>>(), expected);
 }
 
 /// Passing a pre-boxed 512 KiB state `Box<S>` into `runtime_for_configured` on a 1 MB thread

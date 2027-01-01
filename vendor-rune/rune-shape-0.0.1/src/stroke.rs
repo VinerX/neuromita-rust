@@ -19,7 +19,7 @@ use contours::expand_piece_contours;
 use dash::normalize_dash_array;
 #[cfg(test)]
 pub(crate) use expand::ExpandMode;
-use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_into_impl};
+use expand::{expand_opaque_dashed_stroke_into_impl, expand_stroke_contours_impl, expand_stroke_into_impl, try_expand_stroke_no_planar_into_impl};
 
 use rune_core::color::Color;
 
@@ -96,6 +96,8 @@ pub struct StrokeStyle {
     miter_limit: f32,
     dash_array: Vec<f32>,
     dash_offset: f32,
+    hairline: bool,
+    overlap_free: bool,
 }
 
 impl Default for StrokeStyle {
@@ -106,6 +108,8 @@ impl Default for StrokeStyle {
             miter_limit: DEFAULT_MITER_LIMIT,
             dash_array: Vec::new(),
             dash_offset: 0.0,
+            hairline: false,
+            overlap_free: false,
         }
     }
 }
@@ -113,6 +117,30 @@ impl Default for StrokeStyle {
 impl StrokeStyle {
     /// Creates a default [`StrokeStyle`] (round caps, round joins, miter limit `4.0`, solid).
     pub fn new() -> Self { Self::default() }
+
+    /// Creates a Skia-style 1-device-pixel hairline [`StrokeStyle`] (butt caps, miter joins).
+    pub fn hairline() -> Self {
+        Self { cap: LineCap::Butt, join: LineJoin::Miter, hairline: true, ..Self::default() }
+    }
+
+    /// Enables or disables Skia-style hairline stroking (always 1 device pixel wide regardless of
+    /// display scale, zoom, or `width == 0.0`).
+    pub fn with_hairline(mut self, hairline: bool) -> Self { self.hairline = hairline; self }
+
+    /// Whether this style renders as a 1-device-pixel hairline stroke.
+    #[inline]
+    pub fn is_hairline(&self) -> bool { self.hairline }
+
+    /// Opts opaque curved round-cap/round-join polylines into overlap-free expansion so adjacent
+    /// segment AA fringes do not double-blend at joints (used by Lottie strokes).
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_overlap_free(mut self, overlap_free: bool) -> Self { self.overlap_free = overlap_free; self }
+
+    /// Whether opaque curved round-cap/round-join polylines opt into overlap-free expansion.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_overlap_free(&self) -> bool { self.overlap_free }
 
     /// Sets the line cap rendered at open endpoints and dash ends.
     pub fn with_cap(mut self, cap: LineCap) -> Self { self.cap = cap; self }
@@ -198,7 +226,7 @@ impl StrokeStyle {
         if self.dash_array.is_empty() || (factor - 1.0).abs() <= f32::EPSILON {
             return self.clone();
         }
-        let mut out = StrokeStyle { cap: self.cap, join: self.join, miter_limit: self.miter_limit, dash_array: Vec::new(), dash_offset: 0.0 };
+        let mut out = StrokeStyle { cap: self.cap, join: self.join, miter_limit: self.miter_limit, dash_array: Vec::new(), dash_offset: 0.0, hairline: self.hairline, overlap_free: self.overlap_free };
         if !factor.is_finite() || factor <= 0.0 {
             return out;
         }
@@ -237,10 +265,27 @@ impl Shape {
         color: Color,
     ) -> Shape {
         let points = points.into();
-        if points.len() >= 2 && width.is_finite() && width > 0.0 {
+        if points.len() >= 2 && width.is_finite() && (width > 0.0 || (style.hairline && width >= 0.0)) {
             self.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp { points, closed, width, style, color })));
         }
         self
+    }
+
+    /// Strokes a polyline as a Skia-style 1-device-pixel hairline regardless of scale or zoom.
+    pub fn hairline(self, points: impl Into<Vec<[f32; 2]>>, closed: bool, color: Color) -> Shape {
+        self.stroke_styled(points, closed, 0.0, StrokeStyle::hairline(), color)
+    }
+
+    /// Strokes every subpath of `path` as a Skia-style 1-device-pixel hairline.
+    pub fn hairline_path(self, path: &Path, color: Color) -> Shape {
+        self.stroke_path_styled(path, 0.0, &StrokeStyle::hairline(), color)
+    }
+
+    /// Strokes every subpath of `path` as a 1-device-pixel hairline using `style`'s cap, join,
+    /// miter limit, and dash pattern.
+    pub fn hairline_path_styled(self, path: &Path, style: &StrokeStyle, color: Color) -> Shape {
+        let style = style.clone().with_hairline(true);
+        self.stroke_path_styled(path, 0.0, &style, color)
     }
 
     /// Strokes every subpath of `path` using `style`, closing subpaths marked closed.
@@ -269,6 +314,45 @@ pub fn expand_stroke(points: &[[f32; 2]], closed: bool, width: f32, style: &Stro
     let mut tris = Vec::new();
     expand_stroke_into(points, closed, width, style, &mut verts, &mut tris);
     (verts, tris)
+}
+
+/// Expands a polyline stroke into positive-winding `NonZero` outline contours without
+/// triangulating, in the caller's coordinate space.
+#[doc(hidden)]
+pub fn expand_stroke_contours(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+) -> Vec<Vec<[f32; 2]>> {
+    expand_stroke_contours_impl(points, closed, width, style, &[])
+}
+
+/// Like [`expand_stroke_contours`], using exact analytical `(anchor, in_dir, out_dir)` tangents
+/// for miter-limit checks and miter apex placement at sharp curved corners.
+#[doc(hidden)]
+pub fn expand_stroke_contours_with_tangents(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    corner_tangents: &[([f32; 2], [f32; 2], [f32; 2])],
+) -> Vec<Vec<[f32; 2]>> {
+    expand_stroke_contours_impl(points, closed, width, style, corner_tangents)
+}
+
+/// Expands an undashed stroke via the fast direct/hybrid ribbon paths only, returning `false`
+/// instead of running full-polyline planar triangulation.
+#[doc(hidden)]
+pub fn try_expand_stroke_no_planar_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+) -> bool {
+    try_expand_stroke_no_planar_into_impl(points, closed, width, style, out_verts, out_tris)
 }
 
 /// Expands a polyline stroke directly into caller-owned vertex and triangle buffers, reusing

@@ -28,6 +28,11 @@ fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render_cor
 #[cfg(feature = "desktop-shell")]
 impl HostState {
     #[doc(hidden)] pub fn open_paths(&mut self, requests: Vec<PathRequest>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.defer_open_urls && self.open_urls_natively {
+            self.push_pending_open_paths(requests);
+            return;
+        }
         self.dispatch_paths(requests, crate::runtime::host_hooks::open_path_native);
     }
 
@@ -745,7 +750,9 @@ fn wind_down_standalone_runtime<S: 'static>(rt: &mut Runtime<S>) {
         rt.cancel_popups();
         rt.cancel_file_dialogs();
         rt.cancel_shares();
+        rt.cancel_auth_sessions();
         rt.cancel_user_presence();
+        rt.cancel_payments();
         rt.cancel_pointer();
         rt.set_live_visible(false);
     });

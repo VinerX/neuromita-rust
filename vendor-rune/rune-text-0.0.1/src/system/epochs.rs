@@ -1,5 +1,6 @@
 //! Shaped-layout epoch tracking, cache invalidation, and resolved family inspection.
 
+use crate::fonts::fallback::TextEmojiFallback;
 use crate::fonts::state::FontInvalidation;
 use crate::{TextLayout, TextSystem};
 
@@ -32,6 +33,7 @@ impl TextSystem {
         self.ascii.clear();
         self.tabular.clear();
         self.incremental_edit.clear();
+        self.stream_append.clear();
         self.last_paragraphs = None;
     }
 
@@ -40,6 +42,23 @@ impl TextSystem {
         self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.clear_layout_shaped_caches();
         self.paragraphs.clear();
+    }
+
+    /// Drops cached shaped layouts when the process-wide [`crate::set_unicode_line_breaks`] switch
+    /// changed since this text system last observed it.
+    #[inline(always)]
+    pub(crate) fn follow_unicode_line_breaks(&mut self) {
+        let enabled = crate::engine::break_table::unicode_line_breaks();
+        if enabled != self.last_unicode_line_breaks {
+            self.follow_unicode_line_breaks_cold(enabled);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_unicode_line_breaks_cold(&mut self, enabled: bool) {
+        self.last_unicode_line_breaks = enabled;
+        self.drop_shaped_caches();
     }
 
     fn invalidate_for_system_fallback_caches(&mut self) {
@@ -74,6 +93,48 @@ impl TextSystem {
         if effects.sync_gauge {
             self.sync_fonts_gauge();
         }
+    }
+
+    /// Returns whether `letter_spacing` is added once per shaped glyph rather than once per
+    /// shaped cluster (see [`Self::set_per_glyph_letter_spacing`]).
+    #[inline]
+    pub fn per_glyph_letter_spacing(&self) -> bool {
+        self.engine_scratch.per_glyph_letter_spacing()
+    }
+
+    /// Controls whether `letter_spacing` is added once per shaped glyph (matching Skia's
+    /// `SkParagraph` on multi-glyph clusters such as Thai) instead of once per shaped cluster
+    /// (the default, matching CSS Text 3, Blink, and CoreText). Returns `true` and drops cached
+    /// shaped layouts when the setting changes.
+    ///
+    /// Joined/cursive scripts (`Arab`, `Rohg`, `Mand`, `Mong`, `Nkoo`, `Phag`, `Syrc`) suppress
+    /// `letter_spacing` regardless of this setting. On the `web-browser` platform-face path,
+    /// spacing remains per grapheme.
+    pub fn set_per_glyph_letter_spacing(&mut self, enabled: bool) -> bool {
+        if !self.engine_scratch.set_per_glyph_letter_spacing(enabled) {
+            return false;
+        }
+        self.drop_shaped();
+        true
+    }
+
+    /// Returns the fallback policy for text-presentation emoji missing from the active font
+    /// family (see [`Self::set_text_emoji_fallback`]).
+    #[inline]
+    pub fn text_emoji_fallback(&self) -> TextEmojiFallback {
+        self.font_state.text_emoji_fallback
+    }
+
+    /// Sets the fallback policy for text-presentation emoji (such as `♥`, `☺`, `♠`, `©`) when
+    /// the active font family does not cover them. Defaults to [`TextEmojiFallback::Text`].
+    /// Returns `true` and drops cached shaped layouts when the setting changes.
+    pub fn set_text_emoji_fallback(&mut self, mode: TextEmojiFallback) -> bool {
+        if self.font_state.text_emoji_fallback == mode {
+            return false;
+        }
+        self.font_state.text_emoji_fallback = mode;
+        self.drop_shaped();
+        true
     }
 
     /// Drops every layout, run and measurement shaped so far, for new families or a new

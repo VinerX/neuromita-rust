@@ -2,14 +2,11 @@
 
 use std::ffi::{CStr, CString, c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::video::linux::abi::{
-    GST_APP_STREAM_TYPE_RANDOM_ACCESS, GST_FORMAT_TIME, GST_ITERATOR_DONE, GST_ITERATOR_OK,
+    GST_FORMAT_TIME, GST_ITERATOR_DONE, GST_ITERATOR_OK,
     GST_ITERATOR_RESYNC, GST_SEEK_FLAG_ACCURATE, GST_SEEK_FLAG_FLUSH, GST_SEEK_FLAG_KEY_UNIT,
     GST_SEEK_TYPE_NONE, GST_SEEK_TYPE_SET, G_TYPE_BOOLEAN, G_TYPE_DOUBLE, G_TYPE_INT,
-    G_TYPE_STRING, GValue, GstApi, GstState, GstStateChange, has_property,
+    G_TYPE_STRING, GValue, GstApi, GstAppSinkCallbacks, GstState, GstStateChange, has_property,
 };
 use crate::video::linux::lifecycle::MediaStreamSlot;
 use crate::video::linux::state::{
@@ -18,14 +15,10 @@ use crate::video::linux::state::{
 
 use super::{GstBusRef, GstCapsRef, GstSampleRef};
 
-// Chunk bounds for `appsrc` reads.
-const APPSRC_DEFAULT_CHUNK: usize = 64 * 1024;
-const APPSRC_MAX_CHUNK: usize = 256 * 1024;
-
 /// Owned, sunk reference to a `GstElement` (always released with `gst_object_unref` on `Drop`).
 pub(crate) struct GstElementRef {
-    api: GstApi,
-    ptr: *mut c_void,
+    pub(super) api: GstApi,
+    pub(super) ptr: *mut c_void,
 }
 
 // SAFETY: GStreamer elements are internally thread-safe refcounted GObjects; each `GstElementRef`
@@ -426,7 +419,11 @@ impl GstElementRef {
     pub(crate) fn bus(&self) -> Option<GstBusRef> {
         // SAFETY: `gst_element_get_bus` returns a new strong reference to the pipeline's bus.
         let ptr = unsafe { (self.api.gst_element_get_bus)(self.ptr) };
-        (!ptr.is_null()).then_some(GstBusRef { api: self.api, ptr })
+        (!ptr.is_null()).then(|| GstBusRef {
+            api: self.api,
+            ptr,
+            missing_plugins: std::cell::RefCell::new(Vec::new()),
+        })
     }
 
     pub(crate) fn appsink_configure(&self, caps: &GstCapsRef, sync: bool, drop: bool, max_buffers: u32) {
@@ -438,6 +435,13 @@ impl GstElementRef {
             (self.api.gst_app_sink_set_emit_signals)(self.ptr, 0);
         }
         self.set_bool_prop(c"sync", sync);
+    }
+
+    pub(in crate::video::linux) fn appsink_set_max_buffers(&self, max_buffers: u32) {
+        // SAFETY: `self.ptr` is a live `GstAppSink` element.
+        unsafe {
+            (self.api.gst_app_sink_set_max_buffers)(self.ptr, max_buffers as c_uint);
+        }
     }
 
     /// Replaces this `appsink`'s caps and pushes `GST_EVENT_RECONFIGURE` upstream on `"sink"`.
@@ -479,6 +483,39 @@ impl GstElementRef {
         (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
     }
 
+    /// Installs a `GstAppSinkCallbacks::propose_allocation` hook (GStreamer 1.24+) that advertises
+    /// `GST_VIDEO_META_API_TYPE` for `memory:DMABuf` allocation queries while keeping
+    /// `emit-signals` disabled.
+    ///
+    /// Hardware VA-API decoders (such as `vah264dec`) reject negotiated `DMA_DRM` caps with
+    /// `not-negotiated` unless downstream declares `GstVideoMeta` support. System-memory queries
+    /// are left untouched so CPU-mapped frames keep standard linear layouts.
+    pub(in crate::video::linux) fn appsink_propose_dmabuf_video_meta(&self) -> bool {
+        let Some(set_callbacks) = self.api.gst_app_sink_set_callbacks else {
+            return false;
+        };
+        if self.api.gst_query_parse_allocation.is_none()
+            || self.api.gst_query_add_allocation_meta.is_none()
+            || self.api.gst_video_meta_api_get_type.is_none()
+            || !super::dmabuf::has_signal(self.api, self.ptr, c"propose-allocation")
+        {
+            return false;
+        }
+        let mut callbacks = GstAppSinkCallbacks {
+            eos: None,
+            new_preroll: None,
+            new_sample: None,
+            new_event: None,
+            propose_allocation: Some(on_propose_allocation),
+            gst_reserved: [ptr::null_mut(); 2],
+        };
+        // SAFETY: `self.ptr` is a live `GstAppSink*` in `GST_STATE_NULL` verified to expose
+        // GStreamer 1.24+'s `propose-allocation` signal; `gst_app_sink_set_callbacks` copies
+        // `callbacks` by value and `on_propose_allocation` needs no `user_data` or destroy notify.
+        unsafe { set_callbacks(self.ptr, &mut callbacks, ptr::null_mut(), None) };
+        true
+    }
+
     pub(in crate::video::linux) fn appsink_downgrade_to_system_memory(&self) {
         super::dmabuf::appsink_downgrade_to_system_memory(self.api, self.ptr);
     }
@@ -492,6 +529,22 @@ impl GstElementRef {
 
     pub(in crate::video::linux) fn connect_skip_audio_autoplug(&self) {
         super::dmabuf::connect_skip_audio_autoplug(self.api, self.ptr);
+    }
+
+    pub(in crate::video::linux) fn connect_pad_added_link(
+        &self,
+        sink_elem: &GstElementRef,
+        media_prefix: &'static str,
+        missing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        super::paired::connect_pad_added_link(self.api, self.ptr, sink_elem.ptr, media_prefix, missing)
+    }
+
+    pub(in crate::video::linux) fn connect_restrict_appsrc_autoplug(
+        &self,
+        stream: MediaStreamSlot,
+    ) -> bool {
+        super::restrict::connect_restrict_appsrc_autoplug(self.api, self.ptr, stream)
     }
 
     /// Connects `playbin3`/`playbin`'s `source-setup` signal to attach custom HTTP headers to any
@@ -521,29 +574,60 @@ impl GstElementRef {
         }
     }
 
-    /// Connects `playbin3`/`playbin`'s `source-setup` signal to feed an in-memory
+    /// Connects `playbin`'s `source-setup` signal to feed an in-memory
     /// [`MediaStreamSlot`] through GStreamer's `appsrc` (`appsrc://`).
     pub(in crate::video::linux) fn connect_source_setup_stream(&self, stream: MediaStreamSlot) {
-        let ctx = Box::into_raw(Box::new(StreamSetupCtx { api: self.api, stream }));
-        let handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-            on_source_setup_stream;
-        let destroy: unsafe extern "C" fn(*mut c_void, *mut c_void) = drop_boxed::<StreamSetupCtx>;
-        // SAFETY: `self.ptr` is a live `playbin`/`playbin3`; `destroy` frees `ctx` on finalize.
-        let id = unsafe {
-            (self.api.g_signal_connect_data)(
-                self.ptr,
-                c"source-setup".as_ptr(),
-                handler as *const c_void,
-                ctx.cast::<c_void>(),
-                destroy as *const c_void,
-                0,
-            )
-        };
-        if id == 0 {
-            // SAFETY: signal connection failed so GLib will not invoke `drop_boxed`.
-            drop(unsafe { Box::from_raw(ctx) });
-        }
+        super::appsrc::connect_source_setup_stream(self.api, self.ptr, stream);
     }
+}
+
+unsafe extern "C" fn on_propose_allocation(
+    _appsink: *mut c_void,
+    query: *mut c_void,
+    _user_data: *mut c_void,
+) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if query.is_null() {
+            return 0;
+        }
+        let Ok(api) = crate::video::linux::abi::gst_api() else {
+            return 0;
+        };
+        let (Some(parse_alloc), Some(add_meta), Some(video_meta_api)) = (
+            api.gst_query_parse_allocation,
+            api.gst_query_add_allocation_meta,
+            api.gst_video_meta_api_get_type,
+        ) else {
+            return 0;
+        };
+        let mut caps_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `query` is a live, writable `GST_QUERY_ALLOCATION` from
+        // `GstAppSink::propose_allocation`; `caps_ptr` receives a borrowed `GstCaps*`
+        // (transfer-none) and `need_pool` is optional (`NULL`).
+        unsafe { parse_alloc(query, &mut caps_ptr, ptr::null_mut()) };
+        if caps_ptr.is_null() {
+            return 0;
+        }
+        let caps_const = caps_ptr.cast_const();
+        // SAFETY: `caps_const` is a non-null borrowed `GstCaps*` valid for this callback.
+        if unsafe { (api.gst_caps_get_size)(caps_const) } == 0
+            || !super::caps_has_dmabuf_feature(api, caps_const)
+        {
+            return 0;
+        }
+        // SAFETY: `gst_video_meta_api_get_type` returns `GST_VIDEO_META_API_TYPE` (or 0); when
+        // non-zero, `gst_query_add_allocation_meta` records it on the writable allocation query
+        // with optional `NULL` parameters.
+        unsafe {
+            let meta_type = video_meta_api();
+            if meta_type == 0 {
+                return 0;
+            }
+            add_meta(query, meta_type, ptr::null());
+        }
+        1
+    }))
+    .unwrap_or(0)
 }
 
 struct HeadersSetupCtx {
@@ -551,18 +635,7 @@ struct HeadersSetupCtx {
     headers: Vec<(String, String)>,
 }
 
-struct StreamSetupCtx {
-    api: GstApi,
-    stream: MediaStreamSlot,
-}
-
-struct AppSrcFeedCtx {
-    api: GstApi,
-    stream: MediaStreamSlot,
-    offset: AtomicU64,
-}
-
-unsafe extern "C" fn drop_boxed<T>(data: *mut c_void, _closure: *mut c_void) {
+pub(super) unsafe extern "C" fn drop_boxed<T>(data: *mut c_void, _closure: *mut c_void) {
     if !data.is_null() {
         // SAFETY: `data` was allocated with `Box::into_raw` and GLib calls `GClosureNotify` once.
         drop(unsafe { Box::from_raw(data.cast::<T>()) });
@@ -611,152 +684,4 @@ unsafe extern "C" fn on_source_setup_headers(
         }
     }))
     .ok();
-}
-
-unsafe extern "C" fn on_source_setup_stream(
-    _playbin: *mut c_void,
-    source: *mut c_void,
-    user_data: *mut c_void,
-) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if source.is_null() || user_data.is_null() {
-            return;
-        }
-        // SAFETY: `user_data` points to a live `StreamSetupCtx` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<StreamSetupCtx>() };
-        let Some(stream) = ctx.stream.get() else {
-            return;
-        };
-        let len = i64::try_from(stream.len()).unwrap_or(-1);
-        drop(stream);
-        // SAFETY: `source` is the `appsrc` element created by `playbin` for `appsrc://`.
-        unsafe {
-            (ctx.api.gst_app_src_set_size)(source, len);
-            (ctx.api.gst_app_src_set_stream_type)(source, GST_APP_STREAM_TYPE_RANDOM_ACCESS);
-            (ctx.api.gst_util_set_object_arg)(source, c"format".as_ptr(), c"bytes".as_ptr());
-        }
-        let feed = Arc::new(AppSrcFeedCtx {
-            api: ctx.api,
-            stream: ctx.stream.clone(),
-            offset: AtomicU64::new(0),
-        });
-        let destroy_feed: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-            drop_boxed::<Arc<AppSrcFeedCtx>>;
-        let need_ptr = Box::into_raw(Box::new(Arc::clone(&feed)));
-        let need_handler: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_void) =
-            on_appsrc_need_data;
-        // SAFETY: connects `need-data` on `source`; `destroy_feed` frees `need_ptr` on destroy.
-        let need_id = unsafe {
-            (ctx.api.g_signal_connect_data)(
-                source,
-                c"need-data".as_ptr(),
-                need_handler as *const c_void,
-                need_ptr.cast::<c_void>(),
-                destroy_feed as *const c_void,
-                0,
-            )
-        };
-        if need_id == 0 {
-            // SAFETY: connection failed; reclaim `need_ptr`.
-            drop(unsafe { Box::from_raw(need_ptr) });
-        }
-        let seek_ptr = Box::into_raw(Box::new(feed));
-        let seek_handler: unsafe extern "C" fn(*mut c_void, u64, *mut c_void) -> c_int =
-            on_appsrc_seek_data;
-        // SAFETY: connects `seek-data` on `source`; `destroy_feed` frees `seek_ptr` on destroy.
-        let seek_id = unsafe {
-            (ctx.api.g_signal_connect_data)(
-                source,
-                c"seek-data".as_ptr(),
-                seek_handler as *const c_void,
-                seek_ptr.cast::<c_void>(),
-                destroy_feed as *const c_void,
-                0,
-            )
-        };
-        if seek_id == 0 {
-            // SAFETY: connection failed; reclaim `seek_ptr`.
-            drop(unsafe { Box::from_raw(seek_ptr) });
-        }
-    }))
-    .ok();
-}
-
-unsafe extern "C" fn on_appsrc_need_data(
-    appsrc: *mut c_void,
-    length: c_uint,
-    user_data: *mut c_void,
-) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if appsrc.is_null() || user_data.is_null() {
-            return;
-        }
-        // SAFETY: `user_data` points to a live `Arc<AppSrcFeedCtx>` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<Arc<AppSrcFeedCtx>>() };
-        let Some(stream) = ctx.stream.get() else {
-            // SAFETY: `appsrc` is a live `GstAppSrc*`.
-            let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
-            return;
-        };
-        let total = stream.len();
-        let pos = ctx.offset.load(Ordering::Acquire);
-        if pos >= total {
-            // SAFETY: `appsrc` is a live `GstAppSrc*`.
-            let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
-            return;
-        }
-        let want = if length == 0 {
-            APPSRC_DEFAULT_CHUNK
-        } else {
-            (length as usize).clamp(4096, APPSRC_MAX_CHUNK)
-        };
-        let remaining = usize::try_from(total - pos).unwrap_or(APPSRC_MAX_CHUNK);
-        let mut buf = vec![0u8; want.min(remaining)];
-        let read = match stream.read_at(pos, &mut buf) {
-            Ok(n) if n > 0 => n.min(buf.len()),
-            _ => {
-                // SAFETY: `appsrc` is a live `GstAppSrc*`.
-                let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
-                return;
-            }
-        };
-        // SAFETY: `read <= buf.len()`; allocates a `GstBuffer` of `read` bytes, fills it from
-        // `buf[..read]`, and transfers ownership to `gst_app_src_push_buffer` (which unrefs the
-        // buffer even on non-OK flow returns).
-        unsafe {
-            let gst_buf = (ctx.api.gst_buffer_new_allocate)(ptr::null_mut(), read, ptr::null_mut());
-            if gst_buf.is_null() {
-                let _flow = (ctx.api.gst_app_src_end_of_stream)(appsrc);
-                return;
-            }
-            let _filled = (ctx.api.gst_buffer_fill)(gst_buf, 0, buf.as_ptr().cast::<c_void>(), read);
-            ctx.offset.store(pos.saturating_add(read as u64), Ordering::Release);
-            let _flow = (ctx.api.gst_app_src_push_buffer)(appsrc, gst_buf);
-        }
-    }))
-    .ok();
-}
-
-unsafe extern "C" fn on_appsrc_seek_data(
-    _appsrc: *mut c_void,
-    offset: u64,
-    user_data: *mut c_void,
-) -> c_int {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if user_data.is_null() {
-            return 0;
-        }
-        // SAFETY: `user_data` points to a live `Arc<AppSrcFeedCtx>` owned by the signal closure.
-        let ctx = unsafe { &*user_data.cast::<Arc<AppSrcFeedCtx>>() };
-        let Some(stream) = ctx.stream.get() else {
-            return 0;
-        };
-        if offset <= stream.len() {
-            ctx.offset.store(offset, Ordering::Release);
-            1
-        } else {
-            0
-        }
-    }))
-    .unwrap_or(0)
 }

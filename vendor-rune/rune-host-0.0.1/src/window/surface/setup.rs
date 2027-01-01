@@ -23,6 +23,8 @@ use super::{
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     /// Per-surface opt-in lifting Apple Silicon's default `8 MiB` retained-damage cap.
     #[doc(hidden)] pub retain_large_damage: bool,
+    /// Optional per-surface `El::cache` offscreen GPU layer budget override in bytes.
+    #[doc(hidden)] pub layer_cache_budget: Option<u64>,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     #[doc(hidden)] pub frame_latency: u32,
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
@@ -49,6 +51,13 @@ use super::{
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
     let answer = adjust(&mut config, translucent)?;
+    #[cfg(target_os = "linux")]
+    if params.frame_callback_paced {
+        let info = gpu.adapter.get_info();
+        let compositor = crate::gpu::pick::compositor_pci();
+        crate::gpu::pick::probe_wayland_cross_gpu_present(&info, &gpu.device, compositor.as_deref())
+            .map_err(SurfaceSetupError::unsupported)?;
+    }
     apply_wide_color_depth(surface, params.wide_color_depth);
     // A refused configuration (the driver's, or a device that is gone) leaves a surface wgpu
     // panics on its next drawable; on a live device with an automatic pick, the fallback chain
@@ -107,6 +116,9 @@ use super::{
         );
     }
     renderer.set_srgb_blend(effective_srgb_blend);
+    if let Some(bytes) = params.layer_cache_budget {
+        renderer.set_cache_budget(bytes);
+    }
     renderer.core.set_prewarm_effects_if_hooked(host_prewarm_effects(
         params.prewarm_effects,
         gpu.adapter.get_info().device_type,

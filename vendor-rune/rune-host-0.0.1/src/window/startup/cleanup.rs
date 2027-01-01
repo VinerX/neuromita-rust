@@ -19,9 +19,11 @@ impl Windows {
             } else {
                 self.reject_requested_opens();
             }
+            self.dispatch_window_txs(event_loop);
             self.focus_requested(event_loop);
         } else {
             self.reject_requested_opens();
+            self.drop_pending_window_txs();
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();
@@ -82,7 +84,13 @@ impl Windows {
             self.clipboard_watch.shutdown();
             self.memory_pressure.shutdown();
             self.network_watch.shutdown();
+            self.input_source_watch.shutdown();
             self.clock_watch.shutdown();
+        }
+        if !no_main && !exiting {
+            for host in self.hosts.iter_mut().flatten() {
+                host.reap_if_orphaned_owner();
+            }
         }
         let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
             self.hosts
@@ -90,7 +98,7 @@ impl Windows {
                 .enumerate()
                 .filter_map(|(i, h)| {
                     h.as_ref()
-                        .filter(|h| h.finished() && !h.keeps_loop() && h.key().is_none())
+                        .filter(|h| h.finished() && !h.keeps_loop() && h.key().is_none() && !h.is_retired_owner())
                         .map(|_| i)
                 })
                 .collect()
@@ -132,6 +140,7 @@ impl Windows {
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
             self.network_watch.sync(&self.hosts, &self.proxy);
+            self.input_source_watch.sync(&self.hosts, &self.proxy);
             self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
         if should_exit && !(ok && crate::quit::programmatic_quit()) {

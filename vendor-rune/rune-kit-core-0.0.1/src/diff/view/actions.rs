@@ -51,6 +51,18 @@ impl<S: 'static> DiffView<S> {
         self
     }
 
+    /// Hashes `version` into every memoised row's version (lines, notes, and hidden-lines gaps)
+    /// so rows rebuild when values captured by closures passed to `DiffView` change, while keeping
+    /// element identity, scroll position, and keyboard focus intact.
+    pub fn handlers_version(mut self, version: impl std::hash::Hash) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        1u8.hash(&mut h);
+        version.hash(&mut h);
+        self.handlers_version = h.finish();
+        self
+    }
+
     /// Called when a click, shift-click or drag on the line numbers ends, with the selection.
     pub fn on_select(mut self, f: impl Fn(&mut S, Option<LineRange>, &mut Tx) + 'static) -> Self {
         self.handlers.on_select = Some(Rc::new(f));
@@ -64,6 +76,12 @@ impl<S: 'static> DiffView<S> {
     /// Allow touch taps on code cells to toggle single-line selection (`false` by default).
     pub fn touch_select_code(mut self, on: bool) -> Self {
         self.touch_select_code = on;
+        self
+    }
+    /// Allow selecting lines by pressing or dragging the line-number gutter (`true` by default).
+    /// Pass `false` to omit the line-number drag handler and pointer cursor.
+    pub fn select_by_numbers(mut self, on: bool) -> Self {
+        self.select_by_numbers = on;
         self
     }
 
@@ -194,7 +212,7 @@ impl View {
 
 pub(super) fn bind_number_drag<S: 'static>(h: &DiffHandlers<S>, el: El, drag: GutterDrag) -> El {
     let (get, cbs) = (h.get_mut.clone(), (h.on_select.clone(), h.on_select_event.clone()));
-    el.on_drag(move |s: &mut S, d: &mut Drag, tx| {
+    el.touch_drag_axis(true).on_drag(move |s: &mut S, d: &mut Drag, tx| {
         let out = number_drag(get(s), d, tx, drag);
         emit_select(s, tx, drag.file, (&cbs.0, &cbs.1), out);
     })
@@ -265,9 +283,36 @@ fn emit_select<S>(s: &mut S, tx: &mut Tx, file: usize, cbs: SelCbs<'_, S>, out: 
         cb(s, DiffSelectEvent { file: f, phase }, tx);
     }
 }
-fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> SelectOut {
+fn number_drag(st: &mut DiffState, d: &mut Drag, tx: &Tx, drag: GutterDrag) -> SelectOut {
     let GutterDrag { file: f, at, side, unified, row_at } = drag;
     let ((before, unselect), (mut legacy, mut ended)) = ((st.selection(), st.unselecting()), (None, None));
+    if d.touch() {
+        // Vertical touch swipes pan the diff (via `touch_drag_axis(true)`) and deliver a cancelled
+        // `Phase::Up`. Defer selection until a non-cancelled tap release within the 8 pt slop.
+        const TAP_SLOP_SQ: f32 = 64.0;
+        let moved = d.dx * d.dx + d.dy * d.dy > TAP_SLOP_SQ;
+        match d.phase {
+            Phase::Down => {
+                d.data = 0.0;
+                return (None, None, None);
+            }
+            Phase::Move => {
+                if moved {
+                    d.data = 1.0;
+                }
+                return (None, None, None);
+            }
+            Phase::Up if d.cancelled() || d.data != 0.0 || moved => return (None, None, None),
+            Phase::Up => {
+                st.press_line(f, at, tx.mods().shift);
+                let unselect = st.unselecting();
+                let sel = st.release_line();
+                let ph = unselect.map_or(DiffSelectPhase::Ended(sel), DiffSelectPhase::SingleLineReclick);
+                let active = (!matches!(ph, DiffSelectPhase::SingleLineReclick(_)) && before != sel).then_some(sel);
+                return (Some(sel), active, Some(ph));
+            }
+        }
+    }
     match d.phase {
         Phase::Down => st.press_line(f, at, tx.mods().shift),
         Phase::Move => {

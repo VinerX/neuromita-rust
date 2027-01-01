@@ -216,6 +216,8 @@ pub trait WindowExtMacOS {
     fn set_borderless_game(&self, borderless_game: bool);
     fn is_borderless_game(&self) -> bool;
     fn cancel_pending_hide(&self);
+    /// Whether a `set_visible(false)` call is deferred while a native full-screen transition finishes.
+    fn has_pending_hide(&self) -> bool;
 
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSView>>;
@@ -255,6 +257,7 @@ pub trait WindowExtMacOS {
     fn take_ime_clauses(&self, preedit: &str) -> Vec<(Range<usize>, bool)>;
     fn take_ime_replacement(&self) -> Option<Range<usize>>;
     fn take_direct_commit(&self) -> Option<String>;
+    fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)>;
     fn take_key_commands(&self) -> Vec<String>;
     fn take_quick_look(&self) -> Option<(f64, f64)>;
     fn discard_marked_text(&self) -> bool;
@@ -284,6 +287,7 @@ impl WindowExtMacOS for Window {
     fn set_borderless_game(&self, borderless_game: bool) { on_macos!(self.inner.set_borderless_game(borderless_game), else { let _ = borderless_game; }) }
     fn is_borderless_game(&self) -> bool { on_macos!(self.inner.is_borderless_game(), else false) }
     fn cancel_pending_hide(&self) { on_macos!(self.inner.cancel_pending_hide(), else ()) }
+    fn has_pending_hide(&self) -> bool { on_macos!(self.inner.has_pending_hide(), else false) }
 
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSView>> {
@@ -364,6 +368,10 @@ impl WindowExtMacOS for Window {
 
     fn take_direct_commit(&self) -> Option<String> {
         on_macos!(self.inner.take_direct_commit(), else None)
+    }
+
+    fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)> {
+        on_macos!(self.inner.take_dead_key_preedit(), else None)
     }
 
     fn take_key_commands(&self) -> Vec<String> {
@@ -475,6 +483,19 @@ pub fn current_event_is_first_mouse() -> bool {
     }
 }
 
+/// Returns whether AppKit is actively inside `-[NSApplication sendEvent:]` for a `ScrollWheel`
+/// event on the current thread (`false` between events, unlike `NSApp.currentEvent`).
+pub fn is_dispatching_scroll_wheel() -> bool {
+    #[cfg(all(target_os = "macos", feature = "macos"))]
+    {
+        crate::macos::send_event::is_dispatching_scroll_wheel()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "macos")))]
+    {
+        false
+    }
+}
+
 /// Consumes non-`noop:` `doCommandBySelector:` selector names recorded for `window_id`, once.
 pub fn take_key_commands(window_id: WindowId) -> Vec<String> {
     #[cfg(all(target_os = "macos", feature = "macos"))]
@@ -550,6 +571,17 @@ pub fn set_standard_menu_action_handler(
     let _ = handler;
 }
 
+/// Registers the `validateMenuItem:` callback handled natively by `RuneView`.
+#[cfg(target_os = "macos")]
+pub fn set_standard_menu_validator(
+    validator: Option<fn(&rune_objc::app_kit::NSView, &rune_objc::app_kit::NSMenuItem) -> bool>,
+) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::set_standard_menu_validator(validator);
+    #[cfg(not(feature = "macos"))]
+    let _ = validator;
+}
+
 /// Registers the Dock menu provider invoked by `RuneApplicationDelegate::applicationDockMenu:`.
 #[cfg(target_os = "macos")]
 pub fn set_dock_menu_provider(
@@ -598,6 +630,36 @@ pub fn set_should_terminate_handler(handler: Option<fn() -> usize>) -> bool {
         let _ = handler;
         false
     }
+}
+
+/// Registers an optional main-thread callback consulted by
+/// `RuneApplicationDelegate::applicationWillTerminate:`. Returning `true` suppresses
+/// `LoopExiting` until the caller invokes [`trigger_internal_exit`].
+#[cfg(target_os = "macos")]
+pub fn set_will_terminate_defer_handler(handler: Option<fn() -> bool>) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::set_will_terminate_defer_handler(handler);
+    #[cfg(not(feature = "macos"))]
+    let _ = handler;
+}
+
+/// Registers an optional main-thread callback invoked at the start of
+/// `RuneApplicationDelegate::applicationDidFinishLaunching:`, before initial events are
+/// dispatched (while AppKit's launch Apple Event is still current).
+#[cfg(target_os = "macos")]
+pub fn set_did_finish_launching_handler(handler: Option<fn()>) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::set_did_finish_launching_handler(handler);
+    #[cfg(not(feature = "macos"))]
+    let _ = handler;
+}
+
+/// Synchronously runs `RuneApplicationDelegate`'s idempotent `LoopExiting` teardown on the main
+/// thread (used to finish a termination deferred by [`set_will_terminate_defer_handler`]).
+#[cfg(target_os = "macos")]
+pub fn trigger_internal_exit() {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::trigger_internal_exit();
 }
 
 /// Returns `true` when a non-Rune `NSApplicationDelegate` already implements
@@ -717,8 +779,23 @@ pub fn handle_macos_ctrl_key_down(
         false
     }
 }
+/// Delivers a synthetic `effectiveAppearance` KVO change dictionary to `window`'s
+/// `RuneWindowDelegate` appearance observer.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn deliver_appearance_kvo_change(
+    window: &rune_objc::app_kit::NSWindow,
+    change: &rune_objc::foundation::NSDictionary,
+) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::deliver_appearance_kvo_change(window, change);
+    #[cfg(not(feature = "macos"))]
+    let _ = (window, change);
+}
+
 #[doc(hidden)]
 pub use super::macos_quit_key::{
     QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,
 };
 pub use super::macos_quit_key::{QuitKeyPhase, set_quit_key_interception};
+pub mod work_interval;

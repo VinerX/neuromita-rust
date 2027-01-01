@@ -100,6 +100,7 @@ use super::*;
                 crate::render::loss_latch::GpuFailureKind::UncapturedError,
                 format!("uncaptured GPU error: {message}"),
             );
+            latch.note_gpu_detached();
         }
         print_once(&printed, message);
     }));
@@ -115,7 +116,8 @@ use super::*;
 /// Replaces the surface uncaptured-error logger when a prewarmed or parked device is adopted for
 /// headless rendering, matching the active backend's default behavior with no handler set
 /// (`metal::Shared::report` panics with the raw message; `ErrorHub::report` on other native
-/// backends ignores uncaptured errors, since `rune_gpu::Device` exposes no clear-handler method).
+/// backends panics with the formatted `Error` unless already unwinding, since `rune_gpu::Device`
+/// exposes no clear-handler method).
 #[doc(hidden)] pub fn restore_headless_uncaptured(device: &rune_gpu::Device, backend: rune_gpu::Backend) {
     if backend == rune_gpu::Backend::Metal {
         device.on_uncaptured_error(Arc::new(|error: rune_gpu::Error| match error {
@@ -125,7 +127,11 @@ use super::*;
         }));
         return;
     }
-    device.on_uncaptured_error(Arc::new(|_: rune_gpu::Error| {}));
+    device.on_uncaptured_error(Arc::new(|error: rune_gpu::Error| {
+        if !std::thread::panicking() {
+            panic!("{error}");
+        }
+    }));
 }
 
 /// Serializes in-process tests that emit or reset diagnostics while asserting exact per-tap

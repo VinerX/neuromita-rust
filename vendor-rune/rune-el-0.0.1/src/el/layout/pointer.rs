@@ -108,6 +108,17 @@ impl El {
     /// drawn rect, and hands what it composes to [`App::on_ime`](crate::App::on_ime). Put it on
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
+    ///
+    /// To coexist with focusable toolbar controls when the editor hears keys through unfocused
+    /// `AppSpec::on_key`, call [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only) on each
+    /// run of `view` (or [`El::keyboard_focus_only`] per control; opt controls that should still
+    /// take focus on click back in with [`El::focus_on_press`]). Pointer clicks then run
+    /// `on_press` without taking focus while `Tab`, modal focus,
+    /// [`Tx::focus`](crate::Tx::focus) and assistive technology still reach the toolbar; call
+    /// [`Tx::blur`](crate::Tx::blur) from a toolbar control's `on_press` (or on `Escape`) when a
+    /// keyboard-navigated press should hand typing back to the unfocused editor immediately.
+    /// Alternatively, make the editor surface itself [`El::focusable`] with [`El::on_key`] and
+    /// mark toolbar controls [`El::preserve_focus_on_press`].
     pub fn ime_cursor(mut self) -> Self {
         crate::el::used::mark_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
@@ -171,9 +182,93 @@ impl El {
         }
         self
     }
+    /// Ask the platform input method not to learn from or store text typed into this
+    /// [`text_input`](crate::text_input) or [`Self::ime_cursor`] caret, without masking the text
+    /// like [`Self::secure`].
+    ///
+    /// Useful for visible, non-password fields such as private-window searches, private chats,
+    /// recovery phrases, and one-time codes. Off by default (`false`), and always treated as on
+    /// for [`Self::secure`] fields (including fields inside a secure subtree) and
+    /// [`ImePurpose::Password`](crate::ImePurpose::Password) carets.
+    ///
+    /// This is a request, not a guarantee: individual input methods may ignore it.
+    ///
+    /// - **Android** (API 26+): sets `EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING` without
+    ///   changing `inputType`.
+    /// - **Wayland** (windows using `zwp_text_input_v3`): adds `content_hint.sensitive_data` while
+    ///   keeping the field's `content_purpose` and leaving `hidden_text` unset. Layer-shell
+    ///   overlays do not yet forward this hint.
+    /// - **iOS, macOS, Windows, X11, and web**: currently a no-op because public UIKit, AppKit,
+    ///   and HTML expose no non-masking no-learning hint, and Windows uses IMM32 rather than TSF
+    ///   input scopes. Pair with [`Self::autocorrect`], [`Self::autofill`], or
+    ///   [`Self::writing_tools`] when you also want to suppress suggestions, autofill, or Writing
+    ///   Tools.
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .single_line()
+    ///     .private_input(true);
+    /// ```
+    pub fn private_input(mut self, on: bool) -> Self {
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
+            input.private_input = on;
+        }
+        if on || self.cold.private_input {
+            self.cold_mut().private_input = on;
+        }
+        self
+    }
     /// Mark the drawn, ancestor-clipped rectangle as native overlay input. Does not add a handler.
     pub fn hit(mut self) -> Self {
         self.vis_flags.set(VisualFlags::HIT, true);
+        self
+    }
+
+    /// Expand this element's pointer hit-test target outward by `points` on all four sides without
+    /// changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// Non-finite and negative values are clamped to `0.0`, and passing `0.0` does not allocate
+    /// cold handler storage when unset. The expanded rect is still clipped by ancestor clips and
+    /// scrollports, and is counted by `a11y_audit`'s `SmallTarget` check. When two elements'
+    /// hit-slop regions overlap, the topmost target in paint order wins (later sibling over earlier
+    /// sibling, child over parent, and raised layers above lower layers).
+    pub fn hit_slop(self, points: f32) -> Self {
+        self.hit_slop_edges(points, points, points, points)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `x` points horizontally and `y`
+    /// points vertically without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_xy(self, x: f32, y: f32) -> Self {
+        self.hit_slop_edges(y, x, y, x)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `(top, right, bottom, left)`
+    /// points without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_edges(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        #[inline]
+        fn norm(v: f32) -> f32 {
+            if v.is_finite() && v > 0.0 { v } else { 0.0 }
+        }
+        let edges = [norm(top), norm(right), norm(bottom), norm(left)];
+        if edges == [0.0; 4] {
+            if self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.hit_slop != [0.0; 4])
+                && let Some(r) = self.handlers.get_mut_if_some().and_then(|h| h.rare_mut_if_some())
+            {
+                r.hit_slop = [0.0; 4];
+            }
+            return self;
+        }
+        self.handlers.hit_slop = edges;
         self
     }
 
@@ -300,8 +395,8 @@ impl El {
     }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
     /// `enter`, and `false` once it has stayed out for `leave`. A pass shorter than the delay
-    /// reports nothing, and a held button never starts the wait (a press during it cancels it;
-    /// the wait starts again when the pointer next moves). Losing window focus ends a shown hover
+    /// reports nothing. A press cancels the wait; a held button blocks it except after moving off
+    /// a pure [`Self::press_on_down`] trigger (such as a menu bar title). Blur ends a shown hover
     /// and cancels a wait; the pointer's next move over the window, still unfocused, starts the
     /// wait again, so tooltips and hover cards open in a window behind another. A sidebar that
     /// peeks open when the pointer rests at the window's edge uses `hover_delays(40 ms, 0)`.

@@ -71,12 +71,15 @@ pub(super) fn clear_subresource_aspect(
         });
         color.set_store_action(MTLStoreAction::Store);
     }
-    let Some(pass) = shared.clear_encoder(cb, &d) else {
+    // SAFETY: Caller passes an uncommitted `cb` with no active encoder, and `d` targets valid
+    // subresource `(mip, layer)` of a `RenderTarget` texture on `shared`'s device.
+    let Some(pass) = (unsafe { shared.clear_encoder(cb, &d) }) else {
         return false;
     };
     #[cfg(debug_assertions)]
     pass.set_label(Some(&NSString::from_str("rune metal clear")));
-    pass.end_encoding();
+    // SAFETY: `pass` was just created above and is ended exactly once here.
+    unsafe { pass.end_encoding() };
     true
 }
 
@@ -532,7 +535,10 @@ pub(super) fn encode_generate_mipmaps(
             return;
         }
         let Some(blit) = rec.blit("generate_mipmaps") else { return };
-        blit.generate_mipmaps_for_texture(raw);
+        // SAFETY: `validate_metal_blit` verified a color-renderable, filterable 2D texture,
+        // `tex.mips > 1` verified multiple mip levels, same-device ownership was checked above,
+        // and `blit` is an active encoder.
+        unsafe { blit.generate_mipmaps_for_texture(raw) };
         mark_range_initialized(rec, &tex, &(1..tex.mips), &(0..tex.layers));
         rec.drawable |= tex.drawable;
         if let Some(uses) = &tex.uses {

@@ -158,8 +158,33 @@ pub const SYMBOL_FAMILIES: &[&str] = &["Segoe UI Emoji"];
 // without one of them, a Latin combining mark Inter lacks (U+0335, U+0322) draws as tofu.
 // Current Noto releases name Symbols 2 with a space ("Noto Sans Symbols 2"), while older packages
 // used "Noto Sans Symbols2"; list both so either matches fontique's family lookup.
-#[cfg_attr(any(target_vendor = "apple", windows, target_os = "android"), allow(dead_code))]
+// Colour emoji loads separately on demand via `FallbackSlot::Emoji` and sits last, matching Apple,
+// so plain text-presentation symbols (such as `→` or `✓`) do not map or copy the emoji font.
+#[cfg_attr(any(target_vendor = "apple", windows, target_os = "android", target_arch = "wasm32"), allow(dead_code))]
 pub const LINUX_SYMBOL_FAMILIES: &[&str] = &[
+    "DejaVu Sans",
+    "Noto Sans",
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols2",
+    "Noto Sans Symbols",
+    "DejaVu Sans Mono",
+];
+#[cfg_attr(any(target_vendor = "apple", windows, target_arch = "wasm32"), allow(dead_code))]
+pub const LINUX_EMOJI_FAMILIES: &[&str] = &["Noto Color Emoji"];
+#[cfg(all(unix, not(target_vendor = "apple")))]
+const EMOJI_FAMILIES: &[&str] = LINUX_EMOJI_FAMILIES;
+#[cfg(target_os = "android")]
+pub const SYMBOL_FAMILIES: &[&str] = &[
+    "Roboto",
+    "Noto Sans",
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols2",
+    "Noto Sans Symbols",
+];
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub const SYMBOL_FAMILIES: &[&str] = LINUX_SYMBOL_FAMILIES;
+#[cfg(not(any(unix, windows)))]
+pub const SYMBOL_FAMILIES: &[&str] = &[
     "DejaVu Sans",
     "Noto Sans",
     "Noto Sans Symbols 2",
@@ -168,17 +193,6 @@ pub const LINUX_SYMBOL_FAMILIES: &[&str] = &[
     "DejaVu Sans Mono",
     "Noto Color Emoji",
 ];
-#[cfg(target_os = "android")]
-pub const SYMBOL_FAMILIES: &[&str] = &[
-    "Roboto",
-    "Noto Sans",
-    "Noto Sans Symbols 2",
-    "Noto Sans Symbols2",
-    "Noto Sans Symbols",
-    "Noto Color Emoji",
-];
-#[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
-pub const SYMBOL_FAMILIES: &[&str] = LINUX_SYMBOL_FAMILIES;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub const LINUX_SYMBOL_FONT_FILES: &[&str] = &[
     "dejavusans",
@@ -384,7 +398,7 @@ impl super::FontState {
             self.fonts.family(id).is_some_and(|fam| {
                 fam.fonts().iter().any(|face| {
                     face.charmap_index().charmap(face.blob().as_ref()).is_some_and(|map| {
-                        self.fallbacks.unresolved_chars.iter().any(|&ch| map.map(ch).is_some_and(|gid| gid != 0))
+                        self.fallbacks.unresolved_chars.iter().any(|&ch| face.allows_char(ch) && map.map(ch).is_some_and(|gid| gid != 0))
                     })
                 })
             })
@@ -555,6 +569,47 @@ impl super::FontState {
 /// gains only the files of the families text asks for, and its own families still come first.
 pub fn installed_family_files(name: &str) -> Vec<std::path::PathBuf> {
     platform::family_files(&[name])
+}
+
+/// The files of the fonts the platform falls back to for `chars` in `locale` (a BCP 47 tag),
+/// using CoreText on Apple platforms, DirectWrite on Windows, fontconfig on Linux/BSD, and
+/// `font_fallback.xml` / `fonts.xml` on Android. Returns an empty `Vec` when system fonts are
+/// disabled (`RUNE_SYSTEM_FONTS=off` or [`set_system_fonts`]`(false)`) or on `wasm32`.
+pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::path::PathBuf> {
+    if !system_fonts_enabled() || chars.is_empty() {
+        return Vec::new();
+    }
+    missing_char_family_files(chars, locale)
+}
+
+/// Resolves fallback font files for characters still uncovered after the active and symbol stacks.
+/// On Linux/BSD this runs fontconfig's script fallback followed by a bounded, cached per-character
+/// `FC_CHARSET` lookup; other platforms already resolve per character in `fallback_family_files`.
+fn missing_char_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::path::PathBuf> {
+    #[cfg(all(not(target_arch = "wasm32"), unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    { fontconfig::missing_char_family_files(chars, locale) }
+    #[cfg(not(all(not(target_arch = "wasm32"), unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    { platform::fallback_family_files(chars, locale) }
+}
+
+/// Non-blocking cache-only lookup of pre-mapped blobs for [`missing_char_family_files`].
+fn try_cached_missing_char_entries(
+    chars: &[char],
+    locale: Option<&str>,
+) -> Option<Vec<async_load::PreloadedFont>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (chars, locale);
+        Some(Vec::new())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    {
+        blobs::try_cached_paths(&fontconfig::try_cached_missing_char_family_files(chars, locale)?)
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(all(unix, not(target_vendor = "apple"), not(target_os = "android")))))]
+    {
+        blobs::try_cached_paths(&platform::try_cached_fallback_family_files(chars, locale)?)
+    }
 }
 
 pub use loaded_files::LoadedFiles;

@@ -197,6 +197,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub grid_color: Option<Color>,
     /// Single-element wall-clock dot-cycle grid (`El::dot_cycle`).
     #[doc(hidden)] pub dot_cycle: Option<Box<crate::el::DotCycle>>,
+    /// Externally shaped, positioned glyph run (`El::glyph_run`).
+    #[doc(hidden)] pub glyph_run: Option<Box<crate::el::GlyphRun>>,
     /// An RGBA image scaled into the element's rect, over the fill and shape.
     pub pixels: Option<crate::pixels::Pixels>,
     /// How `pixels` keeps its aspect ratio; `None` stretches it to the rect.
@@ -238,6 +240,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub cache_key: Option<u64>,
     /// The curve `El::scale` changes on.
     #[doc(hidden)] pub scale_motion: Option<Box<Anim>>,
+    /// The curve this element's text and icon colour changes on (`El::text_color_motion`).
+    #[doc(hidden)] pub text_color_motion: Option<Box<Anim>>,
     /// The curve `El::rotate` changes on.
     #[doc(hidden)] pub rotate_motion: Option<Box<Anim>>,
     /// The curve `El::rotate_y` changes on.
@@ -251,6 +255,8 @@ pub struct VisualRareExtra {
     /// `El::child_exit_opacity_motion`: explicit exit effects curve override (`opacity` and `blur`)
     /// for children removed in a commit.
     #[doc(hidden)] pub child_exit_opacity_motion: Option<Box<Anim>>,
+    /// `El::keep_own_exit`: ignore the parent's `child_exit` and exit curve overrides.
+    #[doc(hidden)] pub keep_own_exit: bool,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     #[doc(hidden)] pub enter_delay: f32,
     /// `El::exit_delay`: seconds a removed element holds at rest before its exit starts.
@@ -294,12 +300,16 @@ pub struct VisualRareExtra {
     /// Explicit Smart Invert exemption (`El::ignores_invert_colors`); `None` exempts untinted
     /// raster images, video/native surfaces, and hosted native views automatically.
     #[doc(hidden)] pub ignores_invert_colors: Option<bool>,
+    /// Inherited per-subtree font-smoothing override (`El::font_smoothing`); `None` inherits.
+    #[doc(hidden)] pub font_smoothing: Option<crate::text::FontSmoothing>,
     /// `El::blend_mode`: hardware-expressible composite blend mode (`Normal` adds zero layer cost).
     #[doc(hidden)] pub blend_mode: crate::blend_mode::BlendMode,
     /// `El::layer_filter`: sampling filter for transformed or isolated layer composites (`Linear` by default).
     #[doc(hidden)] pub layer_filter: crate::LayerFilter,
     /// `El::layer_mips`: opt-in mip-chain generation for transformed or isolated layers (`false` by default).
     #[doc(hidden)] pub layer_mips: bool,
+    /// `El::layer_isolated`: explicit offscreen group isolation (`false` by default).
+    #[doc(hidden)] pub layer_isolated: bool,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     #[doc(hidden)] pub paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -327,6 +337,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub rotate_x: f32,
     /// `El::perspective` distance in logical points (`0.0` means default `1000.0` pt).
     #[doc(hidden)] pub perspective: f32,
+    /// `El::perspective_origin`: vanishing point in normalized element-size units; `None` follows `origin`.
+    #[doc(hidden)] pub perspective_origin: Option<[f32; 2]>,
     /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
     /// edge right; `0.0` is upright.
     #[doc(hidden)] pub slant: f32,
@@ -338,6 +350,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub mask: Option<Box<LinearMask>>,
     /// Cold shutter motion-blur configuration (`El::motion_blur`, `live_motion_blur`).
     #[doc(hidden)] pub motion_blur: Option<Box<crate::el::motion::MotionBlur>>,
+    /// Cold composable layer/image effect chain (`El::render_effect`, `El::blur_mask`).
+    #[doc(hidden)] pub render_effect: Option<Box<rune_paint::RenderEffectChain>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
@@ -559,6 +573,7 @@ impl Empty for VisualRareExtra {
         grid_caret_color: None,
         grid_color: None,
         dot_cycle: None,
+        glyph_run: None,
         pixels: None,
         pixels_fit: None,
         pixels_wrap: None,
@@ -578,12 +593,14 @@ impl Empty for VisualRareExtra {
         group_motion: None,
         cache_key: None,
         scale_motion: None,
+        text_color_motion: None,
         rotate_motion: None,
         rotate_y_motion: None,
         rotate_x_motion: None,
         child_exit: None,
         child_exit_motion: None,
         child_exit_opacity_motion: None,
+        keep_own_exit: false,
         enter_delay: 0.0,
         exit_delay: 0.0,
         flight_fit: FlightFit::Cover,
@@ -605,9 +622,11 @@ impl Empty for VisualRareExtra {
         brightness_motion: None,
         color_matrix: None,
         ignores_invert_colors: None,
+        font_smoothing: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
         layer_filter: crate::LayerFilter::Linear,
         layer_mips: false,
+        layer_isolated: false,
         paint_contain: None,
         motion_snaps: false,
         reflow_motion: false,
@@ -621,11 +640,13 @@ impl Empty for VisualRareExtra {
         rotate_y: 0.0,
         rotate_x: 0.0,
         perspective: 0.0,
+        perspective_origin: None,
         slant: 0.0,
         affine: None,
         transform_3d: None,
         mask: None,
         motion_blur: None,
+        render_effect: None,
         mark: 0,
         screen_units: crate::el::ScreenUnitOverride::INHERIT,
         screen_box: false,
@@ -910,6 +931,7 @@ mod pool_tests {
             .screen_box(false)
             .layer_filter(crate::LayerFilter::Linear)
             .layer_mips(false)
+            .layer_isolated(false)
             .blend_mode(crate::BlendMode::Normal)
             .blur(0.0)
             .rotate(0.0)
@@ -1065,11 +1087,13 @@ mod pool_tests {
         reject("rotate_x", |c| c.rotate_x = 0.1);
         reject("rotate_y", |c| c.rotate_y = 0.1);
         reject("perspective", |c| c.perspective = 500.0);
+        reject("perspective_origin", |c| c.perspective_origin = Some([0.5, 0.5]));
         reject("slant", |c| c.slant = 0.1);
         reject("paint_contain", |c| c.paint_contain = Some(PaintContain::SelfOrigin));
         reject("blend_mode", |c| c.blend_mode = crate::blend_mode::BlendMode::Multiply);
         reject("layer_filter", |c| c.layer_filter = crate::LayerFilter::Nearest);
         reject("layer_mips", |c| c.layer_mips = true);
+        reject("layer_isolated", |c| c.layer_isolated = true);
         reject("cutouts", |c| c.cutouts.push([4.0, 4.0, 1.0, 2.0]));
         reject("motion_snaps", |c| c.motion_snaps = true);
         reject("reflow_motion", |c| c.reflow_motion = true);
@@ -1081,11 +1105,13 @@ mod pool_tests {
         reject("no_occlude", |c| c.no_occlude = true);
         reject("cache_key", |c| c.cache_key = Some(1));
         reject("ignores_invert_colors", |c| c.ignores_invert_colors = Some(true));
+        reject("font_smoothing", |c| c.font_smoothing = Some(crate::text::FontSmoothing::Off));
         reject("border_bottom", |c| c.border_bottom = Some(Color::WHITE));
         reject("border_dash", |c| c.border_dash = Some([2.0, 2.0]));
         reject("border_dash_phase", |c| c.border_dash_phase = 1.0);
         reject("enter_delay", |c| c.enter_delay = 0.1);
         reject("exit_delay", |c| c.exit_delay = 0.1);
+        reject("keep_own_exit", |c| c.keep_own_exit = true);
         reject("flight_in_place", |c| c.flight_in_place = true);
         reject("hold_landing", |c| c.hold_landing = true);
         reject("icon_stroke_scale", |c| c.icon_stroke_scale = 2.0);

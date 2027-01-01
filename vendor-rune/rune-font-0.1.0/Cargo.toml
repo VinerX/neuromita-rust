@@ -62,8 +62,16 @@ name = "conformance"
 path = "tests/conformance.rs"
 
 [[test]]
+name = "dos_hardening"
+path = "tests/dos_hardening.rs"
+
+[[test]]
 name = "feature_gates"
 path = "tests/feature_gates.rs"
+
+[[test]]
+name = "hvar_scalars"
+path = "tests/hvar_scalars.rs"
 
 [[test]]
 name = "metrics_and_names"
@@ -130,6 +138,8 @@ default-features = false
 
 [dev-dependencies.rune-deflate]
 path = '..\rune-deflate'
+features = ["std"]
+default-features = false
 
 [lints.clippy]
 assertions_on_constants = "allow"
@@ -170,4 +180,7 @@ unused_must_use = "deny"
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
-check-cfg = ["cfg(rune_wasm_split)"]
+check-cfg = [
+    "cfg(rune_wasm_split)",
+    "cfg(rune_strip_panics)",
+]

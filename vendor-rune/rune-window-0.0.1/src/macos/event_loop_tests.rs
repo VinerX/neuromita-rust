@@ -61,6 +61,10 @@ const CHILD_TESTS: &[ChildBody] = &[
         run_app_propagates_typed_panic_from_resumed_and_skips_exiting_on_main,
     ),
     (
+        "run_app_propagates_typed_panic_from_early_resumed_and_skips_callbacks",
+        run_app_propagates_typed_panic_from_early_resumed_and_skips_callbacks_on_main,
+    ),
+    (
         "run_app_returns_ok_on_clean_exit_after_exiting_runs",
         run_app_returns_ok_on_clean_exit_after_exiting_runs_on_main,
     ),
@@ -71,6 +75,14 @@ const CHILD_TESTS: &[ChildBody] = &[
     (
         "internal_exit_is_idempotent_and_suppresses_post_exit_events",
         internal_exit_is_idempotent_and_suppresses_post_exit_events_on_main,
+    ),
+    (
+        "unmark_text_commits_and_preserves_ime_document",
+        super::ime_tests::unmark_text_commits_and_preserves_ime_document_on_main,
+    ),
+    (
+        "intermediate_commit_preserves_order",
+        super::ime_tests::intermediate_commit_preserves_order_on_main,
     ),
     #[cfg(not(feature = "apple-private-apis"))]
     ("ctrl_tab_and_ctrl_shift_tab_deliver_to_rune_view", ctrl_tab::deliver_to_rune_view),
@@ -108,7 +120,7 @@ extern "C" fn run_event_loop_child() {
 #[unsafe(link_section = "__DATA,__mod_init_func")]
 static RUN_EVENT_LOOP_CHILD: extern "C" fn() = run_event_loop_child;
 
-fn run_child_expect(case: &str, expected_code: i32, requires_window_server: bool) {
+pub(super) fn run_child_expect(case: &str, expected_code: i32, requires_window_server: bool) {
     if requires_window_server && !window_server_session() {
         return;
     }
@@ -196,6 +208,67 @@ fn run_app_propagates_typed_panic_from_resumed_and_skips_exiting_on_main(_mtm: M
     let payload = caught.expect_err("panic in resumed must unwind out of run_app");
     assert_eq!(payload.downcast_ref::<TypedPanic>(), Some(&TypedPanic(1)));
     assert_eq!(handler.exiting_calls, 0, "exiting must not run after a resumed panic");
+}
+
+#[derive(Default)]
+struct EarlyResumedPanicHandler {
+    panicked: bool,
+    callbacks_after_panic: usize,
+    exiting_calls: usize,
+}
+
+impl ApplicationHandler for EarlyResumedPanicHandler {
+    fn new_events(&mut self, _: &ActiveEventLoop, _: crate::event::StartCause) {
+        if self.panicked {
+            self.callbacks_after_panic += 1;
+        }
+    }
+
+    fn resumed(&mut self, _: &ActiveEventLoop) {
+        if self.panicked {
+            self.callbacks_after_panic += 1;
+            return;
+        }
+        self.panicked = true;
+        panic_any(TypedPanic(13003));
+    }
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {
+        if self.panicked {
+            self.callbacks_after_panic += 1;
+        }
+    }
+
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if self.panicked {
+            self.callbacks_after_panic += 1;
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.exiting_calls += 1;
+        if self.panicked {
+            self.callbacks_after_panic += 1;
+        }
+    }
+}
+
+fn run_app_propagates_typed_panic_from_early_resumed_and_skips_callbacks_on_main(
+    _mtm: MainThreadMarker,
+) {
+    // Leave activation policy unset so `applicationWillFinishLaunching:` dispatches init early.
+    let mut builder = EventLoop::builder();
+    builder
+        .with_init_before_finish_launching(true)
+        .with_default_menu(false)
+        .with_activate_ignoring_other_apps(false);
+    let event_loop = builder.build().expect("build early-init EventLoop");
+    let mut handler = EarlyResumedPanicHandler::default();
+    let caught = catch_unwind(AssertUnwindSafe(|| event_loop.run_app(&mut handler)));
+    let payload = caught.expect_err("panic in early resumed must unwind out of run_app");
+    assert_eq!(payload.downcast_ref::<TypedPanic>(), Some(&TypedPanic(13003)));
+    assert_eq!(handler.callbacks_after_panic, 0, "no callbacks may run after an early panic");
+    assert_eq!(handler.exiting_calls, 0, "exiting must not run after an early resumed panic");
 }
 
 struct CleanExitHandler {
@@ -639,7 +712,7 @@ mod ctrl_tab {
         let block = RcBlock::new(|ev: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor block.
             let code = unsafe { ev.as_ref() }.key_code();
-            if matches!(code, VK_TAB | VK_ESCAPE) {
+            if matches!(code, Some(VK_TAB | VK_ESCAPE)) {
                 MONITOR_HITS.set(MONITOR_HITS.get() + 1);
                 ptr::null_mut()
             } else {
@@ -780,6 +853,15 @@ fn run_app_propagates_typed_panic_from_exiting() {
 #[test]
 fn run_app_propagates_typed_panic_from_resumed_and_skips_exiting() {
     run_child_expect("run_app_propagates_typed_panic_from_resumed_and_skips_exiting", 0, true);
+}
+
+#[test]
+fn run_app_propagates_typed_panic_from_early_resumed_and_skips_callbacks() {
+    run_child_expect(
+        "run_app_propagates_typed_panic_from_early_resumed_and_skips_callbacks",
+        0,
+        true,
+    );
 }
 
 #[test]

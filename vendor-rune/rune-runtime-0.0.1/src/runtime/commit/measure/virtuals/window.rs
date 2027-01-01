@@ -65,6 +65,17 @@ impl Measurement<'_> {
         let v = self.virtuals.get_mut(path).expect("inserted above");
         let target = if input.keys_trusted {
             input.prefix_target.filter(|&t| t > v.keys.len())?
+        } else if let Some(t) = input.prefix_target.filter(|&t| t > v.keys.len())
+            && input.frame0_prefix_cap.is_none()
+            && !input.restored
+            && !input.force_all
+            && input.has_version
+            && v.grid_cols == input.target_grid_cols
+            && v.grid_full_rows == *input.target_full_rows
+        {
+            let matched = input.probed_prefix.unwrap_or_else(|| input.rows.common_prefix_len(state, &v.keys));
+            if matched != v.keys.len() { return None; }
+            t
         } else if input.frame0_prefix_cap.is_none()
             && !input.restored
             && !input.force_all
@@ -146,9 +157,6 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: AxisScrollCtx<'_>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
         let grid_spec = el.cold.virtual_grid.filter(|g| g.is_active());
         let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.effective_axes());
-        if !horizontal && grid_spec.is_none() {
-            assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
-        }
         let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
         let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, anchor_off_top: scroll_anchor_off_top, enclosing_growth, .. } = scroll_ctx;
         let old_scroll = self.tree.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
@@ -329,6 +337,7 @@ impl Measurement<'_> {
             Some(rows) => {
                 let ctx = prefix::PrefixContext {
                     commits: self.commits, committing: self.committing, state_unchanged: self.state_unchanged,
+                    hold_windows: self.hold_windows,
                     pass: self.pass, focused: self.focused, path, el, v, rows, estimate, offset,
                     raw_scroll_offset, target_grid_cols, has_target_full_rows: target_full_rows.is_some(),
                     restored, pinned, held, force_all, eager_fill, is_rtl,
@@ -498,7 +507,7 @@ impl Measurement<'_> {
             && source.is_some_and(|rows| v.keys.len() < rows.count);
         v.prefix_bootstrap = if prefix_bootstrapped && let Some(rows) = source {
             Some(prefix::build_prefix_bootstrap(
-                v, rows, state, estimate, el.cold.virtual_rows_append_only, prev_prefix_total, prev_append_probes,
+                v, rows, state, estimate, el.cold.virtual_rows_append_only, prev_prefix_total, prev_append_probes.filter(|_| version == prev_version),
             ))
         } else {
             None
@@ -570,7 +579,7 @@ impl Measurement<'_> {
             Some(snap) => cold::grid_col_needs(v, snap, &grid_x_pre, col_sx_changed),
             None => (false, 0.0, false),
         };
-        let held_window = self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !keep_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !col_geom_changed && !grid_needs_col && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned);
+        let held_window = self.hold_windows && !restored && (same || had_prefix_extended) && !sole_changed && !overscan_changed && !keep_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !col_geom_changed && !grid_needs_col && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_mounted_window(offset, pinned);
         if held_window {
             v.hold(offset, pinned);
         } else {

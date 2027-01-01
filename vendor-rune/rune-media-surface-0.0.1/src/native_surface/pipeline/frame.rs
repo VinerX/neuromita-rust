@@ -16,7 +16,7 @@ struct Uniforms {
     clip: [f32; 4],
     fade: [u32; 4],
     // format (0 RGB [BGRA/Rgba16Float], 1 NV12 video, 2 NV12 full, 3 P010 video, 4 P010 full),
-    // matrix+gamut+invert flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut, bit 6 Smart Invert),
+    // matrix+gamut+alpha+invert flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut, bit 4 premultiplied alpha, bit 6 Smart Invert),
     // transfer (0/1 lin sRGB/BT.709, 2/3 srgb_blend sRGB/BT.709, 4/5 lin/srgb Linear, 6/7 lin/srgb PQ, 8/9 lin/srgb HLG),
     // alpha.
     color: [f32; 4],
@@ -87,6 +87,10 @@ pub(super) fn surface_draw_visible(rect: [f32; 4], clip: [f32; 4], viewport: [f3
     x1 > x0 && y1 > y0
 }
 
+/// Color-flag bit in `video.wgsl` (`u.color.y`) marking RGB frames whose channels are already
+/// premultiplied by alpha in their encoded transfer space (e.g. CoreVideo `PremultipliedAlpha`).
+pub(super) const COLOR_FLAG_PREMULTIPLIED: u32 = 16;
+
 pub(super) fn color_uniform(
     format: Format,
     color: ColorInfo,
@@ -99,13 +103,7 @@ pub(super) fn color_uniform(
         0.0
     };
     [
-        match format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => 0.0,
-            Format::Nv12Video => 1.0,
-            Format::Nv12Full => 2.0,
-            Format::P010Video => 3.0,
-            Format::P010Full => 4.0,
-        },
+        format.shader_code() as f32,
         match color.matrix {
             Matrix::Bt601 => 0.0,
             Matrix::Bt709 => 1.0,
@@ -234,6 +232,19 @@ impl SurfaceRenderer {
         draws: &[SurfaceDraw],
         viewport: (u32, u32),
     ) {
+        self.prepare_with_overrides(device, queue, draws, viewport, None);
+    }
+
+    /// Like [`Self::prepare`], optionally substituting a pre-rendered GPU texture per draw.
+    #[doc(hidden)]
+    pub fn prepare_with_overrides(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        draws: &[SurfaceDraw],
+        viewport: (u32, u32),
+        mut overrides: Option<&mut super::SurfaceOverrideFn<'_>>,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             *self.queries_used.get_mut() = false;
@@ -287,6 +298,7 @@ impl SurfaceRenderer {
                 continue;
             }
             let key = d.surface.key();
+            let allow_direct_ycbcr = overrides.is_none();
             let imported = {
                 let ex = self.staging.as_deref_mut().expect("initialized");
                 self.importer.import_for_draw_with_pool(
@@ -297,6 +309,7 @@ impl SurfaceRenderer {
                     frame,
                     revision,
                     byte_delta.as_ref(),
+                    allow_direct_ycbcr,
                 )
             };
             let Ok(Some((imported, imported_revision, retired_tex))) = imported else {
@@ -307,23 +320,68 @@ impl SurfaceRenderer {
                     p.binding.get_mut().unwrap_or_else(|e| e.into_inner()).binds.retain(|(tex, _, _)| &tex[0] != retired);
                 }
             }
-            let f = &imported.frame;
-            let display = f.meta.display;
-            let upright = display.display_size();
-            let crop = display.crop();
+            let ov = overrides.as_deref_mut().and_then(|cb| {
+                cb(&d.surface, &ImportedSurface { imported: imported.clone(), mirrored, revision: imported_revision })
+            });
+            let meta = super::post::SampledMeta::resolve(&imported.frame, mirrored, ov.as_ref());
+            let ov_planes = ov.as_ref().map(|o| [o.texture.clone(), o.texture.clone()]);
+            let sample_textures = ov_planes.as_ref().unwrap_or(&imported.textures);
+            let ov_tex = ov.map(|o| o.texture);
+            let has_override = ov_tex.is_some();
+            let upright = meta.upright;
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.place);
             let filter = d.filter;
             let sampler = match filter { ImageFilter::Linear => &self.sampler, ImageFilter::Nearest => &self.sampler_nearest };
-            let exact = display.sample_aspect().is_square()
+            let exact = meta.square_sar
                 && (image[2] - upright[0] as f32).abs() < 0.001
                 && (image[3] - upright[1] as f32).abs() < 0.001
                 && (image[0] - image[0].round()).abs() < 0.001
                 && (image[1] - image[1].round()).abs() < 0.001;
             // Under Nearest, zero source dimensions keep `video.wgsl`'s tap count at 1x1 so
             // downscaling also point-samples once at mip level 0 instead of averaging taps.
-            let sampling_dims = match filter {
-                ImageFilter::Linear => [crop.width as f32, crop.height as f32],
-                ImageFilter::Nearest => [0.0, 0.0],
+            #[cfg(target_os = "android")]
+            let active_ycbcr = if has_override { None } else { imported.ycbcr.as_ref() };
+            #[cfg(target_os = "android")]
+            let ycbcr_layout = match active_ycbcr {
+                Some(ycbcr) => {
+                    let cache = self.ycbcr_pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
+                    let res = cache
+                        .layout_for(device, ycbcr)
+                        .and_then(|l| cache.pipeline_for(device, ycbcr, self.target_format, Blend::SourceOver).map(|_| l));
+                    match res {
+                        Ok(l) => Some(l),
+                        Err(err) => {
+                            d.surface.set_error(Some(err));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            #[cfg(not(target_os = "android"))]
+            let ycbcr_layout: Option<rune_gpu::BindGroupLayout> = None;
+            let sampling_dims = {
+                #[cfg(target_os = "android")]
+                if active_ycbcr.is_some() {
+                    android::abi::ycbcr_sampling_dims(meta.crop_size, filter == ImageFilter::Nearest)
+                } else {
+                    match filter { ImageFilter::Linear => meta.crop_size, ImageFilter::Nearest => [0.0, 0.0] }
+                }
+                #[cfg(not(target_os = "android"))]
+                match filter {
+                    ImageFilter::Linear => meta.crop_size,
+                    ImageFilter::Nearest => [0.0, 0.0],
+                }
+            };
+            let crop_uniform = {
+                #[cfg(target_os = "android")]
+                if active_ycbcr.is_some() {
+                    android::abi::normalize_ycbcr_crop(meta.crop_px, imported.frame.size)
+                } else {
+                    meta.crop_px
+                }
+                #[cfg(not(target_os = "android"))]
+                { meta.crop_px }
             };
             let u = Uniforms {
                 viewport: [viewport.0 as f32, viewport.1 as f32, 0.0, 0.0],
@@ -332,16 +390,26 @@ impl SurfaceRenderer {
                 radii: d.radii,
                 clip: d.clip,
                 fade: d.fade,
-                color: color_uniform(f.format, f.color, self.srgb_blend, d.opacity),
+                color: {
+                    let mut c = color_uniform(meta.format, meta.color, self.srgb_blend, d.opacity);
+                    #[cfg(target_os = "android")]
+                    if let Some(ycbcr) = active_ycbcr {
+                        c[0] = if ycbcr.opaque_alpha { 1.0 } else { 0.0 };
+                    }
+                    if meta.premultiplied_alpha {
+                        c[1] += COLOR_FLAG_PREMULTIPLIED as f32;
+                    }
+                    c
+                },
                 sampling: [
                     if exact { 1.0 } else { 0.0 },
                     sampling_dims[0],
                     sampling_dims[1],
-                    if mirrored { 1.0 } else { 0.0 },
+                    if meta.mirrored { 1.0 } else { 0.0 },
                 ],
-                orient: f.orient.0.map(f32::from),
-                hdr: hdr::hdr_uniform(f.color.transfer, f.hdr_peak_nits, effective_headroom),
-                crop: display.crop_pixel_rect(),
+                orient: meta.orient,
+                hdr: hdr::hdr_uniform(meta.color.transfer, meta.hdr_peak_nits, effective_headroom),
+                crop: crop_uniform,
             };
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
@@ -368,7 +436,7 @@ impl SurfaceRenderer {
                 let uniform_changed = binding.uniform_cache.update_full(uniform_bytes, staging_lost);
                 if should_replace_uniform(*p.uniform_encoded_epoch.get_mut(), submit_epoch, uniform_changed) {
                     binding.uniform = create_uniform_buffer(device, &uniform_bytes);
-                    binding.bind = bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures);
+                    binding.bind = make_bind_group(device, &self.layout, ycbcr_layout.as_ref(), sampler, &binding.uniform, sample_textures);
                     binding.binds.clear();
                     *p.uniform_encoded_epoch.get_mut() = UNENCODED_EPOCH;
                 } else {
@@ -380,10 +448,13 @@ impl SurfaceRenderer {
                         );
                     }
                     let prev_filter = p.filter;
-                    let textures_changed = !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures;
+                    let textures_changed = super::post::textures_changed(&p.imported, p.override_tex.as_ref(), &imported, ov_tex.as_ref());
                     if prev_filter != filter || textures_changed {
-                        let same_stream = p.imported.frame.size == imported.frame.size
+                        let same_stream = p.override_tex.is_none()
+                            && !has_override
+                            && p.imported.frame.size == imported.frame.size
                             && p.imported.frame.format == imported.frame.format
+                            && p.imported.ycbcr_id() == imported.ycbcr_id()
                             && std::mem::discriminant(&p.imported.frame.source) == std::mem::discriminant(&imported.frame.source);
                         if !same_stream { binding.binds.clear(); }
                         let next_bind = if same_stream && imported.reusable {
@@ -392,9 +463,9 @@ impl SurfaceRenderer {
                                 .position(|(t, flt, _)| *flt == filter && *t == imported.textures)
                                 .and_then(|i| binding.binds.remove(i))
                                 .map(|entry| entry.2)
-                                .unwrap_or_else(|| bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures))
+                                .unwrap_or_else(|| make_bind_group(device, &self.layout, ycbcr_layout.as_ref(), sampler, &binding.uniform, sample_textures))
                         } else {
-                            bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures)
+                            make_bind_group(device, &self.layout, ycbcr_layout.as_ref(), sampler, &binding.uniform, sample_textures)
                         };
                         let prev_exported = self.staging.as_deref().is_some_and(|e| e.byte_rings.is_exported(key, &p.imported.textures[0]));
                         let old = std::mem::replace(&mut binding.bind, next_bind);
@@ -406,12 +477,13 @@ impl SurfaceRenderer {
                 }
                 if p.surface.key() != d.surface.key() { p.surface_id = d.surface.id(); }
                 p.imported = imported;
+                p.override_tex = ov_tex;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
                 p.filter = filter;
             } else {
                 let uniform = create_uniform_buffer(device, &uniform_bytes);
-                let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
+                let bind = make_bind_group(device, &self.layout, ycbcr_layout.as_ref(), sampler, &uniform, sample_textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -424,6 +496,7 @@ impl SurfaceRenderer {
                         binds: std::collections::VecDeque::new(),
                     }),
                     imported,
+                    override_tex: ov_tex,
                     surface: d.surface.clone(),
                     surface_id: d.surface.id(),
                     rect: d.rect,
@@ -456,7 +529,7 @@ impl SurfaceRenderer {
                 d.clip,
                 [0.0, 0.0, viewport.0 as f32, viewport.1 as f32],
             );
-            let effective_delta = (imported_revision == revision)
+            let effective_delta = (!has_override && imported_revision == revision)
                 .then_some(byte_delta)
                 .flatten();
             tracked.push(TrackedSurfaceDraw::from_prepared(
@@ -647,7 +720,22 @@ impl SurfaceRenderer {
                     let device = self.importer.device();
                     let next_uniform = create_uniform_buffer(device, &binding.uniform_cache.bytes);
                     let sampler = match p.filter { ImageFilter::Linear => &self.sampler, ImageFilter::Nearest => &self.sampler_nearest };
-                    let next_bind = bind_group(device, &self.layout, sampler, &next_uniform, &p.imported.textures);
+                    let ov_planes = p.override_tex.as_ref().map(|t| [t.clone(), t.clone()]);
+                    #[cfg(target_os = "android")]
+                    let ycbcr_layout = if p.override_tex.is_none()
+                        && let Some(ycbcr) = &p.imported.ycbcr
+                    {
+                        self.ycbcr_pipelines
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .layout_for(device, ycbcr)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let ycbcr_layout: Option<rune_gpu::BindGroupLayout> = None;
+                    let next_bind = make_bind_group(device, &self.layout, ycbcr_layout.as_ref(), sampler, &next_uniform, ov_planes.as_ref().unwrap_or(&p.imported.textures));
                     retired = Some((
                         std::mem::replace(&mut binding.uniform, next_uniform),
                         std::mem::replace(&mut binding.bind, next_bind),
@@ -686,6 +774,21 @@ impl SurfaceRenderer {
         format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
+        #[cfg(target_os = "android")]
+        if self.draws[index].override_tex.is_none()
+            && let Some(ycbcr) = &self.draws[index].imported.ycbcr
+        {
+            let pipe = self
+                .ycbcr_pipelines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pipeline_for(&self.device, ycbcr, format, blend);
+            if let Ok(pipe) = pipe {
+                pass.set_pipeline(&pipe);
+                self.bind_and_draw(pass, index);
+            }
+            return;
+        }
         pass.set_pipeline(if blend == Blend::PlusLighter {
             let (f, pipeline) = self.additive.as_ref().expect("prepared dissolve surface");
             assert_eq!(*f, format);
@@ -702,6 +805,24 @@ impl SurfaceRenderer {
         });
         self.bind_and_draw(pass, index);
     }
+}
+
+#[inline]
+fn make_bind_group(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    ycbcr_layout: Option<&rune_gpu::BindGroupLayout>,
+    sampler: &rune_gpu::Sampler,
+    uniform: &rune_gpu::Buffer,
+    textures: &[rune_gpu::Texture; 2],
+) -> rune_gpu::BindGroup {
+    #[cfg(target_os = "android")]
+    if let Some(ycbcr_layout) = ycbcr_layout {
+        return android::ycbcr_bind_group(device, ycbcr_layout, uniform, &textures[0]);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = ycbcr_layout;
+    bind_group(device, layout, sampler, uniform, textures)
 }
 
 fn bind_group(

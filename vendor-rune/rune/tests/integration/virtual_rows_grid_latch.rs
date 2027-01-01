@@ -206,10 +206,15 @@ fn optional_subsystem_features_stay_default_and_desktop_shell_on() {
     let full_runtime = feature_entries(&rune_manifest, "full-runtime");
     let web_browser = feature_entries(&rune_manifest, "web-browser");
     let icons = feature_entries(&rune_manifest, "icons");
+    let virtual_list = feature_entries(&rune_manifest, "virtual-list");
 
     assert!(
         icons.iter().any(|f| f == "rune-runtime-paint/icons"),
         "`icons` must forward `rune-runtime-paint/icons`: {icons:?}"
+    );
+    assert!(
+        virtual_list.iter().any(|f| f == "css-grid"),
+        "`virtual-list` must imply `css-grid` for `El::virtual_grid*`: {virtual_list:?}"
     );
     for feat in [
         "animated-icons",
@@ -234,5 +239,70 @@ fn optional_subsystem_features_stay_default_and_desktop_shell_on() {
             !web_browser.iter().any(|f| f == feat),
             "`web-browser` must omit `{feat}`"
         );
+    }
+}
+
+#[test]
+fn virtual_rows_builds_and_sizes_in_fixed_and_growing_scroll_viewports() {
+    #[derive(Clone, Copy)]
+    struct Case {
+        fixed: bool,
+        with_growth: bool,
+    }
+
+    fn view(s: &Case, _: &mut Cx<Case>) -> El {
+        let list = col().key("list").scroll(ScrollSpec::default());
+        let list = if s.fixed {
+            list.size(300.0, 400.0)
+        } else {
+            list.w_full().grow(1.0).min_h(0.0)
+        };
+        let rows = col().key("rows").w_full();
+        let rows = if s.with_growth {
+            rows.growth(GrowthSpec::default())
+        } else {
+            rows
+        };
+        let rows = rows.virtual_rows(
+            10,
+            50.0,
+            |_: &Case, i| format!("row-{i}").into(),
+            |_: &Case, _| el().w_full().h(50.0),
+        );
+        col().w_full().h_full().child(list.child(rows))
+    }
+
+    for fixed in [true, false] {
+        for with_growth in [true, false] {
+            let mut rt = Runtime::new(
+                Case { fixed, with_growth },
+                view,
+                (300.0, 400.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            for _ in 0..24 {
+                if !rt.frame(1.0 / 60.0) {
+                    break;
+                }
+            }
+            let list_rect = rt.presented("list").expect("list presented").0;
+            let rows_rect = rt.presented("rows").expect("rows presented").0;
+            let built = (0..10)
+                .filter(|i| rt.presented(&format!("row-{i}")).is_some())
+                .count();
+            assert!(
+                (list_rect[3] - 400.0).abs() < 0.5,
+                "fixed={fixed} with_growth={with_growth}: expected 400 px list, got {list_rect:?}"
+            );
+            assert!(
+                (rows_rect[3] - 500.0).abs() < 0.5,
+                "fixed={fixed} with_growth={with_growth}: expected 500 px rows, got {rows_rect:?}"
+            );
+            assert_eq!(
+                built, 10,
+                "fixed={fixed} with_growth={with_growth}: expected 10 of 10 rows built"
+            );
+        }
     }
 }

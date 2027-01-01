@@ -9,64 +9,8 @@
 use crate::El;
 use crate::Tx;
 
-/// Options for [`Tx::scroll_to_glide`].
-///
-/// Fields are private so options can be added without breaking callers.
-/// `ScrollGlide::default()` (and [`ScrollGlide::new`]) matches [`Tx::scroll_to`]: glides on
-/// [`crate::tok::motion::GLIDE`], reports [`crate::ScrollSource::Programmatic`], and clamps
-/// distant trips to within two viewports of the target before starting the spring.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollGlide {
-    spring: crate::Spring,
-    hand: bool,
-    pre_jump: bool,
-}
-
-impl Default for ScrollGlide {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScrollGlide {
-    /// Default glide options: [`crate::tok::motion::GLIDE`], programmatic source, and the
-    /// two-viewport pre-jump clamp enabled (matching [`Tx::scroll_to`]).
-    pub const fn new() -> Self {
-        Self {
-            spring: crate::tok::motion::GLIDE,
-            hand: false,
-            pre_jump: true,
-        }
-    }
-
-    /// Glides on `spring` instead of [`crate::tok::motion::GLIDE`] (matching
-    /// [`Tx::scroll_to_with`]).
-    pub const fn spring(mut self, spring: crate::Spring) -> Self {
-        self.spring = spring;
-        self
-    }
-
-    /// Treats the glide as hand-driven input when `on` is `true` (matching
-    /// [`Tx::scroll_to_with_hand`]): reports [`crate::ScrollSource::Direct`] in
-    /// [`El::on_scroll_offset`], releases hover hold mid-glide, dismisses open help tooltips,
-    /// and cancels any held press inside the scrolled viewport.
-    pub const fn hand(mut self, on: bool) -> Self {
-        self.hand = on;
-        self
-    }
-
-    /// Whether distant targets first cut to within two viewports of the target before starting
-    /// the spring (`true` by default, matching [`Tx::scroll_to`]).
-    ///
-    /// Pass `false` to glide continuously from the currently displayed offset on both axes,
-    /// leaving the offset unchanged on `frame(0.0)` and animating from there on subsequent
-    /// timed frames. Reduced motion, [`Tx::instant`], and settled frames still jump directly
-    /// to the target.
-    pub const fn pre_jump(mut self, on: bool) -> Self {
-        self.pre_jump = on;
-        self
-    }
-}
+mod glide;
+pub use glide::{ScrollAlign, ScrollGlide};
 
 /// Options for [`Tx::fling_with`].
 ///
@@ -331,8 +275,8 @@ impl Tx {
         self.push_scroll_bottom(key.into(), false);
     }
     /// Page the scroll viewport keyed `key` (or the one containing it) by `pages` pages, down
-    /// for positive, as Page Up and Page Down do: a page is 90% of its height, the move is
-    /// instant and clamped, and a `stick_bottom` viewport that lands on its end follows it
+    /// for positive, as Page Up and Page Down do. Follows the viewport's [`crate::KeyScroll`]
+    /// (by default 90% of its height and instant), clamped; a `stick_bottom` viewport that lands on its end follows it
     /// again. An app routes the page keys itself with it, e.g. from a composer's
     /// `on_input_key` to the message list.
     #[inline] pub fn scroll_page(&mut self, key: impl Into<String>, pages: i32) {
@@ -434,8 +378,10 @@ impl Tx {
     }
     #[inline(never)] fn push_scroll_glide(&mut self, key: String, x: f32, y: f32, options: ScrollGlide) {
         let mut req = crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y)))
-            .glide(options.spring).pre_jump(options.pre_jump);
-        if options.hand { req = req.source(crate::ScrollSource::Direct).by_hand(); }
+            .pre_jump(options.uses_pre_jump());
+        let curve = options.motion_curve();
+        if !curve.is_instant() { req = req.glide_curve(curve); }
+        if options.is_hand() { req = req.source(crate::ScrollSource::Direct).by_hand(); }
         self.cold_mut().scroll_offsets.push(req);
     }
     /// Turns mouse-wheel notch easing on or off for this window from now on, as
@@ -505,6 +451,34 @@ impl Tx {
     /// `Range::getBoundingClientRect()`). Instant; any momentum or glide stops.
     #[inline] pub fn scroll_key_center_at(&mut self, key: impl Into<String>, center_y: f32) {
         self.push_scroll_anchored(key.into(), f64::from(center_y), crate::runtime::ScrollKeyAnchor::CenterSnapped);
+    }
+    /// Move the vertical scroll viewport keyed `viewport` (or the nearest one containing it) so
+    /// the element, virtual row, or [`crate::TextHighlight`] keyed `key` inside it sits with its
+    /// top `at` points below the viewport's top (clamped to the content's ends), and keep holding
+    /// it there across subsequent commits, virtual-row mounts and measurements, prepends, row
+    /// height changes, and viewport resizes.
+    ///
+    /// Detaches `stick_bottom` while active (including when clamped at the bottom or before the
+    /// content overflows) and also holds at the top of the content. If `key` is not in the
+    /// viewport yet (for example while a page is still loading), the hold waits and lands once it
+    /// appears. `"row/mark"` targets an element or highlight inside `row`, including an unmounted
+    /// virtual row.
+    ///
+    /// The hold ends on the first vertical user scroll gesture (wheel, trackpad, touch, or
+    /// scrollbar drag), key scroll, another vertical programmatic scroll on that viewport,
+    /// [`Tx::release_hold`], or when the viewport unmounts; sibling viewports are unaffected.
+    /// Observe whether a hold is active via [`crate::ScrollPos::held`] (from
+    /// [`El::on_scroll_offset`], [`El::on_scroll_offset_state`], or [`Tx::read_scroll_offset`]).
+    /// Missing viewports, empty keys, and non-finite `at` values are quiet no-ops.
+    #[inline] pub fn hold_key_at(&mut self, viewport: impl Into<String>, key: impl Into<String>, at: f32) {
+        self.push_scroll_hold(viewport.into(), Some((key.into(), f64::from(at))));
+    }
+    /// Release any active [`Tx::hold_key_at`] anchor on the vertical scroll viewport keyed
+    /// `viewport` (or the nearest one containing it) without changing its current scroll offset.
+    /// A `stick_bottom` viewport stays detached where it stands until scrolled back to its end.
+    /// Missing viewports and viewports without an active hold are quiet no-ops.
+    #[inline] pub fn release_hold(&mut self, viewport: impl Into<String>) {
+        self.push_scroll_hold(viewport.into(), None);
     }
     /// Stop any running glide, momentum or wheel ease on both axes of the scroll viewport keyed
     /// `key` (or the nearest one containing it), holding it at its current offset, and drop any
@@ -749,10 +723,28 @@ impl Tx {
     #[inline(never)] fn push_scroll_anchored(&mut self, key: String, at: f64, anchor: crate::runtime::ScrollKeyAnchor) {
         self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(key, at, anchor));
     }
+    /// Atomically shifts a scroll viewport's current offset by `offset_delta` and any in-flight
+    /// smooth-scroll destination (glide or notched wheel ease) by `target_delta` (`[x, y]` in
+    /// points) without flushing layout or cancelling momentum.
+    ///
+    /// When `offset_delta != target_delta` during a notched wheel ease, the ease is retargeted to
+    /// its shifted destination without rescaling. Under [`Tx::live_only`], upper-bound clamping is
+    /// deferred until the next layout commit updates the viewport's maximum scroll offset.
+    /// Non-finite delta components are treated as `0.0`.
+    #[inline] pub fn shift_scroll_ends(&mut self, key: impl Into<String>, offset_delta: [f32; 2], target_delta: [f32; 2]) {
+        self.push_scroll_shift(key.into(), offset_delta, target_delta);
+    }
+    #[inline(never)] fn push_scroll_shift(&mut self, key: String, offset_delta: [f32; 2], target_delta: [f32; 2]) {
+        let defer = self.live_only;
+        self.cold_mut().scroll_shifts.push((key, offset_delta, target_delta, defer));
+    }
     #[inline(never)] fn push_scroll_stop(&mut self, key: String) { self.cold_mut().scroll_stops.push(key); }
     #[inline(never)] fn push_scroll_fling(&mut self, key: String, velocity: [f32; 2], options: ScrollFling) {
         self.cold_mut().scroll_flings.push((key, velocity, options));
     }
     #[inline(never)] fn push_scroll_release(&mut self, key: String) { self.cold_mut().scroll_releases.push(key); }
+    #[inline(never)] fn push_scroll_hold(&mut self, viewport: String, op: Option<(String, f64)>) {
+        self.cold_mut().scroll_holds.push((viewport, op));
+    }
     #[inline(never)] fn push_keep_on_screen(&mut self, key: String) { self.cold_mut().keep_on_screen.push(key); }
 }

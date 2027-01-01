@@ -78,6 +78,7 @@ struct LayerHostCore {
     gpu: Arc<Gpu>,
     surface: Option<AttachedSurface>,
     renderer: Renderer,
+    subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     damage: EmbedDamage,
     clock: FrameClock,
     suspended: bool,
@@ -87,6 +88,8 @@ struct LayerHostCore {
     wide_color_blend: crate::WideColorBlend,
     wide_color_depth: crate::WideColorDepth,
     frame_latency: Option<u32>,
+    #[cfg_attr(not(any(target_os = "android", target_vendor = "apple")), allow(dead_code))] requested_features: rune_gpu::Features,
+    #[cfg(any(target_os = "android", target_vendor = "apple"))] explicit_gpu: bool,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "android")]
     has_presented: bool,
@@ -148,6 +151,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        requested_features: rune_gpu::Features,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
@@ -164,6 +168,7 @@ impl LayerHostCore {
             gpu,
             surface: Some(AttachedSurface { surface, config, pending_resize_px: None, #[cfg(target_vendor = "apple")] copy_src: Default::default(), #[cfg(target_vendor = "apple")] layer }),
             renderer,
+            subtree_readbacks: Default::default(),
             damage: EmbedDamage::default(),
             clock: FrameClock::new(now),
             suspended: vp.suspended,
@@ -173,6 +178,8 @@ impl LayerHostCore {
             wide_color_blend,
             wide_color_depth,
             frame_latency,
+            requested_features,
+            #[cfg(any(target_os = "android", target_vendor = "apple"))] explicit_gpu: false,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,
@@ -199,6 +206,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        requested_features: rune_gpu::Features,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let (config, vp, srgb_blend) = Self::configure_embed_surface(
             &gpu,
@@ -214,7 +222,7 @@ impl LayerHostCore {
             "embedded native surface has no supported wgpu surface configuration",
         )?;
         Self::finish_from_configured(
-            gpu, surface, #[cfg(target_vendor = "apple")] layer, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
+            gpu, surface, #[cfg(target_vendor = "apple")] layer, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, requested_features,
         )
     }
 
@@ -224,6 +232,7 @@ impl LayerHostCore {
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
+        rt.set_subtree_capture_hosted(true);
         rt.set_outline_gliding(self.gpu.outline_gliding());
         rt.set_transparent(self.transparent);
         if self.transparent {
@@ -243,7 +252,7 @@ impl LayerHostCore {
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         } else if !self.reblend(rt, &mut || {}) {
             let msg = "embedded layer surface could not follow the runtime's blend mode";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, rt.window_key(), msg);
         }
     }
@@ -300,7 +309,7 @@ impl LayerHostCore {
     }
 
     fn emit_configure_failed(rt: &RuntimeCore, msg: &str) {
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, rt.window_key(), msg);
     }
 
@@ -474,8 +483,7 @@ pub struct LayerHost<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
-    observability: crate::frame::stage::HostObservability,
-    stage_seq: u64,
+    observability: embed_frame::EmbedObservability,
     wake: Waker,
     rt: Box<Runtime<S>>,
 }
@@ -511,6 +519,7 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) fn set_boxed_compositor(&mut self, compositor: Box<dyn Compositor<S>>) {
         crate::gpu::register_wgsl_compiler();
         self.rt.track_marks = true;
+        self.core.requested_features |= compositor.features();
         self.compositor = Some(compositor);
     }
 
@@ -519,7 +528,7 @@ impl<S: 'static> LayerHost<S> {
         obs: crate::frame::stage::WindowObservability,
         window: Option<&str>,
     ) {
-        self.observability = crate::frame::stage::new_host_observability(obs, window);
+        self.observability.set(obs, window);
     }
 
     pub(crate) fn enable_system_clipboard(&mut self) {
@@ -605,7 +614,7 @@ impl<S: 'static> LayerHost<S> {
         }
         rt.rest();
         self.core.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
-        let released_damage = self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        let released_damage = self.core.renderer.give_back_runtime(rt, all);
         if all {
             self.core.damage.reset();
             rune_gpu::health::poll(&self.core.gpu.device, rune_gpu::PollType::Poll).ok();
@@ -631,7 +640,11 @@ impl<S: 'static> LayerHost<S> {
         }
         _ = self.receive_clipboard();
         _ = self.receive_frame_captures();
-        let out = embed_frame::run_embed_frame_at(self, target);
+        { let c = &mut *self.core; _ = embed_frame::subtree::poll(self.rt.core_mut(), &mut c.subtree_readbacks, Some(&c.gpu)); }
+        let obs = self.observability.begin(self.suspended());
+        let mut out = embed_frame::run_embed_frame_in_scope(self, target);
+        self.observability.finish(obs, &out, target, self.rt.core());
+        { let can_submit = !self.suspended(); let c = &mut *self.core; embed_frame::subtree::after_frame(self.rt.core_mut(), &mut c.subtree_readbacks, &c.gpu, &mut c.renderer, &self.wake, can_submit, &mut out.animating); }
         self.flush_clipboard();
         out
     }
@@ -656,14 +669,6 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     #[cfg(target_vendor = "apple")]
     fn steps_before_acquire(&self) -> bool {
         self.core.gpu.backend() == rune_gpu::Backend::Metal && !self.core.gpu.is_lost()
-    }
-    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
-        let seq = (!self.suspended() && self.observability.wants_stages()).then(|| {
-            let seq = self.stage_seq;
-            self.stage_seq = self.stage_seq.wrapping_add(1);
-            seq
-        });
-        self.observability.scope_stages(seq)
     }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }
@@ -771,6 +776,7 @@ use options::select_embed_alpha_mode;
 mod apple;
 #[cfg(target_vendor = "apple")]
 pub use apple::prewarm;
+#[cfg(target_os = "ios")] pub(crate) use apple::prewarm_with_features;
 #[cfg(target_os = "ios")]
 mod erased;
 #[cfg(target_os = "ios")]

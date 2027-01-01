@@ -27,7 +27,6 @@ use rune_objc::{
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
-use std::sync::{Mutex, PoisonError};
 
 /// `AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation`.
 const NOTIFY_OTHERS_ON_DEACTIVATION: usize = 1;
@@ -57,11 +56,6 @@ unsafe extern "C" {
 /// Whether this backend can open real OS audio devices.
 pub(super) const IS_SUPPORTED: bool = true;
 
-/// Reference count of live iOS `AudioOutput` sinks holding a playback session activation.
-/// Serialized by a mutex so activation and final deactivation cannot interleave across opens,
-/// rebinds, and drops.
-static ACTIVE_PLAYBACK_SESSIONS: Mutex<usize> = Mutex::new(0);
-
 struct IosSessionInfo {
     timing: CoreAudioOutputTiming,
     output_channels: u16,
@@ -70,15 +64,13 @@ struct IosSessionInfo {
 /// RAII lease on an activated iOS playback `AVAudioSession`. Deactivates the shared session with
 /// `NotifyOthersOnDeactivation` when the final lease drops (including on `AudioQueue` open
 /// failure), unless an active voice session (`PlayAndRecord`) owns the category.
-struct IosSessionLease {
+pub(crate) struct IosSessionLease {
     _private: (),
 }
 
 impl Drop for IosSessionLease {
     fn drop(&mut self) {
-        let mut active = ACTIVE_PLAYBACK_SESSIONS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut active = rune_core::ios_audio_session::lock();
         *active = active.saturating_sub(1);
         if *active == 0 {
             deactivate_playback_session();
@@ -289,9 +281,7 @@ fn deactivate_playback_session() {
 fn activate_and_query_session(
     spec: &ReopenSpec,
 ) -> Result<(IosSessionInfo, IosSessionLease), AudioOutputError> {
-    let mut active = ACTIVE_PLAYBACK_SESSIONS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut active = rune_core::ios_audio_session::lock();
     let info = autoreleasepool(|| {
         let cls = lookup_class(c"AVAudioSession").ok_or_else(|| {
             AudioOutputError::OpenFailed("AVAudioSession class is unavailable".to_owned())
@@ -357,13 +347,56 @@ fn activate_and_query_session(
     Ok((info, IosSessionLease { _private: () }))
 }
 
+/// Acquires a shared, reference-counted `AVAudioSessionCategoryPlayback` lease without
+/// downgrading an active `AVAudioSessionCategoryPlayAndRecord` voice session.
+pub(crate) fn acquire_playback_session() -> Result<IosSessionLease, String> {
+    let mut active = rune_core::ios_audio_session::lock();
+    autoreleasepool(|| {
+        let cls = lookup_class(c"AVAudioSession")
+            .ok_or_else(|| "AVAudioSession class is unavailable".to_owned())?;
+        // SAFETY: `AVAudioSession.sharedInstance` is a process-lifetime singleton and its
+        // category and activation selectors match AVFAudio's Objective-C signatures.
+        unsafe {
+            let raw: *mut AnyObject = msg_send![cls, sharedInstance];
+            let session = Retained::retain_raw(raw)
+                .ok_or_else(|| "AVAudioSession sharedInstance returned nil".to_owned())?;
+            if !is_play_and_record_category(&session) {
+                let mut err: *mut NSError = ptr::null_mut();
+                let ok: BOOL = msg_send![
+                    &session,
+                    setCategory: AVAudioSessionCategoryPlayback,
+                    mode: AVAudioSessionModeDefault,
+                    options: 0usize,
+                    error: &raw mut err
+                ];
+                if !from_objc_bool(ok) {
+                    return Err(format!(
+                        "AVAudioSession setCategory failed: {}",
+                        error_message(err)
+                    ));
+                }
+            }
+            let mut active_err: *mut NSError = ptr::null_mut();
+            let active_ok: BOOL = msg_send![&session, setActive: YES, error: &raw mut active_err];
+            if !from_objc_bool(active_ok) {
+                return Err(format!(
+                    "AVAudioSession setActive failed: {}",
+                    error_message(active_err)
+                ));
+            }
+            Ok(())
+        }
+    })?;
+    *active += 1;
+    drop(active);
+    Ok(IosSessionLease { _private: () })
+}
+
 /// Attempts to reactivate the shared iOS `AVAudioSession` after an interruption without tearing
 /// down the live `AudioQueue` first. Returns `true` if iOS granted activation and `false` if
 /// another higher-priority session still holds audio (so the caller can remain `Interrupted`).
 pub(super) fn try_reactivate_session() -> bool {
-    let _active = ACTIVE_PLAYBACK_SESSIONS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _active = rune_core::ios_audio_session::lock();
     autoreleasepool(|| {
         let Some(cls) = lookup_class(c"AVAudioSession") else {
             return false;

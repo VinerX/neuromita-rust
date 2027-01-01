@@ -36,7 +36,7 @@ impl OverlayCore {
             use winit::platform::windows::WindowAttributesExtWindows;
             // DirectComposition draws the overlay (`Gpu::instance`); without a redirection bitmap
             // nothing under it paints the window black.
-            attrs = attrs.with_skip_taskbar(true).with_undecorated_shadow(false).with_no_redirection_bitmap(true);
+            attrs = attrs.with_skip_taskbar(true).with_undecorated_shadow(false).with_no_redirection_bitmap(true).with_drag_and_drop(false);
         }
         #[cfg(target_os = "macos")]
         {
@@ -130,6 +130,7 @@ impl OverlayCore {
         self.surface.made(live);
         #[cfg(not(target_os = "macos"))]
         self.surface.park(Backing::Window(window));
+        self.sync_raw_handles();
         Some(())
     }
 
@@ -176,14 +177,17 @@ impl OverlayCore {
                 let Some(Live {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_present,
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    native_views,
                     alpha, surface, backing, ..
                 }) = self.surface.take_live() else { return };
                 // The surface goes before the device that made it and the window it draws into.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                drop(wayland_present);
+                drop((native_views, wayland_present));
                 drop(alpha);
                 drop(surface);
                 self.surface.park(backing);
+                self.sync_raw_handles();
             }
         }
         // The device goes to the next surface rather than with this one; one another

@@ -6,9 +6,10 @@ mod a11y_visual;
 mod clock;
 #[doc(hidden)] pub mod display_features;
 pub mod edr_headroom;
-#[doc(hidden)] pub mod keyboard_inset;
+#[doc(hidden)] pub mod input_source; #[doc(hidden)] pub mod keyboard_inset;
 mod keymap;
 mod locale;
+mod native_view;
 #[doc(hidden)] pub mod network_status;
 pub mod provided;
 #[doc(hidden)] pub mod shader_status;
@@ -34,7 +35,7 @@ impl Default for Env {
 /// `Cx::focus_ring`, `Cx::help_look`, `Cx::press_cursor`, `Cx::disabled_cursor`, `Cx::web_focus`,
 /// `Cx::press_on_return`, `Cx::press_on_space_release`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
 /// `Cx::no_focus_rescue`, `Cx::keyboard_focus_only`, `Cx::force_focus_rings`, `Cx::mark_texts`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub struct ViewDefaults {
     pub foreground: Option<Color>,
     #[doc(hidden)] pub focus_ring: Option<crate::el::Outline>,
@@ -48,9 +49,9 @@ impl Default for Env {
     #[doc(hidden)] pub focus_into_popovers: bool,
     pub option_tab: bool,
     #[doc(hidden)] pub no_focus_rescue: bool,
-    pub keyboard_focus_only: bool, pub keyboard_shift: KeyboardShift,
+    pub keyboard_focus_only: bool, pub controls_preserve_focus_on_press: bool, pub labelled_buttons_keep_text: bool, pub keyboard_shift: KeyboardShift,
     #[doc(hidden)] pub force_focus_rings: bool,
-    pub marks: Rc<[super::TextMark]>,
+    pub marks: Rc<[super::TextMark]>, #[doc(hidden)] pub default_transition: Option<rune_motion::Transition>,
 }
 
 pub use rune_core::Waker;
@@ -111,6 +112,7 @@ impl PrimaryPointer {
     pub system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     #[doc(hidden)] pub window_backdrop: crate::WindowBackdrop,
     pub window_backdrop_supported: u8,
+    #[doc(hidden)] pub native_view_under_supported: bool,
     #[doc(hidden)] pub renderer_kind: crate::RendererKind,
     pub render_tier: Option<crate::RenderTier>,
     #[doc(hidden)] pub gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
@@ -134,6 +136,7 @@ impl PrimaryPointer {
     #[doc(hidden)] pub system_languages: Option<Rc<[String]>>,
     pub system_hour_cycle: Option<crate::HourCycle>,
     #[doc(hidden)] pub system_reduced_motion: bool,
+    #[doc(hidden)] pub natural_scrolling: Option<bool>,
     pub double_click_interval: f64,
     #[doc(hidden)] pub pointer_locked: bool,
     pub window_focused: bool, pub window_focused_read: std::cell::Cell<bool>,
@@ -164,7 +167,7 @@ impl PrimaryPointer {
     pub edr_headroom_read: std::cell::Cell<bool>,
     #[doc(hidden)] pub shader_statuses: shader_status::ShaderStatusCell,
     pub shader_status_reads: std::cell::RefCell<Vec<u64>>,
-    #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, #[doc(hidden)] pub network_status_read: std::cell::Cell<bool>,
+    #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, #[doc(hidden)] pub network_status_read: std::cell::Cell<bool>, #[doc(hidden)] pub input_source: Rc<crate::InputSource>, #[doc(hidden)] pub input_source_gen: Rc<std::cell::Cell<u64>>, #[doc(hidden)] pub input_source_read: std::cell::Cell<bool>,
     pub clock_generation: Rc<std::cell::Cell<u64>>, pub clock_generation_read: std::cell::Cell<bool>,
     #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub shortcuts_inhibit_status_read: std::cell::Cell<bool>, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: std::cell::Cell<bool>,
     pub wall_now_ns: Rc<std::cell::Cell<i128>>,
@@ -247,7 +250,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read), (&self.blur_allowed_read, &other.blur_allowed_read), (&*self.keyboard_inset_read, &*other.keyboard_inset_read),
+            (&self.network_status_read, &other.network_status_read), (&self.input_source_read, &other.input_source_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read), (&self.blur_allowed_read, &other.blur_allowed_read), (&*self.keyboard_inset_read, &*other.keyboard_inset_read),
         ] {
             dst.set(dst.get() || src.get());
         }
@@ -285,6 +288,7 @@ impl CxCore {
         self.app_menu_title = None;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
+        self.native_view_under_supported = false;
         self.renderer_kind = crate::RendererKind::Gpu;
         self.render_tier = None;
         self.gpu_adapter_info = None;
@@ -301,6 +305,7 @@ impl CxCore {
         has_native_menubar -> bool => has_native_menubar;
         keep_awake -> bool => keep_awake;
         window_backdrop -> crate::WindowBackdrop => window_backdrop;
+        native_view_under_supported -> bool => native_view_under_supported;
         renderer_kind -> crate::RendererKind => renderer_kind;
         render_tier -> Option<crate::RenderTier> => render_tier;
         safe_area -> [f32; 4] => safe_area;
@@ -308,6 +313,7 @@ impl CxCore {
         system_increased_contrast -> bool => system_increased_contrast;
         system_reduced_transparency -> bool => system_reduced_transparency;
         system_reduced_motion -> bool => system_reduced_motion;
+        natural_scrolling -> Option<bool> => natural_scrolling;
         system_text_scale -> f32 => system_text_scale;
         large_content_viewer_enabled -> bool => large_content_viewer_enabled;
         pointer_locked -> bool => pointer_locked;
@@ -683,6 +689,10 @@ impl<S> Cx<S> {
         pub fn system_reduced_transparency() -> bool;
         /// The host's OS accessibility preference, independent of this commit's override.
         pub fn system_reduced_motion() -> bool;
+        /// Whether the OS's natural scrolling setting is on (`com.apple.swipescrolldirection` on
+        /// macOS, `None` where the platform does not expose it or headless unless set). A change
+        /// re-runs the view and its memos.
+        pub fn natural_scrolling() -> Option<bool>;
         /// The double-click interval (seconds) Rune uses to count consecutive presses
         /// ([`Tx::press_clicks`](crate::Tx::press_clicks), [`Drag::clicks`](crate::Drag::clicks))
         /// and trigger [`El::on_double_press`](crate::El::on_double_press): the OS setting on

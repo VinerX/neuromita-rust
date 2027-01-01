@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::edit::ImeText;
+use crate::edit::{Ime, ImeText};
 use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp};
 use crate::runtime::selection::field_lines_lazy::{FocusedFieldLinesOrLazy, WeakParagraphLayout};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
@@ -129,6 +129,8 @@ pub(crate) struct ActiveSession {
     pub(crate) traits: TextTraits,
     pending_traits: Option<TextTraits>,
     pub(crate) doc: TextDoc,
+    /// Oldest pre-reconcile shadow document awaiting UIKit's `*WillChange:` notification.
+    prev_doc: std::cell::RefCell<Option<TextDoc>>,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
     lines_lazy: Option<LazyFieldLines>,
@@ -137,6 +139,13 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
+    /// Takes the pre-reconcile shadow document snapshot recorded before
+    /// [`SessionEffect::NotifyDocumentChanged`], if any.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn take_prev_doc(&self) -> Option<TextDoc> {
+        self.prev_doc.borrow_mut().take()
+    }
+
     fn reuse_ref(&self) -> Option<(FieldLinesStamp, &[u8])> {
         if let Some(lazy) = &self.lines_lazy {
             Some((lazy.stamp(), lazy.content_bytes()))
@@ -174,6 +183,19 @@ impl ActiveSession {
         match &self.lines_lazy {
             Some(lazy) => lazy.closest_position_to_point(&self.doc, point, clamp_range),
             None => geometry::closest_position_to_point(&self.doc, &self.lines, point, clamp_range),
+        }
+    }
+
+    /// Closest full-field UTF-8 byte offset to `point`, without clamping to `self.doc`'s current
+    /// paragraph window.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn closest_field_byte_to_point(&self, point: (f32, f32)) -> Option<usize> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.closest_field_byte_to_point(&self.doc, point),
+            None => {
+                let full_bytes = self.lines_reuse.as_ref().map(|(_, b)| b.as_ref());
+                geometry::closest_field_byte_to_point(&self.doc, &self.lines, full_bytes, point)
+            }
         }
     }
 
@@ -379,6 +401,24 @@ pub(crate) fn sample_runtime_for(
     }
 }
 
+/// Moves a `PlainField` session's caret to a full-field UTF-8 byte offset.
+///
+/// In-window offsets update `doc` synchronously via [`TextDoc::set_selected_range`]. Offsets
+/// outside `doc`'s current paragraph window finish any open composition and emit
+/// [`Ime::Select`] directly so the next post-frame reconcile shifts the window to follow.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn select_caret_field_byte(doc: &mut TextDoc, field_byte: usize) -> Vec<KeyboardEdit> {
+    if doc.kind() != DocKind::PlainField {
+        return Vec::new();
+    }
+    if let Some(pos) = doc.offset_of(field_byte) {
+        return doc.set_selected_range(pos, pos);
+    }
+    let mut edits = doc.unmark_text();
+    edits.push(KeyboardEdit::Ime(Ime::Select(field_byte..field_byte)));
+    edits
+}
+
 fn doc_kind_for(target: &KeyboardTarget, traits: TextTraits) -> DocKind {
     match target {
         KeyboardTarget::Field { .. } if traits.secure_text_entry => DocKind::SecureField,
@@ -484,6 +524,7 @@ impl SessionManager {
                     traits,
                     pending_traits: None,
                     doc,
+                    prev_doc: std::cell::RefCell::new(None),
                     caret_rect: snapshot.caret_rect,
                     lines,
                     lines_lazy,
@@ -527,6 +568,7 @@ impl SessionManager {
             .preedit
             .as_ref()
             .map(|(s, c)| (s.as_str(), *c));
+        let before_doc = cur.prev_doc.borrow().is_none().then(|| cur.doc.clone());
         let reconciled = cur.doc.reconcile(
             next_traits.single_line,
             next_traits.return_inserts_newline,
@@ -539,6 +581,9 @@ impl SessionManager {
         let sentinel_changed =
             !cur.doc.is_composing() && cur.doc.set_delete_sentinel(next_traits.delete_sentinel);
         if reconciled || sentinel_changed {
+            if let Some(prev) = before_doc {
+                *cur.prev_doc.borrow_mut() = Some(prev);
+            }
             out.effects
                 .push(SessionEffect::NotifyDocumentChanged { id: cur.id });
         }

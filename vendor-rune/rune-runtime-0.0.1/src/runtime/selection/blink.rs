@@ -3,12 +3,14 @@
 //! A focused text field (or `El::caret_browsing(true)` selectable text) paints its caret solid on
 //! focus and after every edit, caret move, selection change, IME update, or window refocus. While
 //! idle in an active window (`window_focused == Some(true)`) or a visible non-activating overlay
-//! (`KeyPolicy::None`) with reduced motion off, blinking enabled by both the OS and the element,
-//! and a collapsed non-composing caret:
+//! (`KeyPolicy::None`) with blinking enabled by both the OS and the element, and a collapsed
+//! non-composing caret:
 //! - Hard blink (`BlinkMode::Hard`) alternates between `Visible` and `Hidden` at the platform's
-//!   on/off periods, requesting one render-side wake per transition (`BlinkEffect::WakeAt`).
+//!   on/off periods (including under reduced motion, since each OS exposes a dedicated cursor-blink
+//!   setting), requesting one render-side wake per transition (`BlinkEffect::WakeAt`).
 //! - Smooth pulse (`BlinkMode::Pulse`, configured via `CaretStyle::pulse`) eases opacity with a
-//!   cosine curve in `[PULSE_MIN_ALPHA, 1.0]` driven continuously without view rebuilds.
+//!   cosine curve in `[PULSE_MIN_ALPHA, 1.0]` driven continuously without view rebuilds, and stays
+//!   solid when reduced motion is enabled.
 //!
 //! Both modes rest solid after `IDLE_TIMEOUT_SECS` so a forgotten window stops waking/drawing.
 
@@ -21,7 +23,9 @@ use crate::platform::caret_blink::CaretBlinkTiming;
 
 /// Seconds of caret inactivity after which blinking/pulsing rests solid so a forgotten window
 /// stops waking or animating.
-#[doc(hidden)] pub const IDLE_TIMEOUT_SECS: f64 = 60.0;
+#[doc(hidden)] pub use rune_core::runtime_pods::caret_blink::{
+    DEFAULT_IDLE_TIMEOUT_SECS as IDLE_TIMEOUT_SECS, idle_timeout_secs,
+};
 /// Minimum opacity reached at the midpoint (`period * 0.5`) of a smooth caret pulse.
 #[doc(hidden)] pub const PULSE_MIN_ALPHA: f32 = 0.15;
 const EPS: f64 = 1e-9;
@@ -109,8 +113,9 @@ impl CaretFingerprint {
 /// Explicit phase of the caret blink/pulse state machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[doc(hidden)] pub enum BlinkState {
-    /// No blinking or pulsing caret is active (unfocused, headless, reduced motion, OS blink
-    /// disabled, `El::caret_blink(false)`, range selection, IME composing, or caret clipped out).
+    /// No blinking or pulsing caret is active (unfocused, headless, OS blink disabled,
+    /// `CaretStyle::pulse` under reduced motion, `El::caret_blink(false)`, range selection, IME
+    /// composing, or caret clipped out).
     #[default]
     Inactive,
     /// Hard blink: caret is painted visible; flips to `Hidden` (or `Resting`) at `due`.
@@ -175,13 +180,13 @@ enum Phase {
     Resting,
 }
 
-fn sample_phase(started: f64, now: f64, timing: CaretBlinkTiming) -> Phase {
+fn sample_phase(started: f64, now: f64, timing: CaretBlinkTiming, timeout: f64) -> Phase {
     let elapsed = (now - started).max(0.0);
-    if elapsed + EPS >= IDLE_TIMEOUT_SECS {
+    if elapsed + EPS >= timeout {
         return Phase::Resting;
     }
     let period = timing.on + timing.off;
-    let idle_at = started + IDLE_TIMEOUT_SECS;
+    let idle_at = started + timeout;
     let cycles = ((elapsed + EPS) / period).floor();
     let cycle_start = started + cycles * period;
     let pos = (now - cycle_start).max(0.0);
@@ -202,6 +207,12 @@ fn sample_phase(started: f64, now: f64, timing: CaretBlinkTiming) -> Phase {
 impl CaretBlink {
     /// Pure state transition returning wake effects instead of performing them directly.
     #[doc(hidden)] pub fn step(&mut self, event: BlinkEvent) -> Effects<BlinkEffect> {
+        self.step_with_timeout(event, idle_timeout_secs())
+    }
+
+    /// Like [`Self::step`], with an explicit idle timeout in seconds (`0.0` rests immediately,
+    /// [`f64::INFINITY`] never rests).
+    #[doc(hidden)] pub fn step_with_timeout(&mut self, event: BlinkEvent, timeout: f64) -> Effects<BlinkEffect> {
         match event {
             BlinkEvent::Activity | BlinkEvent::Deactivate => {
                 self.state = BlinkState::Inactive;
@@ -223,14 +234,14 @@ impl CaretBlink {
                             BlinkState::Visible { target: prev, started, attempt, due }
                                 if prev == target && now + EPS >= started =>
                             {
-                                self.advance_to(target, started, now, timing, Some((true, attempt, due)))
+                                self.advance_to(target, started, now, timing, timeout, Some((true, attempt, due)))
                             }
                             BlinkState::Hidden { target: prev, started, attempt, due }
                                 if prev == target && now + EPS >= started =>
                             {
-                                self.advance_to(target, started, now, timing, Some((false, attempt, due)))
+                                self.advance_to(target, started, now, timing, timeout, Some((false, attempt, due)))
                             }
-                            _ => self.start_visible(target, now, timing),
+                            _ => self.start_visible(target, now, timing, timeout),
                         }
                     }
                     BlinkMode::Pulse { period } => {
@@ -243,11 +254,15 @@ impl CaretBlink {
                             BlinkState::Pulsing { target: prev, started, period: prev_period, .. }
                                 if prev == target && (prev_period - period).abs() <= EPS && now + EPS >= started =>
                             {
-                                self.advance_pulse(target, started, now, period);
+                                self.advance_pulse(target, started, now, period, timeout);
                                 Effects::none()
                             }
                             _ => {
-                                self.state = BlinkState::Pulsing { target, started: now, period, alpha: 1.0 };
+                                if timeout <= EPS {
+                                    self.state = BlinkState::Resting { target };
+                                } else {
+                                    self.state = BlinkState::Pulsing { target, started: now, period, alpha: 1.0 };
+                                }
                                 Effects::none()
                             }
                         }
@@ -263,7 +278,7 @@ impl CaretBlink {
                     | BlinkState::Hidden { target, started, attempt: a, due }
                         if a == attempt && now + EPS >= due =>
                     {
-                        self.advance_to(target, started, now, timing, None)
+                        self.advance_to(target, started, now, timing, timeout, None)
                     }
                     _ => Effects::none(),
                 }
@@ -271,16 +286,20 @@ impl CaretBlink {
         }
     }
 
-    fn start_visible(&mut self, target: CaretFingerprint, now: f64, timing: CaretBlinkTiming) -> Effects<BlinkEffect> {
-        let due = (now + timing.on).min(now + IDLE_TIMEOUT_SECS);
+    fn start_visible(&mut self, target: CaretFingerprint, now: f64, timing: CaretBlinkTiming, timeout: f64) -> Effects<BlinkEffect> {
+        if timeout <= EPS {
+            self.state = BlinkState::Resting { target };
+            return Effects::none();
+        }
+        let due = (now + timing.on).min(now + timeout);
         let attempt = self.seq.next();
         self.state = BlinkState::Visible { target, started: now, attempt, due };
         Effects::one(BlinkEffect::WakeAt(due))
     }
 
-    fn advance_pulse(&mut self, target: CaretFingerprint, started: f64, now: f64, period: f64) {
+    fn advance_pulse(&mut self, target: CaretFingerprint, started: f64, now: f64, period: f64, timeout: f64) {
         let elapsed = (now - started).max(0.0);
-        if elapsed + EPS >= IDLE_TIMEOUT_SECS {
+        if elapsed + EPS >= timeout {
             self.state = BlinkState::Resting { target };
             return;
         }
@@ -294,9 +313,10 @@ impl CaretBlink {
         started: f64,
         now: f64,
         timing: CaretBlinkTiming,
+        timeout: f64,
         existing: Option<(bool, Attempt, f64)>,
     ) -> Effects<BlinkEffect> {
-        match sample_phase(started, now, timing) {
+        match sample_phase(started, now, timing, timeout) {
             Phase::Visible { due } => {
                 let attempt = match existing {
                     Some((true, prev_attempt, prev_due)) if (prev_due - due).abs() <= EPS => prev_attempt,
@@ -393,7 +413,7 @@ impl CaretBlink {
                     && (started - expected_started).abs() <= EPS
                     && now + EPS >= started =>
             {
-                match sample_phase(started, now, timing) {
+                match sample_phase(started, now, timing, idle_timeout_secs()) {
                     Phase::Visible { due } => Some((1.0, Some(due))),
                     Phase::Hidden { due } => Some((0.0, Some(due))),
                     Phase::Resting => Some((1.0, None)),
@@ -402,7 +422,7 @@ impl CaretBlink {
             BlinkState::Resting { target: prev }
                 if prev == target
                     && now + EPS >= expected_started
-                    && (now - expected_started).max(0.0) + EPS >= IDLE_TIMEOUT_SECS =>
+                    && (now - expected_started).max(0.0) + EPS >= idle_timeout_secs() =>
             {
                 Some((1.0, None))
             }
@@ -436,7 +456,7 @@ impl CaretBlink {
             return None;
         }
         let elapsed = (now - started).max(0.0);
-        if elapsed + EPS >= IDLE_TIMEOUT_SECS {
+        if elapsed + EPS >= idle_timeout_secs() {
             return None;
         }
         Some(pulse_alpha(elapsed, period))
@@ -530,16 +550,16 @@ impl super::super::RuntimeCore {
         self.host.nonactivating_overlay || self.host.window_focused != Some(false)
     }
 
-    /// Whether this runtime's window and visibility state permit caret blinking or pulsing:
+    /// Whether this runtime's window and visibility state permit discrete caret blinking:
     /// either natively focused (`window_focused == Some(true)`) or a non-activating
-    /// (`KeyPolicy::None`) overlay, while visible (`live.visible()`) with reduced motion off and
-    /// positive time scale. Headless runtimes and unfocused regular/key-taking windows stay steady
-    /// with zero wakes.
+    /// (`KeyPolicy::None`) overlay, while visible (`live.visible()`) with positive time scale.
+    /// Hard blinking follows the platform's own cursor-blink setting even under reduced motion;
+    /// smooth `CaretStyle::pulse` additionally requires `!self.reduced_motion`. Headless runtimes
+    /// and unfocused regular/key-taking windows stay steady with zero wakes.
     #[inline]
     #[doc(hidden)] pub fn caret_blink_eligible(&self) -> bool {
         (self.host.window_focused == Some(true) || self.host.nonactivating_overlay)
             && self.frame.live.visible()
-            && !self.reduced_motion
             && self.time_scale > 0.0
     }
 
@@ -556,9 +576,11 @@ impl super::super::RuntimeCore {
         let mode = (allow_blink && self.caret_blink_eligible())
             .then_some(self.host.system_caret_blink)
             .flatten()
-            .map(|timing| match pulse {
-                Some(period) if !period.is_zero() => BlinkMode::Pulse { period: period.as_secs_f64() },
-                _ => BlinkMode::Hard(timing),
+            .and_then(|timing| match pulse {
+                Some(period) if !period.is_zero() => {
+                    (!self.reduced_motion).then(|| BlinkMode::Pulse { period: period.as_secs_f64() })
+                }
+                _ => Some(BlinkMode::Hard(timing)),
             });
         let Some(mode) = mode else {
             return 1.0;

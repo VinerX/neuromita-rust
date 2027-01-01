@@ -58,6 +58,8 @@ open class RuneActivity : Activity() {
         val pendingShareRequestCodes: HashMap<Int, Long>?,
         val nextShareCodeOffset: Int,
         val pendingCredentialId: Long?,
+        val pendingAuthSession: RuneBrowser.PendingAuthSession?,
+        val pendingPaymentId: Long?,
         val colorScheme: Int,
     )
 
@@ -73,8 +75,22 @@ open class RuneActivity : Activity() {
     private val photoPickSlots = ShareRequestSlots(REQUEST_CODE_PHOTO_PICK, REQUEST_CODE_PHOTO_PICK_COUNT)
     private var pendingShareRequestId: Long? = null
     private val shareRequestSlots = ShareRequestSlots(REQUEST_CODE_SHARE, REQUEST_CODE_SHARE_COUNT)
+    private var pendingAuthSession: RuneBrowser.PendingAuthSession? = null
     private lateinit var userPresence: RuneUserPresence
+    private lateinit var payment: RunePayment
     private lateinit var displayFeatures: RuneDisplayFeatures
+    private var activityMetaDataLoaded: Boolean = false
+    private var cachedActivityMetaData: Bundle? = null
+
+    private fun activityMetaData(): Bundle? {
+        if (!activityMetaDataLoaded) {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
+            cachedActivityMetaData = info.metaData
+            activityMetaDataLoaded = true
+        }
+        return cachedActivityMetaData
+    }
 
     @Suppress("DEPRECATION")
     private fun takeRetainedInstance(): RetainedInstance? {
@@ -83,9 +99,7 @@ open class RuneActivity : Activity() {
 
     /** Override to supply the Rust cdylib name without manifest meta-data. */
     protected open fun nativeLibraryName(): String {
-        @Suppress("DEPRECATION")
-        val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
-        return info.metaData?.getString(META_LIB_NAME) ?: DEFAULT_LIB_NAME
+        return activityMetaData()?.getString(META_LIB_NAME) ?: DEFAULT_LIB_NAME
     }
 
     /**
@@ -96,9 +110,7 @@ open class RuneActivity : Activity() {
      */
     protected open fun createSplashView(): View? {
         return try {
-            @Suppress("DEPRECATION")
-            val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
-            RuneSplash.createFromMetaData(this, info.metaData)
+            RuneSplash.createFromMetaData(this, activityMetaData())
         } catch (_: PackageManager.NameNotFoundException) {
             null
         }
@@ -155,6 +167,8 @@ open class RuneActivity : Activity() {
         runeView.autoRegisterMemoryCallbacks = false
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
         retained?.pendingCredentialId?.let { userPresence.restorePendingCredentialId(it) }
+        payment = RunePayment(this, runeView, REQUEST_CODE_PAYMENT)
+        retained?.pendingPaymentId?.let { payment.restorePendingRequestId(it) }
         displayFeatures = RuneDisplayFeatures(this, runeView)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
@@ -183,6 +197,13 @@ open class RuneActivity : Activity() {
         }
         runeView.onUserPresence = { requestId, reason, cancelLabel, allowDeviceCredential ->
             launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
+        }
+        pendingAuthSession = retained?.pendingAuthSession
+        runeView.onAuthSession = { requestId, url, callbackScheme ->
+            launchAuthSession(requestId, url, callbackScheme)
+        }
+        runeView.onPayment = { requestId, environment, isReadyJson, paymentDataJson ->
+            launchPayment(requestId, environment, isReadyJson, paymentDataJson)
         }
         val splashView = createSplashView()
         if (splashView == null) {
@@ -306,9 +327,17 @@ open class RuneActivity : Activity() {
         super.onResume()
         lastLocaleTags = localeTags(resources.configuration)
         runeView.onResume()
+        val pendingAuth = pendingAuthSession
+        if (pendingAuth != null && pendingAuth.paused) {
+            pendingAuthSession = null
+            runeView.deliverAuthSessionCancelled(pendingAuth.requestId)
+        }
     }
 
     override fun onPause() {
+        if (!isChangingConfigurations) {
+            pendingAuthSession?.paused = true
+        }
         userPresence.onPause()
         runeView.onPause()
         super.onPause()
@@ -384,7 +413,32 @@ open class RuneActivity : Activity() {
      */
     protected open fun dispatchViewIntent(intent: Intent?): Boolean {
         if (!::runeView.isInitialized) return false
+        val pendingAuth = pendingAuthSession
+        if (pendingAuth != null &&
+            intent != null &&
+            intent.action == Intent.ACTION_VIEW &&
+            (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        ) {
+            val data = intent.dataString
+            if (data != null && RuneBrowser.matchesCallbackScheme(data, pendingAuth.callbackScheme)) {
+                pendingAuthSession = null
+                runeView.deliverAuthSessionDone(pendingAuth.requestId, data)
+                return true
+            }
+        }
         return runeView.handleViewIntent(intent)
+    }
+
+    /** Launches a Custom Tab for `Tx::open_auth` and tracks it until redirect or return. */
+    protected open fun launchAuthSession(requestId: Long, url: String, callbackScheme: String) {
+        pendingAuthSession = RuneBrowser.PendingAuthSession(requestId, callbackScheme)
+        val err = RuneBrowser.openCustomTab(this, url)
+        if (err != null) {
+            if (pendingAuthSession?.requestId == requestId) {
+                pendingAuthSession = null
+            }
+            runeView.deliverAuthSessionFailed(requestId, err)
+        }
     }
 
     /**
@@ -541,10 +595,23 @@ open class RuneActivity : Activity() {
         userPresence.launch(requestId, reason, cancelLabel, allowDeviceCredential)
     }
 
+    /** Starts a Google Pay sheet on behalf of [runeView] when `play-services-wallet` is bundled. */
+    protected open fun launchPayment(
+        requestId: Long,
+        environment: Int,
+        isReadyJson: String,
+        paymentDataJson: String,
+    ) {
+        payment.launch(requestId, environment, isReadyJson, paymentDataJson)
+    }
+
     @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Android 11; used to keep dev.rune free of AndroidX dependencies.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (userPresence.onActivityResult(requestCode, resultCode)) {
+            return
+        }
+        if (payment.onActivityResult(requestCode, resultCode, data)) {
             return
         }
         if (requestCode == REQUEST_CODE_DOCUMENT_PICK) {
@@ -683,16 +750,25 @@ open class RuneActivity : Activity() {
         } else {
             null
         }
+        val paymentId = if (::payment.isInitialized) {
+            payment.takePendingRequestId()
+        } else {
+            null
+        }
         if (hostToken == 0L &&
             pickId == null &&
             photoPickId == null &&
             photoPickCodes == null &&
             shareId == null &&
             shareCodes == null &&
-            credId == null
+            credId == null &&
+            pendingAuthSession == null &&
+            paymentId == null
         ) {
             return null
         }
+        val authSession = pendingAuthSession
+        pendingAuthSession = null
         return RetainedInstance(
             hostToken = hostToken,
             pendingPickRequestId = pickId,
@@ -703,6 +779,8 @@ open class RuneActivity : Activity() {
             pendingShareRequestCodes = shareCodes,
             nextShareCodeOffset = shareCodeOffset,
             pendingCredentialId = credId,
+            pendingAuthSession = authSession,
+            pendingPaymentId = paymentId,
             colorScheme = retainedScheme,
         )
     }
@@ -720,6 +798,9 @@ open class RuneActivity : Activity() {
             if (::userPresence.isInitialized) {
                 userPresence.detachForConfigChange()
             }
+            if (::payment.isInitialized) {
+                payment.detachForConfigChange()
+            }
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
                 runeView.onPhotoPick = null
@@ -727,6 +808,8 @@ open class RuneActivity : Activity() {
                 runeView.onShare = null
                 runeView.onShareFinished = null
                 runeView.onUserPresence = null
+                runeView.onAuthSession = null
+                runeView.onPayment = null
                 runeView.onBackGestureInterceptChanged = null
                 runeView.onFirstFrameInternal = null
                 runeView.onFirstFrame = null
@@ -746,8 +829,12 @@ open class RuneActivity : Activity() {
             photoPickSlots.clear()
             pendingShareRequestId = null
             shareRequestSlots.clear()
+            pendingAuthSession = null
             if (::userPresence.isInitialized) {
                 userPresence.onDestroy()
+            }
+            if (::payment.isInitialized) {
+                payment.onDestroy()
             }
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
@@ -756,6 +843,8 @@ open class RuneActivity : Activity() {
                 runeView.onShare = null
                 runeView.onShareFinished = null
                 runeView.onUserPresence = null
+                runeView.onAuthSession = null
+                runeView.onPayment = null
                 runeView.onBackGestureInterceptChanged = null
                 runeView.onFirstFrameInternal = null
                 runeView.onFirstFrame = null
@@ -813,6 +902,7 @@ open class RuneActivity : Activity() {
         private const val REQUEST_CODE_SHARE_COUNT: Int = 8
         private const val REQUEST_CODE_PHOTO_PICK: Int = 0x5260
         private const val REQUEST_CODE_PHOTO_PICK_COUNT: Int = 8
+        private const val REQUEST_CODE_PAYMENT: Int = 0x5268
         private const val ERROR_DARK_BG_COLOR: Int = 0xFF121212.toInt()
         private const val ERROR_LIGHT_BG_COLOR: Int = 0xFFFFFFFF.toInt()
         private const val ERROR_DARK_TEXT_COLOR: Int = 0xFFEAEAEA.toInt()

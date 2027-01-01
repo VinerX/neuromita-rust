@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.ImageReader
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import java.io.ByteArrayOutputStream
@@ -84,8 +85,11 @@ internal class RuneHlsEngine(
     private var positionTickScheduled = false
 
     private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: Any? = null
     private var hasAudioFocus = false
+    @Volatile private var audioFocusState: Long = RuneMediaPlayer.FOCUS_ACTIVE
+    private var resumeRateOnFocusGain: Float = 0f
+    private var controlGen: Long = 0L
 
     private val handlerThread = HandlerThread("rune-hls-player").apply {
         isDaemon = true
@@ -95,23 +99,85 @@ internal class RuneHlsEngine(
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (closed.get()) return@OnAudioFocusChangeListener
+        val observedGen = synchronized(focusLock) { controlGen }
         handler.post {
             if (closed.get()) return@post
             when (change) {
-                AudioManager.AUDIOFOCUS_LOSS,
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-                -> {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    var stale = false
+                    var shouldNotify = false
+                    synchronized(focusLock) {
+                        if (closed.get() || controlGen != observedGen) {
+                            stale = true
+                        } else {
+                            val wasPlaying = targetRate > 0f && !ended
+                            resumeRateOnFocusGain = 0f
+                            if (wasPlaying || audioFocusState == RuneMediaPlayer.FOCUS_PAUSED_TRANSIENT) {
+                                audioFocusState = RuneMediaPlayer.FOCUS_PAUSED_PERMANENT
+                            }
+                            shouldNotify = wasPlaying
+                        }
+                    }
+                    if (stale) return@post
                     targetRate = 0f
-                    currentMediaPlayer()?.let { applyPlaybackOnHandler(it) }
-                    notifySafe()
+                    currentMediaPlayer()?.let { pausePlayerOnHandler(it, abandonFocus = true) }
+                        ?: abandonAudioFocus()
+                    if (shouldNotify) {
+                        notifySafe()
+                    }
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    var stale = false
+                    var shouldNotify = false
+                    synchronized(focusLock) {
+                        if (closed.get() || controlGen != observedGen) {
+                            stale = true
+                        } else {
+                            hasAudioFocus = false
+                            if (targetRate > 0f && !ended) {
+                                resumeRateOnFocusGain = targetRate
+                                audioFocusState = RuneMediaPlayer.FOCUS_PAUSED_TRANSIENT
+                                shouldNotify = true
+                            }
+                        }
+                    }
+                    if (stale) return@post
+                    if (shouldNotify) {
+                        targetRate = 0f
+                        currentMediaPlayer()?.let { pausePlayerOnHandler(it, abandonFocus = false) }
+                        notifySafe()
+                    }
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                     duckFactor = 0.2f
                     currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
                 }
                 AudioManager.AUDIOFOCUS_GAIN -> {
+                    var resumeRate = 0f
+                    synchronized(focusLock) {
+                        if (!closed.get()) {
+                            if (focusRequest != null) {
+                                hasAudioFocus = true
+                            }
+                            if (controlGen == observedGen &&
+                                audioFocusState == RuneMediaPlayer.FOCUS_PAUSED_TRANSIENT &&
+                                resumeRateOnFocusGain > 0f &&
+                                !ended
+                            ) {
+                                resumeRate = resumeRateOnFocusGain
+                                resumeRateOnFocusGain = 0f
+                                audioFocusState = RuneMediaPlayer.FOCUS_RESUMED
+                            }
+                        }
+                    }
                     duckFactor = 1f
-                    currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
+                    if (resumeRate > 0f) {
+                        targetRate = resumeRate
+                        currentMediaPlayer()?.let { applyPlaybackOnHandler(it) }
+                        notifySafe()
+                    } else {
+                        currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
+                    }
                 }
             }
         }
@@ -186,6 +252,7 @@ internal class RuneHlsEngine(
         if (seeking) flags = flags or RuneMediaPlayer.FLAG_SEEKING
         if (hasAudioTrack) flags = flags or RuneMediaPlayer.FLAG_HAS_AUDIO
         if (errorMessage != null) flags = flags or RuneMediaPlayer.FLAG_HAS_ERROR
+        flags = flags or (audioFocusState shl RuneMediaPlayer.FOCUS_SHIFT)
         return longArrayOf(
             flags,
             durationUs,
@@ -202,6 +269,14 @@ internal class RuneHlsEngine(
     fun setRate(rate: Float) {
         if (closed.get()) return
         val clean = sanitizeTargetRate(rate)
+        synchronized(focusLock) {
+            controlGen++
+            resumeRateOnFocusGain = 0f
+            audioFocusState = RuneMediaPlayer.FOCUS_ACTIVE
+        }
+        if (clean == 0f) {
+            abandonAudioFocus()
+        }
         handler.post {
             if (closed.get()) return@post
             targetRate = clean
@@ -262,6 +337,11 @@ internal class RuneHlsEngine(
     fun restart(rate: Float) {
         if (closed.get()) return
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 1f
+        synchronized(focusLock) {
+            controlGen++
+            resumeRateOnFocusGain = 0f
+            audioFocusState = RuneMediaPlayer.FOCUS_ACTIVE
+        }
         ended = false
         seeking = true
         positionUs = 0L
@@ -280,12 +360,18 @@ internal class RuneHlsEngine(
 
     fun pauseForBackground() {
         if (closed.get()) return
+        synchronized(focusLock) {
+            controlGen++
+            resumeRateOnFocusGain = 0f
+            audioFocusState = RuneMediaPlayer.FOCUS_ACTIVE
+        }
+        abandonAudioFocus()
         handler.post {
             if (closed.get()) return@post
             targetRate = 0f
             val mp = currentMediaPlayer()
             if (mp != null && prepared) {
-                pausePlayerOnHandler(mp)
+                pausePlayerOnHandler(mp, abandonFocus = true)
             } else {
                 playbackStarted = false
                 abandonAudioFocus()
@@ -486,9 +572,13 @@ internal class RuneHlsEngine(
         seeking = true
         positionUs = targetUs
         val targetMs = targetUs / 1_000L
-        val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_PREVIOUS_SYNC
         try {
-            mp.seekTo(targetMs, mode)
+            if (Build.VERSION.SDK_INT >= 26) {
+                val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_PREVIOUS_SYNC
+                mp.seekTo(targetMs, mode)
+            } else {
+                mp.seekTo(targetMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+            }
         } catch (_: Throwable) {
             seekInFlight = false
             seeking = false
@@ -512,6 +602,10 @@ internal class RuneHlsEngine(
     private fun onCompletionOnHandler(mp: MediaPlayer) {
         if (closed.get() || currentMediaPlayer() !== mp) return
         playbackStarted = false
+        synchronized(focusLock) {
+            resumeRateOnFocusGain = 0f
+            audioFocusState = RuneMediaPlayer.FOCUS_ACTIVE
+        }
         abandonAudioFocus()
         if (durationUs > 0L) {
             positionUs = durationUs
@@ -522,13 +616,15 @@ internal class RuneHlsEngine(
         notifySafe()
     }
 
-    private fun pausePlayerOnHandler(mp: MediaPlayer) {
+    private fun pausePlayerOnHandler(mp: MediaPlayer, abandonFocus: Boolean = true) {
         val shouldPause = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
         if (shouldPause) {
             try { mp.pause() } catch (_: Throwable) {}
         }
         playbackStarted = false
-        abandonAudioFocus()
+        if (abandonFocus) {
+            abandonAudioFocus()
+        }
     }
 
     private fun applyPlaybackOnHandler(mp: MediaPlayer) {
@@ -537,7 +633,27 @@ internal class RuneHlsEngine(
         val desiredRate = targetRate
         val shouldPlay = desiredRate > 0f && !ended
         if (shouldPlay) {
-            requestAudioFocusIfNeeded()
+            val observedGen = synchronized(focusLock) { controlGen }
+            when (requestAudioFocusIfNeeded()) {
+                AudioFocusOutcome.GRANTED -> {}
+                AudioFocusOutcome.ABORTED -> return
+                AudioFocusOutcome.REFUSED -> {
+                    var shouldPause = false
+                    synchronized(focusLock) {
+                        if (!closed.get() && controlGen == observedGen && !muted && targetRate > 0f && !ended) {
+                            resumeRateOnFocusGain = 0f
+                            audioFocusState = RuneMediaPlayer.FOCUS_PAUSED_PERMANENT
+                            shouldPause = true
+                        }
+                    }
+                    if (shouldPause) {
+                        targetRate = 0f
+                        pausePlayerOnHandler(mp, abandonFocus = false)
+                        notifySafe()
+                    }
+                    return
+                }
+            }
             val wasPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
             if (!wasPlaying) {
                 try {
@@ -551,7 +667,7 @@ internal class RuneHlsEngine(
             }
             // Apply PlaybackParams strictly while playing with positive rate (never 0f / paused).
             val isPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
-            if (isPlaying && targetRate > 0f && !ended && appliedSpeed != desiredRate) {
+            if (Build.VERSION.SDK_INT >= 23 && isPlaying && targetRate > 0f && !ended && appliedSpeed != desiredRate) {
                 val clamped = desiredRate.coerceIn(0.25f, 4.0f)
                 try {
                     val params = mp.playbackParams
@@ -564,7 +680,10 @@ internal class RuneHlsEngine(
             }
             schedulePositionTickOnHandler()
         } else {
-            pausePlayerOnHandler(mp)
+            val keepFocus = synchronized(focusLock) {
+                audioFocusState == RuneMediaPlayer.FOCUS_PAUSED_TRANSIENT
+            }
+            pausePlayerOnHandler(mp, abandonFocus = !keepFocus)
         }
     }
 
@@ -600,26 +719,44 @@ internal class RuneHlsEngine(
         }
     }
 
-    private fun requestAudioFocusIfNeeded() {
-        if (closed.get() || !hasAudioTrack || muted) return
-        val ctx = appContext ?: return
+    private fun requestAudioFocusIfNeeded(): AudioFocusOutcome {
+        if (closed.get()) return AudioFocusOutcome.ABORTED
+        if (!hasAudioTrack || muted) return AudioFocusOutcome.GRANTED
+        val ctx = appContext ?: return AudioFocusOutcome.GRANTED
+        var staleReq: Any? = null
         val am = synchronized(focusLock) {
-            if (hasAudioFocus || closed.get()) return
+            if (closed.get()) return AudioFocusOutcome.ABORTED
+            if (hasAudioFocus) return AudioFocusOutcome.GRANTED
+            staleReq = focusRequest
+            focusRequest = null
             audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
                 audioManager = it
             }
-        } ?: return
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(buildAudioAttributes())
-            .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener(focusListener)
-            .build()
+        } ?: return AudioFocusOutcome.GRANTED
+        if (Build.VERSION.SDK_INT >= 26) {
+            (staleReq as? AudioFocusRequest)?.let { old ->
+                try { am.abandonAudioFocusRequest(old) } catch (_: Throwable) {}
+            }
+        }
+        var req: Any? = null
         val result = try {
-            am.requestAudioFocus(req)
+            if (Build.VERSION.SDK_INT >= 26) {
+                val built = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(buildAudioAttributes())
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                req = built
+                am.requestAudioFocus(built)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
         } catch (_: Throwable) {
             AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
-        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        val outcome = classifyAudioFocusResult(result, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        if (outcome == AudioFocusOutcome.GRANTED) {
             val keep = synchronized(focusLock) {
                 if (closed.get()) {
                     false
@@ -630,23 +767,46 @@ internal class RuneHlsEngine(
                 }
             }
             if (!keep) {
-                try { am.abandonAudioFocusRequest(req) } catch (_: Throwable) {}
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.abandonAudioFocus(focusListener)
+                    }
+                } catch (_: Throwable) {}
+                return AudioFocusOutcome.ABORTED
             }
+            return AudioFocusOutcome.GRANTED
         }
+        if (Build.VERSION.SDK_INT >= 26 && result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            try {
+                (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+            } catch (_: Throwable) {}
+        }
+        return AudioFocusOutcome.REFUSED
     }
 
     private fun abandonAudioFocus() {
         val am: AudioManager?
-        val req: AudioFocusRequest?
+        val req: Any?
+        val hadFocus: Boolean
         synchronized(focusLock) {
-            if (!hasAudioFocus) return
             am = audioManager
             req = focusRequest
+            hadFocus = hasAudioFocus
             hasAudioFocus = false
             focusRequest = null
         }
-        if (am != null && req != null) {
-            try { am.abandonAudioFocusRequest(req) } catch (_: Throwable) {}
+        if (am != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                } else if (hadFocus) {
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(focusListener)
+                }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -1045,10 +1205,18 @@ internal class RuneHlsEngine(
                                 }
                             }
                             try {
-                                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                                if (Build.VERSION.SDK_INT >= 26) {
+                                    player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                                } else {
+                                    player.seekTo(targetMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+                                }
                             } catch (_: Throwable) {
                                 try {
-                                    player.seekTo(targetMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
+                                    if (Build.VERSION.SDK_INT >= 26) {
+                                        player.seekTo(targetMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
+                                    } else {
+                                        player.seekTo(targetMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+                                    }
                                 } catch (seekErr: Throwable) {
                                     errorRef.compareAndSet(
                                         null,

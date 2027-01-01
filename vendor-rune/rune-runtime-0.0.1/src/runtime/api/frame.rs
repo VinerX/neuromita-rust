@@ -213,6 +213,9 @@ impl<S: 'static> Runtime<S> {
     #[doc(hidden)] pub fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
         self.core().layer_drop_shadows()
     }
+    #[doc(hidden)] pub fn layer_render_effects(&self) -> &[crate::render::LayerRenderEffectDraw] {
+        self.core().layer_render_effects()
+    }
     #[doc(hidden)] pub fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }
@@ -312,6 +315,25 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn animating(&self) -> bool {
         self.core().animating
+    }
+
+    /// Names of the active sources that kept the last [`Self::frame`] returning `true` (matching
+    /// trace tags such as `"tracks"`, `"scroll"`, `"virtual-fill"`, and `"text-fill"`, plus
+    /// `"scroll-tell"` and `"scroll-read"` for deferred scroll follow-ups). Empty when
+    /// [`Self::animating`] is `false`.
+    pub fn animating_reasons(&self) -> Vec<&'static str> {
+        let core = self.core();
+        if !core.animating {
+            return Vec::new();
+        }
+        let mut out = crate::runtime::types::AnimSource::names(core.anim_sources());
+        if core.scroll_tell_pending() {
+            out.push("scroll-tell");
+        }
+        if core.commit.layout_seen.pending_unprompted_scroll_read {
+            out.push("scroll-read");
+        }
+        out
     }
 
     #[doc(hidden)]

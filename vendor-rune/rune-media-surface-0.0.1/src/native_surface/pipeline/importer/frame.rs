@@ -3,7 +3,7 @@
 //! fence.
 
 use super::super::byte_ring::{
-    ByteRingPool, byte_plane_formats, create_byte_textures, write_byte_frame_rect,
+    ByteRingPool, byte_plane_formats, create_byte_textures, write_byte_planes_rect,
 };
 use super::super::supports_16bit_unorm;
 use super::*;
@@ -95,53 +95,29 @@ impl SurfaceImporter {
         frame: Arc<Frame>,
         revision: u64,
         byte_delta: Option<&ByteFrameDelta>,
+        allow_direct_ycbcr: bool,
     ) -> Result<Option<(Arc<Imported>, u64, Option<rune_gpu::Texture>)>, String> {
         let key = surface.key();
-        if !matches!(frame.source, Source::Bytes(_)) {
+        if !frame.is_byte_source() {
             byte_rings.remove(key);
-            let Some(imported) = self.import_for_draw(queue, surface, frame.clone())? else {
+            let Some(imported) =
+                self.import_for_draw(queue, surface, frame.clone(), revision, allow_direct_ycbcr)?
+            else {
                 return Ok(None);
             };
             let actual_rev = if Arc::ptr_eq(&imported.frame, &frame) {
-                #[cfg(any(
-                    target_os = "macos",
-                    target_os = "ios",
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "windows"
-                ))]
                 if let Some(entry) = self.cache.get_mut(&key) {
                     entry.revision = revision;
                 }
                 revision
             } else {
-                #[cfg(any(
-                    target_os = "macos",
-                    target_os = "ios",
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "windows"
-                ))]
-                {
-                    self.cache.get(&key).map_or(revision, |e| e.revision)
-                }
-                #[cfg(not(any(
-                    target_os = "macos",
-                    target_os = "ios",
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "windows"
-                )))]
-                {
-                    revision
-                }
+                self.cache.get(&key).map_or(revision, |e| e.revision)
             };
             return Ok(Some((imported, actual_rev, None)));
         }
 
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
-        #[allow(irrefutable_let_patterns)]
-        let staging_coherent = if let Source::Bytes(b) = &frame.source {
+        let staging_coherent = if let Some(b) = frame.byte_planes() {
             if byte_rings.contains(key) {
                 byte_rings.is_frame_valid(key, &frame, b, staging_lost)
             } else {
@@ -154,16 +130,7 @@ impl SurfaceImporter {
             && let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "linux",
-                target_os = "android",
-                target_os = "windows"
-            ))]
-            {
-                entry.revision = revision;
-            }
+            entry.revision = revision;
             return Ok(Some((entry.imported.clone(), revision, None)));
         }
         let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
@@ -178,6 +145,7 @@ impl SurfaceImporter {
             byte_delta,
             true,
             false,
+            allow_direct_ycbcr,
         ) {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(
@@ -198,13 +166,6 @@ impl SurfaceImporter {
                     key,
                     CachedImport {
                         imported: imported.clone(),
-                        #[cfg(any(
-                            target_os = "macos",
-                            target_os = "ios",
-                            target_os = "linux",
-                            target_os = "android",
-                            target_os = "windows"
-                        ))]
                         revision,
                         direct,
                         #[cfg(all(
@@ -216,6 +177,7 @@ impl SurfaceImporter {
                         last_direct_gen,
                     },
                 );
+                surface.set_import_path(Some(imported.import_path));
                 surface.set_error(None);
                 Ok(Some((imported, revision, retired)))
             }
@@ -228,6 +190,17 @@ impl SurfaceImporter {
             ))]
             Ok(ImportResult::Deferred(step)) => {
                 self.deferred.watch(key, surface.clone(), &frame, step);
+                Ok(self
+                    .cache
+                    .get(&key)
+                    .map(|e| (e.imported.clone(), e.revision, retired)))
+            }
+            #[cfg(any(
+                all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+                test
+            ))]
+            Ok(ImportResult::KeepPrevious(e)) => {
+                surface.set_error(Some(e));
                 Ok(self
                     .cache
                     .get(&key)
@@ -293,8 +266,7 @@ impl SurfaceImporter {
 
         let current_gen = *self.frame_gen.get_mut();
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
-        #[allow(irrefutable_let_patterns)]
-        let staging_coherent = if let Source::Bytes(b) = &frame.source {
+        let staging_coherent = if let Some(b) = frame.byte_planes() {
             if byte_rings.contains(key) {
                 byte_rings.is_frame_valid(key, &frame, b, staging_lost)
             } else {
@@ -306,17 +278,9 @@ impl SurfaceImporter {
         if staging_coherent
             && let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
+            && !entry.imported.is_direct_ycbcr()
         {
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "linux",
-                target_os = "android",
-                target_os = "windows"
-            ))]
-            {
-                entry.revision = revision;
-            }
+            entry.revision = revision;
             entry.direct = true;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             {
@@ -335,7 +299,7 @@ impl SurfaceImporter {
             }));
         }
 
-        if !matches!(frame.source, Source::Bytes(_)) {
+        if !frame.is_byte_source() {
             byte_rings.remove(key);
         }
         match self.import_frame_inner(
@@ -348,6 +312,7 @@ impl SurfaceImporter {
             byte_delta.as_ref(),
             false,
             true,
+            false,
         ) {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(
@@ -369,13 +334,6 @@ impl SurfaceImporter {
                     key,
                     CachedImport {
                         imported: imported.clone(),
-                        #[cfg(any(
-                            target_os = "macos",
-                            target_os = "ios",
-                            target_os = "linux",
-                            target_os = "android",
-                            target_os = "windows"
-                        ))]
                         revision,
                         direct: true,
                         #[cfg(all(
@@ -387,6 +345,7 @@ impl SurfaceImporter {
                         last_direct_gen: current_gen,
                     },
                 );
+                surface.set_import_path(Some(imported.import_path));
                 surface.set_error(None);
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.flush_platform() {
@@ -423,6 +382,14 @@ impl SurfaceImporter {
                     Ok(None)
                 }
             }
+            #[cfg(any(
+                all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+                test
+            ))]
+            Ok(ImportResult::KeepPrevious(e)) => {
+                surface.set_error(Some(e.clone()));
+                Err(e)
+            }
             Err(e) => {
                 #[cfg(all(
                     not(target_arch = "wasm32"),
@@ -453,6 +420,7 @@ impl SurfaceImporter {
         surface: usize,
         frame: Arc<Frame>,
         batch: bool,
+        allow_direct_ycbcr: bool,
     ) -> Result<ImportResult, String> {
         let mut retired = None;
         self.import_frame_inner(
@@ -465,6 +433,7 @@ impl SurfaceImporter {
             None,
             batch,
             !batch,
+            allow_direct_ycbcr,
         )
     }
 
@@ -480,14 +449,29 @@ impl SurfaceImporter {
         byte_delta: Option<&ByteFrameDelta>,
         batch: bool,
         for_export: bool,
+        allow_direct_ycbcr: bool,
     ) -> Result<ImportResult, String> {
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
         let _ = batch;
+        #[cfg(not(target_os = "android"))]
+        let _ = allow_direct_ycbcr;
         let current_gen = *self.frame_gen.get_mut();
         let device = &self.device;
         let max_dim = self.max_texture_dimension_2d;
         #[cfg(target_arch = "wasm32")]
         let mut owned: Option<Arc<super::super::imported::OwnedPlanes>> = None;
+        #[cfg(target_os = "android")]
+        let mut ycbcr: Option<android::DirectYcbcrBinding> = None;
+        #[cfg_attr(not(any(target_os = "linux", target_os = "android", target_os = "windows")), allow(unused_mut))]
+        let mut import_path = match &frame.source {
+            Source::Bytes(_) | Source::MappedBytes(_) => SurfaceImportPath::CpuUpload,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Source::PixelBuffer(_) => SurfaceImportPath::Direct,
+            #[cfg(target_os = "windows")]
+            Source::Decoded(..) => SurfaceImportPath::Direct,
+            #[allow(unreachable_patterns)]
+            _ => SurfaceImportPath::Copy,
+        };
         let (textures, reusable, lease) = match &frame.source {
             // Checks the size itself, so every failure reaches the producer.
             #[cfg(target_os = "linux")]
@@ -495,6 +479,11 @@ impl SurfaceImporter {
                 match linux::import(&mut self.linux, device, queue, surface, d, max_dim, batch)? {
                     fence::ImportStep::Ready((textures, reusable)) => {
                         if let Some(dmabuf) = &mut self.linux { dmabuf.note_import_gen(current_gen); }
+                        import_path = if d.is_direct_sampled() {
+                            SurfaceImportPath::Direct
+                        } else {
+                            SurfaceImportPath::Copy
+                        };
                         (textures, reusable, None)
                     }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
@@ -502,11 +491,21 @@ impl SurfaceImporter {
             }
             #[cfg(target_os = "android")]
             Source::HardwareBuffer(b) => {
-                match android::import(&mut self.android, device, queue, surface, b, max_dim, batch)?
-                {
-                    fence::ImportStep::Ready((textures, lease)) => {
-                        let reusable = lease.is_some();
-                        (textures, reusable, lease)
+                match android::import(
+                    &mut self.android,
+                    device,
+                    queue,
+                    surface,
+                    b,
+                    max_dim,
+                    batch,
+                    allow_direct_ycbcr,
+                )? {
+                    fence::ImportStep::Ready(ahb) => {
+                        let reusable = ahb.lease.is_some();
+                        import_path = ahb.path;
+                        ycbcr = ahb.ycbcr;
+                        (ahb.textures, reusable, ahb.lease)
                     }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
                 }
@@ -514,7 +513,10 @@ impl SurfaceImporter {
             _ if frame.size.iter().any(|v| *v > max_dim) => {
                 return Err("video dimensions exceed this GPU device's texture limit".into());
             }
-            Source::Bytes(b) => {
+            Source::Bytes(_) | Source::MappedBytes(_) => {
+                let Some(b) = frame.byte_planes() else {
+                    return Err("unexpected non-byte video frame source".into());
+                };
                 if let Some(pool) = byte_rings {
                     let uploaded = pool.upload_frame(
                         device,
@@ -550,13 +552,12 @@ impl SurfaceImporter {
                         device, b.width, b.height, layout.formats, layout.biplanar,
                     );
                     let mut scratch = Vec::new();
-                    write_byte_frame_rect(
+                    write_byte_planes_rect(
                         queue,
                         staging,
                         &mut scratch,
                         &textures,
                         b,
-                        frame.plane0_stride_bytes(),
                         layout.transform,
                         [0, 0, b.width, b.height],
                     );
@@ -571,11 +572,15 @@ impl SurfaceImporter {
             Source::WebVideo(wv) => {
                 let video = wv.video();
                 if video.ready_state() < 2 {
-                    return Err("video frame is not yet decoded".into());
+                    return Ok(ImportResult::KeepPrevious(
+                        "video frame is not yet decoded".into(),
+                    ));
                 }
                 let [width, height] = frame.size;
                 if [video.video_width(), video.video_height()] != frame.size {
-                    return Err("video dimensions changed before upload".into());
+                    return Ok(ImportResult::KeepPrevious(
+                        "video dimensions changed before upload".into(),
+                    ));
                 }
                 let reusable_slot = self.cache.get(&surface).and_then(|entry| {
                     (!entry.exported && matches!(entry.imported.frame.source, Source::WebVideo(_)))
@@ -583,28 +588,24 @@ impl SurfaceImporter {
                         .filter(|imp| imp.textures[0].width() == width && imp.textures[0].height() == height)
                         .map(|imp| (imp.textures[0].clone(), imp.owned.clone()))
                 });
-                let tex = match reusable_slot {
-                    Some((tex, prev_owned)) => {
-                        if for_export && let Some(o) = &prev_owned {
-                            o.mark_exported();
-                        }
-                        owned = prev_owned;
-                        tex
-                    }
+                let (tex, candidate_owned) = match reusable_slot {
+                    Some((tex, prev_owned)) => (tex, prev_owned),
                     None => {
                         let mut desc =
                             super::super::descriptor(width, height, rune_gpu::TextureFormat::Rgba8Unorm);
                         desc.usage |=
                             rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT;
                         let tex = device.create_texture(&desc);
-                        owned = Some(super::super::imported::OwnedPlanes::new(
+                        // Keep `exported = false` until the copy succeeds so a failed upload
+                        // retires an unused newly allocated texture on drop.
+                        let fresh_owned = super::super::imported::OwnedPlanes::new(
                             [tex.clone(), tex.clone()],
-                            for_export,
-                        ));
-                        tex
+                            false,
+                        );
+                        (tex, Some(fresh_owned))
                     }
                 };
-                queue.copy_external_image_to_texture(
+                if let Err(err) = queue.try_copy_external_image_to_texture(
                     &rune_gpu::CopyExternalImageSourceInfo {
                         source: rune_gpu::ExternalImageSource::HTMLVideoElement(video.clone()),
                         origin: rune_gpu::Origin2d::ZERO,
@@ -623,7 +624,15 @@ impl SurfaceImporter {
                         height,
                         depth_or_array_layers: 1,
                     },
-                );
+                ) {
+                    return Ok(ImportResult::KeepPrevious(format!(
+                        "copyExternalImageToTexture failed: {err}"
+                    )));
+                }
+                if for_export && let Some(o) = &candidate_owned {
+                    o.mark_exported();
+                }
+                owned = candidate_owned;
                 ([tex.clone(), tex], true, None)
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -667,18 +676,14 @@ impl SurfaceImporter {
                         rune_gpu::ExternalImageSource::HTMLCanvasElement(canvas)
                     }
                 };
-                let tex = match action {
+                let (tex, candidate_owned) = match action {
                     web::TextureSlotAction::Reuse { .. } => {
                         let imp = &self
                             .cache
                             .get(&surface)
                             .expect("planned reuse requires cached texture")
                             .imported;
-                        if for_export && let Some(o) = &imp.owned {
-                            o.mark_exported();
-                        }
-                        owned = imp.owned.clone();
-                        imp.textures[0].clone()
+                        (imp.textures[0].clone(), imp.owned.clone())
                     }
                     web::TextureSlotAction::Allocate { .. } => {
                         let mut desc = super::super::descriptor(
@@ -689,14 +694,14 @@ impl SurfaceImporter {
                         desc.usage |=
                             rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT;
                         let tex = device.create_texture(&desc);
-                        owned = Some(super::super::imported::OwnedPlanes::new(
+                        let fresh_owned = super::super::imported::OwnedPlanes::new(
                             [tex.clone(), tex.clone()],
-                            for_export,
-                        ));
-                        tex
+                            false,
+                        );
+                        (tex, Some(fresh_owned))
                     }
                 };
-                queue.copy_external_image_to_texture(
+                if let Err(err) = queue.try_copy_external_image_to_texture(
                     &rune_gpu::CopyExternalImageSourceInfo {
                         source,
                         origin: rune_gpu::Origin2d::ZERO,
@@ -715,7 +720,15 @@ impl SurfaceImporter {
                         height,
                         depth_or_array_layers: 1,
                     },
-                );
+                ) {
+                    return Ok(ImportResult::KeepPrevious(format!(
+                        "copyExternalImageToTexture failed: {err}"
+                    )));
+                }
+                if for_export && let Some(o) = &candidate_owned {
+                    o.mark_exported();
+                }
+                owned = candidate_owned;
                 ([tex.clone(), tex], true, None)
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -745,9 +758,9 @@ impl SurfaceImporter {
                     importer.import(queue, surface, t)?
                 };
                 match step {
-                    fence::ImportStep::Ready((textures, lease)) => {
-                        let r = lease.is_some();
-                        (textures, r, lease)
+                    fence::ImportStep::Ready(imp) => {
+                        import_path = imp.path;
+                        (imp.textures, imp.reusable, imp.lease)
                     }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
                 }
@@ -772,6 +785,9 @@ impl SurfaceImporter {
             textures,
             reusable,
             _lease: lease,
+            import_path,
+            #[cfg(target_os = "android")]
+            ycbcr,
             #[cfg(target_arch = "wasm32")]
             owned,
         }))
@@ -788,4 +804,12 @@ pub(super) enum ImportResult {
         target_os = "windows"
     ))]
     Deferred(fence::WaitStep),
+    /// A browser external-image copy failed synchronously (for example Chrome's `OperationError`
+    /// when a `<video>` has no backing resource yet) without modifying any cached texture. The
+    /// compositor keeps the last good cached frame and retries on the next draw or frame event.
+    #[cfg(any(
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+        test
+    ))]
+    KeepPrevious(String),
 }

@@ -5,6 +5,7 @@ mod wm_pointer;
 use std::ffi::c_void;
 use std::mem;
 use std::ptr;
+use std::time::Duration;
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use rune_win32::Win32::System::SystemServices::{
@@ -15,7 +16,7 @@ use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetMessageExtraInfo, HTCAPTION, WHEEL_DELTA, WM_CAPTURECHANGED,
+    GetClientRect, GetMessageExtraInfo, GetMessageTime, HTCAPTION, WHEEL_DELTA, WM_CAPTURECHANGED,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
     WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TOUCH,
@@ -181,7 +182,7 @@ pub(crate) unsafe fn handle_pointer_message(
                 }
                 userdata.send_window_event(
                     window_id,
-                    WindowEvent::CursorMoved { device_id: DEVICE_ID, position },
+                    WindowEvent::CursorMoved { device_id: DEVICE_ID, position, time: message_time() },
                 );
             }
             Some(ProcResult::Value(0))
@@ -205,6 +206,11 @@ pub(crate) unsafe fn handle_pointer_message(
                     delta: MouseScrollDelta::LineDelta(0.0, value),
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Unknown,
+                    inverted: None,
+                    momentum: None,
+                    may_begin: None,
+                    momentum_follows: None,
+                    time: message_time(),
                 },
             );
             Some(ProcResult::Value(0))
@@ -219,6 +225,11 @@ pub(crate) unsafe fn handle_pointer_message(
                     delta: MouseScrollDelta::LineDelta(value, 0.0),
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Unknown,
+                    inverted: None,
+                    momentum: None,
+                    may_begin: None,
+                    momentum_follows: None,
+                    time: message_time(),
                 },
             );
             Some(ProcResult::Value(0))
@@ -559,7 +570,7 @@ unsafe fn emit_button_down_with_extra(
     update_modifiers(window, userdata);
     userdata.send_window_event(
         hwnd_to_window_id(window),
-        WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Pressed, button },
+        WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Pressed, button, time: message_time() },
     );
 }
 
@@ -590,8 +601,16 @@ unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, bu
     update_modifiers(window, userdata);
     userdata.send_window_event(
         hwnd_to_window_id(window),
-        WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Released, button },
+        WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Released, button, time: message_time() },
     );
+}
+
+/// Returns the 32-bit wrapping millisecond timestamp of the last message retrieved on this thread.
+#[inline]
+pub(super) fn message_time() -> Option<Duration> {
+    // SAFETY: `GetMessageTime` reads the current thread's last-message timestamp with no preconditions.
+    let raw = unsafe { GetMessageTime() };
+    Some(Duration::from_millis(u64::from(raw as u32)))
 }
 
 enum PointerMoveKind {

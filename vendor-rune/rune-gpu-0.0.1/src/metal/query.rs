@@ -123,6 +123,8 @@ pub(crate) struct QuerySet {
     pub(super) kind: Option<QueryKind>,
     /// The queries the set was made with, which a resolve's range must fit.
     pub(super) count: u32,
+    /// Logical `MetalDevice` identity (`Shared::device_id`) that created this query set.
+    pub(super) device_id: usize,
 }
 super::shader::debug_stub!(QuerySet);
 
@@ -203,8 +205,8 @@ fn alloc_counter_buffer(
 }
 
 impl QuerySet {
-    fn invalid(kind: Option<QueryKind>, count: u32) -> Self {
-        Self { raw: Arc::new(QueryRaw(QueryStorage::Invalid)), kind, count }
+    fn invalid(device_id: usize, kind: Option<QueryKind>, count: u32) -> Self {
+        Self { raw: Arc::new(QueryRaw(QueryStorage::Invalid)), kind, count, device_id }
     }
 
     pub(super) fn new(shared: &Shared, desc: &crate::types::QuerySetDescriptor<crate::types::Label<'_>>) -> Self {
@@ -220,7 +222,7 @@ impl QuerySet {
             Ok(size) => size,
             Err(msg) => {
                 shared.report(crate::types::ErrorFilter::Validation, msg);
-                return Self::invalid(Some(QueryKind::Occlusion), desc.count);
+                return Self::invalid(shared.device_id(), Some(QueryKind::Occlusion), desc.count);
             }
         };
         let Ok(len) = usize::try_from(byte_size) else {
@@ -228,7 +230,7 @@ impl QuerySet {
                 crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: occlusion query buffer size {byte_size} exceeds address space"),
             );
-            return Self::invalid(Some(QueryKind::Occlusion), desc.count);
+            return Self::invalid(shared.device_id(), Some(QueryKind::Occlusion), desc.count);
         };
         #[cfg(test)]
         if shared.take_fault(super::device::fault::OCCLUSION_BUFFER) {
@@ -236,7 +238,7 @@ impl QuerySet {
                 crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not allocate {len}-byte occlusion query buffer"),
             );
-            return Self::invalid(Some(QueryKind::Occlusion), desc.count);
+            return Self::invalid(shared.device_id(), Some(QueryKind::Occlusion), desc.count);
         }
         let Some(raw) = shared
             .device
@@ -246,7 +248,7 @@ impl QuerySet {
                 crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not allocate {len}-byte occlusion query buffer"),
             );
-            return Self::invalid(Some(QueryKind::Occlusion), desc.count);
+            return Self::invalid(shared.device_id(), Some(QueryKind::Occlusion), desc.count);
         };
         #[cfg(debug_assertions)]
         if let Some(lbl) = desc.label {
@@ -256,13 +258,14 @@ impl QuerySet {
             raw: Arc::new(QueryRaw(QueryStorage::Occlusion(raw))),
             kind: Some(QueryKind::Occlusion),
             count: desc.count,
+            device_id: shared.device_id(),
         }
     }
 
     fn new_timestamp(shared: &Shared, desc: &crate::types::QuerySetDescriptor<crate::types::Label<'_>>, label: &str) -> Self {
         if let Err(msg) = validate_query_set_count(desc.count, label) {
             shared.report(crate::types::ErrorFilter::Validation, msg);
-            return Self::invalid(Some(QueryKind::Timestamp), desc.count);
+            return Self::invalid(shared.device_id(), Some(QueryKind::Timestamp), desc.count);
         }
         let d = MTLCounterSampleBufferDescriptor::new();
         d.set_storage_mode(MTLStorageMode::Shared);
@@ -299,7 +302,7 @@ impl QuerySet {
                 crate::types::ErrorFilter::Validation,
                 format!("{label}: Metal device has no timestamp counter set"),
             );
-            return Self::invalid(Some(QueryKind::Timestamp), desc.count);
+            return Self::invalid(shared.device_id(), Some(QueryKind::Timestamp), desc.count);
         };
         d.set_counter_set(Some(&timestamp));
         let storage = match alloc_counter_buffer(shared, &d) {
@@ -309,7 +312,12 @@ impl QuerySet {
                 QueryStorage::Invalid
             }
         };
-        Self { raw: Arc::new(QueryRaw(storage)), kind: Some(QueryKind::Timestamp), count: desc.count }
+        Self {
+            raw: Arc::new(QueryRaw(storage)),
+            kind: Some(QueryKind::Timestamp),
+            count: desc.count,
+            device_id: shared.device_id(),
+        }
     }
 }
 
@@ -440,7 +448,13 @@ fn step_occlusion(
         None => Err(format!("{caller}: render pass has no occlusion_query_set")),
     };
     match result {
-        Ok(offset) => enc.set_visibility_result_mode(mode, offset),
+        Ok(offset) => {
+            // SAFETY: `tracker` is `Some` only when `attach_render_occlusion_direct` attached a
+            // `visibilityResultBuffer` of `query_count * 8` bytes, `mode` is `Boolean` or
+            // `Disabled`, and `OcclusionTracker` only yields 8-byte-aligned `offset = index * 8`
+            // with `index < query_count`.
+            unsafe { enc.set_visibility_result_mode(mode, offset) };
+        }
         Err(msg) => {
             let shared = rec.lock().shared_arc();
             shared.report(crate::types::ErrorFilter::Validation, msg);
@@ -475,7 +489,10 @@ pub(super) fn disable_active_occlusion(
     tracker: Option<&mut OcclusionTracker>,
 ) -> Option<u32> {
     let (index, offset) = tracker.and_then(OcclusionTracker::finish)?;
-    enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset);
+    // SAFETY: `tracker` is `Some` only when `attach_render_occlusion_direct` attached a
+    // `visibilityResultBuffer` of `query_count * 8` bytes, and `OcclusionTracker::finish` yields
+    // an 8-byte-aligned in-bounds offset (or `0`) while disabling visibility recording.
+    unsafe { enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset) };
     Some(index)
 }
 
@@ -578,7 +595,10 @@ pub(super) fn encode_write_timestamp_direct(
             attachment.set_start_of_encoder_sample_index(MTLCounterDontSample);
             attachment.set_end_of_encoder_sample_index(query_index as usize);
         }
-        let Some(blit) = shared.blit_encoder_with_descriptor(cb, &d, "write_timestamp") else {
+        // SAFETY: `rec.pass_buffer()` closed any active encoder on uncommitted `cb`, and `d`
+        // references validated `sample_buf` and `query_index`.
+        let Some(blit) = (unsafe { shared.blit_encoder_with_descriptor(cb, &d, "write_timestamp") })
+        else {
             rec.poison("Metal could not create a timestamp blit command encoder");
             return;
         };
@@ -586,8 +606,11 @@ pub(super) fn encode_write_timestamp_direct(
         blit.set_label(Some(&NSString::from_str("rune metal timestamp blit")));
         // Apple Silicon elides empty blit passes (leaving sample = 0); a 4-byte fill into our
         // tracked scratch buffer forces execution and orders consecutive `write_timestamp` calls.
-        blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1);
-        blit.end_encoding();
+        // SAFETY: `scratch.0` was allocated on `shared.device` with `TIMESTAMP_SCRATCH_BYTES` (16)
+        // bytes, `0..4` is non-empty and in bounds, and `blit` is an active encoder.
+        unsafe { blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1) };
+        // SAFETY: `blit` was created above and is ended once here.
+        unsafe { blit.end_encoding() };
         rec.keep.push(raw_arc);
         rec.keep.push(scratch);
     });

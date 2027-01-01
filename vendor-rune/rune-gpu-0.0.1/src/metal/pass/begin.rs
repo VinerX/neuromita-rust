@@ -6,14 +6,20 @@ use std::sync::Arc;
 
 #[cfg(debug_assertions)]
 use rune_objc::NSString;
-use rune_objc::metal::{MTLClearColor, MTLLoadAction, MTLStoreAction};
+use rune_objc::metal::{MTLClearColor, MTLLoadAction, MTLPixelFormat, MTLStoreAction};
 use rune_core::sync::Mutex;
 
 use super::context::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::lazy_init::{Effect, Event, LoadKind, StoreKind, Subresource, SubresourceRange};
+use crate::render_pass_check::{
+    AttachmentViewInfo, ColorAttachmentCheck, DepthStencilAttachmentCheck, RenderPassLimits,
+    validate_render_pass_attachments,
+};
+use super::super::Shared;
 use super::super::clear::flush_pass_pending_discards;
 use super::super::compute::open_pass_encoder;
 use super::super::encode::Rec;
+use super::super::external_texture::view_matches_device;
 use super::super::query;
 use super::super::resource::{MetalView, TextureRaw, ViewRaw};
 use super::super::submit::Keep;
@@ -136,6 +142,23 @@ fn direct_view_matches_sub(v: &MetalView, tex: &Arc<TextureRaw>, sub: Subresourc
         && v.raw.range.base_layer == sub.layer
 }
 
+fn attachment_view_info(shared: &Shared, view: &ViewRaw) -> AttachmentViewInfo {
+    AttachmentViewInfo {
+        format: view.format,
+        aspect: view.aspect,
+        dimension: view.dimension,
+        sample_count: view.sample_count,
+        usage: view.usage,
+        mip_level_count: view.range.mips,
+        array_layer_count: view.range.layers,
+        mip_extent: view.mip_extent,
+        same_device: view_matches_device(shared, view),
+        compact_format: super::super::format::compact_format_of_mtl(view.mtl_format),
+        parent_is_combined_depth_stencil: view.mtl_format == MTLPixelFormat::Depth32Float_Stencil8
+            || view.mtl_format == MTLPixelFormat::X32_Stencil8,
+    }
+}
+
 impl MetalPass {
     /// Opens a real native `MTLRenderCommandEncoder` directly from concrete `MetalView`
     /// attachments with zero `crate::types::custom::Dispatch*` vtables.
@@ -144,7 +167,7 @@ impl MetalPass {
         desc: &DirectRenderPassDesc<'_>,
     ) -> Self {
         let shared = rec.lock().shared_arc();
-        let max_color_attachments = shared.max_color_attachments;
+        let max_color_attachments = shared.max_color_attachments.min(MAX_COLOR_ATTACHMENTS);
         if desc.color_attachments.len() > max_color_attachments {
             shared.report(
                 crate::types::ErrorFilter::Validation,
@@ -162,6 +185,63 @@ impl MetalPass {
             .as_ref()
             .is_none_or(|ds| ds.view.raw.raw.is_some());
         if !(valid_colors && valid_ds) {
+            // Same-device invalid views already reported at creation, but a foreign device's
+            // failed view has never reported on this device and still triggers a cross-device error.
+            let all_same_device = desc.color_attachments.iter().flatten().all(|a| {
+                view_matches_device(&shared, &a.view.raw)
+                    && a.resolve_target
+                        .is_none_or(|r| view_matches_device(&shared, &r.raw))
+            }) && desc
+                .depth_stencil_attachment
+                .as_ref()
+                .is_none_or(|ds| view_matches_device(&shared, &ds.view.raw));
+            if !all_same_device {
+                shared.report(
+                    crate::types::ErrorFilter::Validation,
+                    format!(
+                        "{}: render pass attachment belongs to a different device",
+                        desc.label.unwrap_or("render pass"),
+                    ),
+                );
+            }
+            return Self::invalid(rec);
+        }
+        let mut color_checks = [None; MAX_COLOR_ATTACHMENTS];
+        for (dst, slot) in color_checks.iter_mut().zip(desc.color_attachments) {
+            if let Some(a) = slot {
+                *dst = Some(ColorAttachmentCheck {
+                    view: attachment_view_info(&shared, &a.view.raw),
+                    depth_slice: a.depth_slice,
+                    resolve_target: a
+                        .resolve_target
+                        .map(|r| attachment_view_info(&shared, &r.raw)),
+                });
+            }
+        }
+        let ds_check = desc
+            .depth_stencil_attachment
+            .as_ref()
+            .map(|ds| DepthStencilAttachmentCheck {
+                view: attachment_view_info(&shared, &ds.view.raw),
+                depth_ops: ds.depth_ops,
+                stencil_ops: ds.stencil_ops,
+            });
+        let limits = RenderPassLimits {
+            max_color_attachments,
+            max_color_attachment_bytes_per_sample: shared.max_color_attachment_bytes_per_sample,
+            // `MetalTexture::new` permits `Depth32FloatStencil8` under default empty features
+            // (Metal natively supports `Depth32Float_Stencil8`), matching Vulkan's texture check.
+            device_features: shared.device_features
+                | crate::types::Features::DEPTH32FLOAT_STENCIL8,
+        };
+        if let Err(msg) = validate_render_pass_attachments(
+            desc.label,
+            limits,
+            &color_checks[..desc.color_attachments.len()],
+            ds_check,
+            desc.multiview_mask,
+        ) {
+            shared.report(crate::types::ErrorFilter::Validation, msg);
             return Self::invalid(rec);
         }
         let mut d = shared.pool.lease_render_pass_desc();
@@ -198,6 +278,7 @@ impl MetalPass {
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
         let mut compact_xr = [None; MAX_COLOR_ATTACHMENTS];
         let mut sample_count = None;
+        let mut rt_extent = None;
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = attachment.view.raw.clone();
@@ -206,6 +287,7 @@ impl MetalPass {
                 compact_xr[i] = super::super::format::compact_format_of_mtl(target.mtl_format);
             }
             sample_count.get_or_insert(target.sample_count.max(1));
+            crate::pass_validate::merge_attachment_extent(&mut rt_extent, target.extent);
             let resolve = attachment.resolve_target.map(|r| r.raw.clone());
             d.mark_color(i);
             // SAFETY: `i < desc.color_attachments.len() <= max_color_attachments <= 8`.
@@ -246,6 +328,7 @@ impl MetalPass {
             let target = ds.view.raw.clone();
             ds_format = Some(target.format);
             sample_count.get_or_insert(target.sample_count.max(1));
+            crate::pass_validate::merge_attachment_extent(&mut rt_extent, target.extent);
             depth_read_only = !target.format.has_depth_aspect() || ds.depth_ops.is_none();
             stencil_read_only = !target.format.has_stencil_aspect() || ds.stencil_ops.is_none();
             let has_depth = target.format.has_depth_aspect()
@@ -285,7 +368,9 @@ impl MetalPass {
             desc.label,
             "render",
             drawable,
-            |cb| shared.render_encoder(cb, d.raw()),
+            // SAFETY: `open_pass_encoder` yields an uncommitted `cb` with no active encoder, and
+            // `d` was built from validated render-pass attachments above.
+            |cb| unsafe { shared.render_encoder(cb, d.raw()) },
         ) else {
             return Self::invalid(rec);
         };
@@ -333,7 +418,8 @@ impl MetalPass {
             desc.label.unwrap_or("rune metal render pass"),
         )));
         let bindings = shared.pool.take_pass_bindings();
-        Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
+        let device = super::super::binding::PassDeviceInfo::from_shared(&shared);
+        Self::new(rec, device, Some(raw), context, rt_extent.unwrap_or((0, 0)), compact_xr, keep, bindings, occlusion)
     }
 }
 

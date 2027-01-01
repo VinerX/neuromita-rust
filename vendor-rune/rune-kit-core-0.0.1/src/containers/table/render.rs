@@ -312,6 +312,7 @@ pub(super) fn header_row(
     style: &TableStyle,
     resize_mode: ColumnResizeMode,
     keyboard_resize: bool,
+    resize_handle_hit_slop: f32,
     bind: &dyn TableBind,
     tree: Option<&TreeVisuals>,
     rows_path: Option<&Rc<str>>,
@@ -421,6 +422,7 @@ pub(super) fn header_row(
                 style.rule,
                 j == last,
                 keyboard_resize,
+                resize_handle_hit_slop,
                 bind,
             ));
         } else if j != last {
@@ -447,6 +449,7 @@ fn resize_handle(
     rule: Color,
     last: bool,
     keyboard_resize: bool,
+    resize_handle_hit_slop: f32,
     bind: &dyn TableBind,
 ) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
@@ -461,7 +464,8 @@ fn resize_handle(
     .pin(None, Some(6.0), Some(-4.0), Some(6.0))
     .w(9.0)
     .justify_center()
-    .cursor(Cursor::ResizeColumn);
+    .cursor(Cursor::ResizeColumn)
+    .hit_slop(resize_handle_hit_slop);
     if keyboard_resize {
         let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
         handle = handle
@@ -561,6 +565,33 @@ impl<S: 'static> Table<S> {
         height: impl Fn(&S, usize) -> H + 'static,
     ) -> Self {
         self.handlers.row_heights = Some(Rc::new(move |s, i| height(s, i).into()));
+        self
+    }
+
+    /// Sets the row-key version forwarded to [`El::virtual_rows_version`] so commits after
+    /// unrelated state changes skip calling `row_id` for every row when `version` and the row
+    /// count are unchanged. Bump `version` whenever rows are reordered, replaced, or any row's
+    /// key changes while the row count stays the same.
+    pub fn version(mut self, version: u64) -> Self {
+        self.handlers.rows_version = Some(version);
+        self
+    }
+
+    /// Enables opt-in per-row memoization so mounted body rows whose version and table inputs are
+    /// unchanged are kept across commits instead of rebuilding their cells and handlers.
+    ///
+    /// The table combines the value returned by `f(state, i)` with the table's key, row id, row
+    /// index (covering `aria-rowindex`, zebra parity, and press-handler indices), selection,
+    /// multi-select cursor outline, sort, mounted column order/widths/window/frozen pins, resolved
+    /// row height, tree nesting, and row-facing theme/style tokens. Include any other data read by
+    /// [`Self::cell`] or [`Self::row`]—and any mutable captures held by [`Self::on_select`],
+    /// [`Self::on_open`], or [`Self::on_toggle`]—in the returned version.
+    ///
+    /// Unlike [`Self::version`] (which skips rescanning row keys across the whole table),
+    /// `row_version` runs only for currently mounted rows and skips rebuilding unchanged rows.
+    /// Pair both on large tables for minimal commit work.
+    pub fn row_version<V: Hash>(mut self, f: impl Fn(&S, usize) -> V + 'static) -> Self {
+        self.handlers.row_version = Some(Rc::new(move |s, i| rune::memo::digest(&f(s, i))));
         self
     }
 

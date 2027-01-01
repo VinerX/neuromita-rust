@@ -35,13 +35,16 @@ pub(crate) struct StackEnv {
     pub(crate) app_color_scheme: ColorScheme,
     pub(crate) safe_area: [f32; 4],
     pub(crate) keyboard_inset: f32,
+    pub(crate) interactive_keyboard: bool,
     pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(crate) touch_controls: bool,
     pub(crate) touch_long_press: Option<f64>,
+    pub(crate) pointer_lock_supported: bool,
     pub(crate) accent: crate::SystemAccent,
     pub(crate) reduced_transparency: bool,
     pub(crate) reduced_motion: bool,
     pub(crate) increased_contrast: bool,
+    pub(crate) screen_reader: bool,
     pub(crate) text_scale: f32,
     pub(crate) languages: Option<Rc<[String]>>,
     pub(crate) network_status: Option<crate::NetworkStatus>,
@@ -57,17 +60,37 @@ impl Default for StackEnv {
             app_color_scheme: ColorScheme::System,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            interactive_keyboard: true,
             display_features: None,
             touch_controls: true,
             touch_long_press: None,
+            pointer_lock_supported: false,
             accent: crate::SystemAccent::DEFAULT,
             reduced_transparency: false,
             reduced_motion: false,
             increased_contrast: false,
+            screen_reader: false,
             text_scale: crate::platform::text_scale::DEFAULT,
             languages: None,
             network_status: None,
             hour_cycle: None,
+        }
+    }
+}
+
+impl StackEnv {
+    /// Applies interactive keyboard-dismiss capability and the current keyboard inset to `core`.
+    pub(super) fn apply_keyboard(&self, core: &mut crate::runtime::RuntimeCore, host_sample: bool) {
+        let mode = if self.interactive_keyboard {
+            crate::runtime::InteractiveKeyboardMode::HostDriven
+        } else {
+            crate::runtime::InteractiveKeyboardMode::FallbackOnDrag
+        };
+        core.set_interactive_keyboard_mode(mode);
+        if host_sample {
+            core.set_host_keyboard_inset(self.keyboard_inset);
+        } else {
+            core.set_keyboard_inset(self.keyboard_inset);
         }
     }
 }
@@ -93,6 +116,7 @@ impl PageEntry {
             start_visible: erased.start_visible,
             transparent: erased.transparent,
             present_mode: erased.present_mode,
+            initial_gpu: erased.gpu.map(Arc::new),
             #[cfg(all(
                 not(target_arch = "wasm32"),
                 any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)
@@ -122,6 +146,8 @@ impl PageEntry {
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
             frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(target_os = "android")]
+            subtree_readbacks: Default::default(),
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
@@ -177,6 +203,8 @@ pub(super) struct TypedPage {
     pub(super) transparent: bool,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(super) present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)
@@ -209,6 +237,8 @@ pub(super) struct TypedPage {
     pub(super) clipboard: crate::clipboard::Client,
     #[cfg(target_os = "android")]
     pub(super) frame_capture: crate::frame::capture::CaptureClient,
+    #[cfg(target_os = "android")]
+    pub(super) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "android")]
@@ -286,6 +316,59 @@ impl TypedPage {
         {
             let _ = self.set_inhibit_shortcuts_inner(inhibit);
         }
+    }
+
+    pub(super) fn poll_wake_after_secs_inner(&self) -> Option<f64> {
+        let core = self.state.core()?;
+        core.next_wake_duration(core.poll_wake_deadline())
+            .map(|d| d.as_secs_f64())
+    }
+
+    /// Runs a non-drawing background turn (`poll_hidden`, plus clipboard drain/flush on Android)
+    /// without touching any surface, renderer, or layout. Returns `(dirty, wake_after_secs)`
+    /// reflecting only `poll_wake_deadline`.
+    pub(super) fn background_tick_inner(&mut self) -> (bool, Option<f64>) {
+        if !self.state.is_started() {
+            return (false, None);
+        }
+        let mut dirty = false;
+        #[cfg(target_os = "android")]
+        if let Some(core) = self.state.core_mut() {
+            dirty |= self.clipboard.receive_core(core);
+            dirty |= self.frame_capture.receive_core(core);
+        }
+        self.state.with_driver(&mut |core, app| {
+            dirty |= core.poll_hidden(app);
+        });
+        let wake_after_secs = if let Some(core) = self.state.core_mut() {
+            #[cfg(target_os = "android")]
+            self.clipboard.flush_core(core);
+            core.next_wake_duration(core.poll_wake_deadline())
+                .map(|d| d.as_secs_f64())
+        } else {
+            None
+        };
+        (dirty, wake_after_secs)
+    }
+
+    pub(super) fn device_signal_mask_inner(&self) -> i32 {
+        self.state.device_signal_mask()
+    }
+
+    pub(super) fn dispatch_shake_inner(&mut self) -> bool {
+        let mut handled = false;
+        self.state.with_driver(&mut |core, app| {
+            handled = core.shake(app);
+        });
+        handled
+    }
+
+    pub(super) fn dispatch_screenshot_inner(&mut self) -> bool {
+        let mut handled = false;
+        self.state.with_driver(&mut |core, app| {
+            handled = core.screenshot(app);
+        });
+        handled
     }
 }
 

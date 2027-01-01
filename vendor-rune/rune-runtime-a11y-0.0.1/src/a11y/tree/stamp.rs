@@ -234,9 +234,10 @@ rune_core::tls::thread_local! {
 fn fold_semantic_content(n: &Node, own: u64, h: &mut u64) {
     let vis_flags = u64::from(n.hidden())
         | (u64::from(n.a11y.hidden) << 1)
-        | (u64::from(n.vis.opacity <= 0.01) << 2);
+        | (u64::from(n.vis.opacity <= 0.01) << 2)
+        | (u64::from(n.inert()) << 3);
     let role_h = hash_str(n.role());
-    *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 61)), own);
+    *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 60)), own);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -430,7 +431,10 @@ fn fold_urgent_a11y_prop(
 
 #[inline]
 #[doc(hidden)] pub fn caret_sel_hash(view: SemanticView<'_>) -> u64 {
-    let sel = view.caret_browse_endpoints().map_or(0, |(h, ai, a, fi, f)| {
+    let sel = view
+        .caret_browse_endpoints()
+        .or_else(|| view.selection_group_endpoints())
+        .map_or(0, |(h, ai, a, fi, f)| {
         let row = text::caret_active_descendant(view, h).map_or(0, |r| view.node(r).id.0);
         mix(mix(mix(mix(mix(view.node(h).id.0, view.node(ai).id.0), a as u64), view.node(fi).id.0), f as u64), row)
     });

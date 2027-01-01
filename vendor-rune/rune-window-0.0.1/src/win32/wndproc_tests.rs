@@ -22,9 +22,10 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     PM_REMOVE, PeekMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED,
     SIZE_MAXSHOW, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOWPOS, WM_CANCELMODE, WM_CREATE, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGED,
 };
 use rune_win32::core::BOOL;
 
@@ -621,6 +622,48 @@ fn live_win32_caption_drag_defers_until_system_threshold_and_cancels_cleanly() {
 }
 
 #[test]
+fn live_win32_fullscreen_ignores_drag_and_clears_pending_drag() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(
+        WindowAttributes::default()
+            .with_visible(false)
+            .with_active(false)
+            .with_inner_size(LogicalSize::new(200.0, 80.0)),
+    );
+    let hwnd = win.hwnd();
+    let take_nc_down = || {
+        let mut msg = MSG::default();
+        // SAFETY: drains any queued `WM_NCLBUTTONDOWN` so the test never enters a modal drag loop.
+        (unsafe {
+            PeekMessageW(&mut msg, hwnd, WM_NCLBUTTONDOWN, WM_NCLBUTTONDOWN, PM_REMOVE)
+        } != 0)
+            .then_some(msg.wParam)
+    };
+
+    // Entering borderless fullscreen clears any armed deferred caption drag.
+    win.window_state_lock().pending_drag =
+        Some(PendingOsDrag { origin: (50, 20), threshold: (4, 4) });
+    win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    assert_eq!(win.window_state_lock().pending_drag, None);
+
+    // Move and resize drags return `Ignored` without posting `WM_NCLBUTTONDOWN`.
+    assert!(matches!(win.drag_window(), Err(crate::event_loop::ExternalError::Ignored)));
+    assert!(matches!(
+        win.drag_resize_window(ResizeDirection::East),
+        Err(crate::event_loop::ExternalError::Ignored),
+    ));
+    assert_eq!(win.window_state_lock().pending_drag, None);
+    assert!(!win.window_state_lock().dragging);
+    assert_eq!(take_nc_down(), None);
+
+    // Leaving fullscreen allows OS drags again.
+    win.set_fullscreen(None);
+    assert!(win.drag_resize_window(ResizeDirection::East).is_ok());
+    assert_eq!(take_nc_down(), Some(HTRIGHT as usize));
+    win.window_state_lock().dragging = false;
+}
+
+#[test]
 fn external_hide_syncs_visibility_and_allows_set_visible_restore() {
     const SW_OTHERZOOM: isize = 2;
 
@@ -693,6 +736,57 @@ fn external_hide_syncs_visibility_and_allows_set_visible_restore() {
     win.set_visible(true);
     lp.pump_messages();
     assert_vis(true, "restore visibility after minimize + SW_HIDE");
+
+    // SAFETY: hides the cloaked test window before teardown.
+    super::ignore(unsafe { ShowWindow(hwnd, SW_HIDE) });
+}
+
+#[test]
+fn wm_windowposchanged_and_create_guard_null_lparam() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(
+        WindowAttributes::default().with_inner_size(LogicalSize::new(64.0, 64.0)),
+    );
+    let hwnd = win.hwnd();
+    cloak_window(hwnd);
+    win.set_visible(true);
+    lp.pump_messages();
+    assert_eq!(win.is_visible(), Some(true));
+
+    let moved = RefCell::new(Vec::<PhysicalPosition<i32>>::new());
+    let _guard = HandlerGuard(&lp.active.runner_shared);
+    // SAFETY: `_guard` clears the handler before `moved` drops.
+    unsafe {
+        lp.active.runner_shared.set_event_handler(|event| {
+            if let InternalEvent::WindowEvent { event: WindowEvent::Moved(pos), .. } = event {
+                moved.borrow_mut().push(pos);
+            }
+        });
+    }
+
+    // Synthetic null `lparam` on `WM_WINDOWPOSCHANGED` must return `0` without dereferencing null,
+    // emitting `Moved`, or disturbing visibility.
+    // SAFETY: dispatches synthetic `WM_WINDOWPOSCHANGED` with `lparam == 0` on a live test HWND.
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, 0) }, 0);
+    assert!(moved.borrow().is_empty());
+    assert_eq!(win.is_visible(), Some(true));
+
+    // Synthetic null `lparam` on `WM_CREATE` must abort cleanly with `-1` instead of reading null.
+    // SAFETY: dispatches synthetic `WM_CREATE` with `lparam == 0` on a live test HWND.
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_CREATE, 0, 0) }, -1);
+
+    // Valid non-null `WINDOWPOS` continues to emit `WindowEvent::Moved`.
+    let wp = WINDOWPOS {
+        hwnd,
+        x: 123,
+        y: 456,
+        flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ..Default::default()
+    };
+    let wp_lparam = (&raw const wp).expose_provenance() as isize;
+    // SAFETY: `wp` stays live on this stack across the synchronous `SendMessageW`.
+    super::ignore(unsafe { SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, wp_lparam) });
+    assert_eq!(*moved.borrow(), vec![PhysicalPosition::new(123, 456)]);
 
     // SAFETY: hides the cloaked test window before teardown.
     super::ignore(unsafe { ShowWindow(hwnd, SW_HIDE) });

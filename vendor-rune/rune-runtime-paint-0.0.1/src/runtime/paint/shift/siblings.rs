@@ -32,6 +32,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         && a.rigid_gliding == b.rigid_gliding
         && a.in_scroll == b.in_scroll
         && a.group_hidden == b.group_hidden
+        && a.target_opacity_hidden == b.target_opacity_hidden
         && a.first_fade.to_bits() == b.first_fade.to_bits()
         && a.snap_phase.to_bits() == b.snap_phase.to_bits()
         && a.snap_phase_err.to_bits() == b.snap_phase_err.to_bits()
@@ -313,6 +314,12 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
                 break 'scan;
             }
         }
+        if (sr_next.flags & HAS_LAYER) != 0 {
+            let pcold = pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
+            if layers::rounded_layer_keeps_outer_mask(sr_next.flags, pcold.rounded, plan.outer_paint_clip) {
+                break;
+            }
+        }
         if plan.mode == ShiftMode::Offscreen {
             if (sr_next.flags & ANY_SEEN) != 0
                 || (!group_rect_rigid && (sr_next.flags & INNER_GROUP_HIDDEN) != 0)
@@ -339,11 +346,12 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
                         no_inner_clip_or_layer,
                     ) || (plan.clip_changed && (sr_next.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(plan.old_outer_paint_clip))))
                 || ((sr_next.flags & INNER_CLIP) != 0
-                    && ((pcold.rounded.is_some() && ((sr_next.flags & HAS_LAYER) != 0 || plan.clip_changed))
+                    && ((pcold.rounded.is_some() && plan.clip_changed)
                         || ((sr_next.flags & CLIP_HIT) != 0 && (plan.shift_x != plan.ddx_px || plan.shift_y != plan.ddy_px))))
                 || !contain::visible_safe_bounds(
                     sr_next,
                     pcold,
+                    pcold.rounded,
                     (prev_vp, cur_vp),
                     (plan.old_outer_clip, plan.old_outer_paint_clip),
                     (plan.outer_clip, plan.outer_paint_clip),

@@ -24,8 +24,9 @@ fn safe_pow(x: f32, e: f32) -> f32 {
 fn srgb_decode(x: vec3<f32>) -> vec3<f32> {
     return select(pow((x + 0.055) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
 }
+// BT.709 SDR video displays with CoreMedia709's 502/256 gamma (matches AVFoundation/QuickTime).
 fn bt709_decode(x: vec3<f32>) -> vec3<f32> {
-    return select(pow((x + 0.099) / 1.099, vec3<f32>(1.0 / 0.45)), x / 4.5, x < vec3<f32>(0.081));
+    return pow(clamp(x, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.9609375));
 }
 fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -165,24 +166,47 @@ fn linear(v: vec3<f32>, color_flags: u32) -> vec3<f32> {
 fn convert(a: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let color_flags = u32(max(u.color.y, 0.0) + 0.5);
     let fmt = u32(max(u.color.x, 0.0) + 0.5);
-    if fmt == 0u { return vec4<f32>(linear(a.rgb, color_flags) * a.a, a.a); }
+    if fmt == 0u {
+        if (color_flags & 16u) != 0u {
+            if a.a <= 0.0 { return vec4<f32>(0.0); }
+            return vec4<f32>(linear(a.rgb / a.a, color_flags) * a.a, a.a);
+        }
+        return vec4<f32>(linear(a.rgb, color_flags) * a.a, a.a);
+    }
     var y = a.r;
+    var cbcr = uv;
+    if fmt == 5u || fmt == 6u {
+        // 8-bit packed 4:4:4 AYUV viewed as RGBA8: R=V (Cr), G=U (Cb), B=Y, A ignored.
+        y = a.b;
+        cbcr = a.gr;
+    } else if fmt >= 7u {
+        // 10-bit packed 4:4:4 Y410 viewed as RGB10A2: R=U (Cb), G=Y, B=V (Cr), A ignored.
+        y = a.g;
+        cbcr = a.rb;
+    }
     var c: vec2<f32>;
-    if fmt == 1u {
-        // 8-bit NV12 video range (Y: 16..235, CbCr: 128 ± 112).
+    if fmt == 1u || fmt == 5u {
+        // 8-bit NV12/AYUV video range (Y: 16..235, CbCr: 128 ± 112).
         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        c = (uv - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
-    } else if fmt == 2u {
-        // 8-bit NV12 full range (Y: 0..255, CbCr: 128 ± 127.5).
-        c = uv - vec2<f32>(128.0 / 255.0);
+        c = (cbcr - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
+    } else if fmt == 2u || fmt == 6u {
+        // 8-bit NV12/AYUV full range (Y: 0..255, CbCr: 128 ± 127.5).
+        c = cbcr - vec2<f32>(128.0 / 255.0);
     } else if fmt == 3u {
         // 10-bit left-aligned P010 video range on /65535 unorm samples (64..940 << 6, 512 ± 448 << 6).
         y = (y - 4096.0 / 65535.0) * (65535.0 / 56064.0);
-        c = (uv - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 57344.0);
-    } else {
+        c = (cbcr - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 57344.0);
+    } else if fmt == 4u {
         // 10-bit left-aligned P010 full range on /65535 unorm samples (1023 << 6 = 65472).
         y = y * (65535.0 / 65472.0);
-        c = (uv - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 65472.0);
+        c = (cbcr - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 65472.0);
+    } else if fmt == 7u {
+        // 10-bit packed Y410 video range on /1023 unorm samples (Y: 64..940, CbCr: 512 ± 448).
+        y = (y - 64.0 / 1023.0) * (1023.0 / 876.0);
+        c = (cbcr - vec2<f32>(512.0 / 1023.0)) * (1023.0 / 896.0);
+    } else {
+        // 10-bit packed Y410 full range on /1023 unorm samples (Y: 0..1023, CbCr: 512 ± 511.5).
+        c = cbcr - vec2<f32>(512.0 / 1023.0);
     }
     var kr = 0.299; var kb = 0.114;
     if (color_flags & 4u) != 0u {

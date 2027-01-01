@@ -127,13 +127,18 @@ impl Backend for LinuxBoard {
         {
             let wl = res?;
             *self = Self::Wayland(wl);
+            super::reset_focused_offer_token();
             return Ok(());
         }
-        match self {
+        let res = match self {
             Self::Wayland(b) => b.write(copy),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.write(copy),
+        };
+        if res.is_ok() {
+            super::reset_focused_offer_token();
         }
+        res
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
@@ -145,13 +150,18 @@ impl Backend for LinuxBoard {
         {
             let wl = res?;
             *self = Self::Wayland(wl);
+            super::reset_focused_offer_token();
             return Ok(());
         }
-        match self {
+        let res = match self {
             Self::Wayland(b) => b.write_offer(offer, secret),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.write_offer(offer, secret),
+        };
+        if res.is_ok() {
+            super::reset_focused_offer_token();
         }
+        res
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -183,6 +193,30 @@ impl Backend for LinuxBoard {
             Self::Wayland(b) => b.read_format(mime),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.read_format(mime),
+        }
+    }
+
+    fn read_format_with(&mut self, mime: &str, opts: &crate::clipboard::ClipboardReadOptions) -> Result<Vec<u8>, crate::clipboard::ClipboardReadError> {
+        match self {
+            Self::Wayland(b) => b.read_format_with(mime, opts),
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.read_format_with(mime, opts),
+        }
+    }
+
+    fn read_primary_format_with(&mut self, mime: &str, opts: &crate::clipboard::ClipboardReadOptions) -> Result<Vec<u8>, crate::clipboard::ClipboardReadError> {
+        match self {
+            #[cfg(feature = "x11")]
+            Self::Wayland(b) => match b.read_primary_format_with(mime, opts) {
+                Err(crate::clipboard::ClipboardReadError::Unavailable) if b.is_window_device() => {
+                    X11Board::read_primary_format_once_with(mime, opts)
+                }
+                other => other,
+            },
+            #[cfg(not(feature = "x11"))]
+            Self::Wayland(b) => b.read_primary_format_with(mime, opts),
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.read_primary_format_with(mime, opts),
         }
     }
 
@@ -232,6 +266,14 @@ impl Backend for LinuxBoard {
         }
     }
 
+    fn clear_if_owned(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Wayland(b) => b.clear_if_owned(),
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.clear_if_owned(),
+        }
+    }
+
     fn handles_own_lost_notice(&self) -> bool {
         match self {
             Self::Wayland(b) => b.handles_own_lost_notice(),
@@ -253,6 +295,14 @@ impl Backend for LinuxBoard {
             Self::Wayland(b) => b.set_ownership_wake(wake),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.set_ownership_wake(wake),
+        }
+    }
+
+    fn save_targets(&mut self, timeout: std::time::Duration) -> crate::clipboard::ClipboardHandoffOutcome {
+        match self {
+            Self::Wayland(_) => crate::clipboard::ClipboardHandoffOutcome::Skipped,
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.save_targets(timeout),
         }
     }
 

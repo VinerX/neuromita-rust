@@ -6,11 +6,12 @@ use super::*;
 mod blocks;
 mod chunks;
 mod code;
+mod hyphens;
 mod inline;
 mod source_copy;
 
 pub(crate) use blocks::WINDOW_BLOCKS_MIN;
-pub(in crate::markdown) use blocks::math as window_math;
+pub(in crate::markdown) use blocks::{ProseCap, math as window_math};
 #[cfg(test)]
 pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_digest};
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
@@ -19,6 +20,7 @@ pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows};
 #[cfg(test)]
 pub(super) use code::{diff_line_builds, reset_diff_line_builds};
+pub(super) use hyphens::apply_inline_code_hyphens;
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
@@ -89,6 +91,9 @@ pub(super) struct Renderer<'a> {
     pub(super) task_base: usize,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
+    /// Written ordered-list item numbers indexed by document-wide `task_idx`, populated only when
+    /// [`Markdown::preserve_list_numbers`] is enabled and an ordered list is present.
+    pub(super) list_numbers: Option<Rc<Vec<Option<u64>>>>,
     pub(super) current_block_key: RefCell<Rc<str>>,
     /// Current top-level block index being rendered (used to key streaming tail paragraphs).
     pub(super) current_top_block: Cell<usize>,
@@ -139,6 +144,17 @@ impl Renderer<'_> {
     }
 
     #[inline]
+    pub(super) fn list_item_number(&self, start: Option<u64>, k: usize, task_idx: usize) -> Option<u64> {
+        let base = start?;
+        if let Some(nums) = &self.list_numbers
+            && let Some(Some(written)) = nums.get(task_idx)
+        {
+            return Some(*written);
+        }
+        Some(base.saturating_add(k as u64))
+    }
+
+    #[inline]
     pub(super) fn sources_slice(&self, at: usize, len: usize) -> Option<&[Source]> {
         let rel = at.checked_sub(self.source_base)?;
         self.sources.get(rel..rel.checked_add(len)?)
@@ -168,6 +184,8 @@ pub(super) struct Flow {
     pub(super) ink: Option<Color>,
     /// Whether they're in a block quote.
     pub(super) quoted: bool,
+    /// The alert kind of the innermost enclosing block quote, or `None` for a plain quote or outside one.
+    pub(super) alert: Option<AlertKind>,
     /// How much narrower than the text column they are: list indents and quote rules.
     pub(super) inset: f32,
     /// The columns a nested list's copied markers are indented by (`"  - "` under `"- "`).
@@ -286,7 +304,7 @@ pub(super) fn collapsed(b: &Block, s: &MarkdownStyle, i: usize, in_item: bool) -
 fn own_margins(b: &Block, s: &MarkdownStyle, i: usize, in_item: bool) -> (f32, f32) {
     match b {
         Block::Para(_) if in_item => (if i == 0 { 0.0 } else { 8.0 }, if i == 0 { 0.0 } else { 12.0 }),
-        Block::List { .. } if in_item => (4.0, 4.0),
+        Block::List { .. } if in_item => (s.list_nested_margin[0], s.list_nested_margin[1]),
         _ => margins(b, s),
     }
 }
@@ -335,20 +353,33 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
 
 pub(super) use crate::syntax::hash_of;
 
+type FenceDocCounts = std::collections::HashMap<
+    (u64, u64),
+    u32,
+    std::hash::BuildHasherDefault<rune_motion::Fx>,
+>;
+
 #[derive(Default)]
 struct UnkeyedFenceDocs {
     pass: u64,
-    counts: std::collections::HashMap<
-        (u64, u64),
-        u32,
-        std::hash::BuildHasherDefault<rune_motion::Fx>,
-    >,
+    counts: FenceDocCounts,
+    #[cfg(debug_assertions)]
+    verify_pass: u64,
+    #[cfg(debug_assertions)]
+    verify_counts: FenceDocCounts,
 }
 
 fn rest_unkeyed_fence_docs(docs: &mut UnkeyedFenceDocs, _commit_gen: u64) {
     docs.counts.clear();
     if docs.counts.capacity() > 32 {
         docs.counts.shrink_to(0);
+    }
+    #[cfg(debug_assertions)]
+    {
+        docs.verify_counts.clear();
+        if docs.verify_counts.capacity() > 32 {
+            docs.verify_counts.shrink_to(0);
+        }
     }
 }
 
@@ -368,16 +399,24 @@ pub(super) fn next_view_doc_slot() -> Option<(u64, u64, u32)> {
     }
     let (pass, scope, row) = rune::memo::build_scope_pass()?;
     let slot = unkeyed_fence_docs_slot();
-    let mut docs = slot.borrow_mut();
-    if docs.pass != pass {
-        docs.pass = pass;
-        docs.counts.clear();
-        if docs.counts.capacity() > 32 {
-            docs.counts.shrink_to(32);
+    let mut guard = slot.borrow_mut();
+    let docs = &mut *guard;
+    #[cfg(debug_assertions)]
+    let (cur_pass, counts) = if rune::memo::is_verifying() {
+        (&mut docs.verify_pass, &mut docs.verify_counts)
+    } else {
+        (&mut docs.pass, &mut docs.counts)
+    };
+    #[cfg(not(debug_assertions))]
+    let (cur_pass, counts) = (&mut docs.pass, &mut docs.counts);
+    if *cur_pass != pass {
+        *cur_pass = pass;
+        counts.clear();
+        if counts.capacity() > 32 {
+            counts.shrink_to(32);
         }
     }
-    let ord = *docs
-        .counts
+    let ord = *counts
         .entry((scope, row))
         .and_modify(|n| *n = n.saturating_add(1))
         .or_insert(0);
@@ -425,6 +464,7 @@ pub(super) fn test_renderer<'a>(
         tasks,
         task_base: 0,
         next_task: Cell::new(0),
+        list_numbers: None,
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),
         doc_id: None,

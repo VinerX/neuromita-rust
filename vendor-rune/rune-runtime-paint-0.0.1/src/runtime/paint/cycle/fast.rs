@@ -37,7 +37,7 @@ const CULL_MARGIN: f32 = 1e-6;
     #[doc(hidden)] pub pinh_paint_opacity: f32,
     #[doc(hidden)] pub pinh_opacity: f32,
     #[doc(hidden)] pub painted_v: f32,
-    #[doc(hidden)] pub counts: [usize; 14],
+    #[doc(hidden)] pub counts: [usize; 15],
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub disqualified: bool,
 }
@@ -279,7 +279,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
         let c = &self.keep.or_init().cycles;
         let now_counts = [
             c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.layer_render_effects.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut has_rewind_target = tree.node(ot.node).key.is_some() || tree.node(ot.node).trace_name.is_some();
@@ -392,18 +392,14 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             return;
         }
         let raw_v = self.scene_get(n.id, rune_motion::prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
-        if !(raw_v > 0.001 + VIS_MARGIN && raw_v.is_finite() && info.base_own.to_bits() == raw_v.to_bits()) {
-            return;
-        }
+        if !(raw_v > 0.001 + VIS_MARGIN && raw_v.is_finite() && info.base_own.to_bits() == raw_v.to_bits()) { return; }
         let expected_fill = ((raw_v * n.vis.layer_opacity) * info.pinh_paint_opacity).clamp(0.0, 1.0);
-        if self.instances.get(info.layer_start).is_none_or(|q| q.fill[3].to_bits() != expected_fill.to_bits()) {
-            return;
-        }
-        let end = super::super::slide::subtree_end(&self.tree, info.node);
+        if self.instances.get(info.layer_start).is_none_or(|q| q.fill[3].to_bits() != expected_fill.to_bits()) { return; }
+        let Some(end) = layers::dense_subtree_end(self, info.node) else { return };
         let c = &self.paint.keep.or_init().cycles;
         let counts = [
             c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.layer_render_effects.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
         self.paint.keep.or_insert().cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
@@ -590,11 +586,12 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             }
             if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty()) && self.tree.has_drawn_layout() {
                 let lists = self.node_lists();
-                let slots = &self.paint.keep.or_init().cycles.track_slots;
+                let keep = self.paint.keep.or_init();
+                let (dense, slots) = (keep.cur_dense_preorder, &keep.cycles.track_slots);
                 if !lists.on_visible.is_empty() {
                     for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
                         let s = &slots[idx];
-                        if sorted_has_in_range(&lists.on_visible, s.node, s.end) {
+                        if layers::list_has_in_range(&lists.on_visible, dense, s.node, s.end) {
                             return Err(if s.source == OpacitySource::LiveTween { "a live value" } else { "motion: a track" });
                         }
                     }

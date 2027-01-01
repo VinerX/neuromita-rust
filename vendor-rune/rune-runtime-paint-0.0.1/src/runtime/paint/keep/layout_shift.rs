@@ -136,6 +136,7 @@ fn eval_node_snap_x(
             if rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
                 || ddx_px != ddx_px.trunc() || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
                 || !edges_shifted_ok(prev_r_x, cur_r_x, ddx_px, old_rigid_x, rigid_x, allow_ulp)
+                || (ddx_px != 0.0 && (old_flags & shift::HAS_ATLAS_GLYPH) != 0 && !outline::atlas_text_bins_invariant(rt, n, cur_r_x, ddx_px, rigid_x, ent_sp, s))
             { return None; }
             Some((ddx_px, if shift_contain_x { old_sp } else { old_sp.map(|sp| sp.translate_rest_x(ddx_px, ddx_px)) }, false, None))
         }
@@ -152,7 +153,7 @@ fn eval_node_snap_xy_rigid(
     rt: &RuntimeCore, sctx: scene_access::SceneReadCtx<'_>, j: usize, n: &Node, p_flags: u32,
     cur_r_x: [f32; 2], prev_r_x: [f32; 2], cur_r_y: [f32; 2], prev_r_y: [f32; 2],
     old_sp: Option<pixel_snap::Parent>, ent_sp: Option<pixel_snap::Parent>, steps: bool, old_flags: u16,
-    (ddx_px, ddy_px, rigid_x, rigid_y): (f32, f32, f32, f32), allow_ulp: bool,
+    (ddx_px, ddy_px, rigid_x, rigid_y): (f32, f32, f32, f32), allow_ulp: bool, s: f32,
 ) -> Option<Option<pixel_snap::Parent>> {
     let anim = p_flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     if (anim && !steps && scene_access::rest_at(sctx, j, n.id).is_some())
@@ -160,6 +161,7 @@ fn eval_node_snap_xy_rigid(
         || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
         || (ddx_px != 0.0 && !edges_shifted_ok(prev_r_x, cur_r_x, ddx_px, rigid_x, rigid_x, allow_ulp))
         || !edges_shifted_ok(prev_r_y, cur_r_y, ddy_px, rigid_y, rigid_y, allow_ulp)
+        || (ddx_px != 0.0 && (old_flags & shift::HAS_ATLAS_GLYPH) != 0 && !outline::atlas_text_bins_invariant(rt, n, cur_r_x, ddx_px, rigid_x, ent_sp, s))
     { return None; }
     Some(old_sp.map(|sp| sp.translate_rest_xy(ddx_px, ddy_px, ddx_px, ddy_px)))
 }
@@ -396,7 +398,7 @@ fn plan_layout_shift(
                             let sy = cold::in_scroll_y_edges_exact(rt, n, &p_tmp, row_h, s)?;
                             if d == 0 { root_scroll_y = Some(sy); }
                         }
-                        out_sp = eval_node_snap_xy_rigid(rt, sctx, j, n, sp_j.flags, cur_r_x, old_rx, cur_r_y, old_ry, out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (ddx_px, ddy_px, node_cur_rx, node_ry), allow_ulp_xy)?;
+                        out_sp = eval_node_snap_xy_rigid(rt, sctx, j, n, sp_j.flags, cur_r_x, old_rx, cur_r_y, old_ry, out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (ddx_px, ddy_px, node_cur_rx, node_ry), allow_ulp_xy, s)?;
                     }
                 }
             } else if rt.paint.pixel_snap.or_init().node_gliding(n.id) || out_sp.is_some() { return None; }
@@ -420,6 +422,7 @@ fn plan_layout_shift(
             _ => return None,
         }
     }
+    if shift::layers::rounded_layer_keeps_outer_mask(sr.flags, pcold.rounded, vis_clip) { return None; }
     let mode = if !is_visible {
         if !offscreen_still_hidden_xy(rt, i, r, sr, vis_clip, cur_vp, vp_edges, fade_changed, ddx_px, ddy_px) { return None; }
         shift::ShiftMode::Offscreen
@@ -431,7 +434,7 @@ fn plan_layout_shift(
             || ((sr.flags & shift::HAS_OUTLINE_GLYPH) != 0 && (ddy != 0.0 || !any_gliding || !rt.text.draws_outline_glides() || common_outline_rebase.is_none()))
             || ((sr.flags & shift::INNER_ROUND) != 0 && (sr.flags & shift::HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_changed) && blocked_by_mask_or_fade_cold(pcold, ((old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip)), (old_fo, old_pfo), sr.flags, clip_changed))
-            || ((sr.flags & shift::INNER_CLIP) != 0 && ((pcold.rounded.is_some() && ((sr.flags & shift::HAS_LAYER) != 0 || clip_changed)) || ((sr.flags & shift::CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px))))
+            || ((sr.flags & shift::INNER_CLIP) != 0 && ((pcold.rounded.is_some() && clip_changed) || ((sr.flags & shift::CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px))))
             || !visible_safe_bounds_xy(sr, pcold, (prev_vp, cur_vp), (old_outer_clip, old_outer_paint_clip), (pinh_clip, vis_clip), (old_fo, old_pfo), (clip_changed, fade_changed, clip_edges | fade_edges | vp_edges), (ddx_px, ddy_px, shift_x, shift_y), slack_text)
         { return None; }
         shift::ShiftMode::Visible
@@ -442,7 +445,7 @@ fn plan_layout_shift(
         old_outer_clip, old_outer_paint_clip, outer_clip: pinh_clip, outer_paint_clip: vis_clip, clip_changed, outer_group_rect: pcold.group_rect, group_rect_moved,
         outer_fade_origin: pcold.fade_origin, outer_paint_fade_origin: pcold.paint_fade_origin, fade_origin_changed: fade_changed, inh_base, inh_full, flags: sr.flags,
         contain: sr.contain, contain_x_shifted, outer_snap_steady_x: contain_plan.outer_snap_steady_x, outer_snap_contain_x: contain_plan.outer_snap_contain_x, snap_layer: 0, edge_clipped: false,
-        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0, eff_opacity_base_xor: 0,
+        origin_rebase_y: 0.0, snap_shift_int_delta: 0, outer_growth_bottom: None, growth_bottom_changed: false, growth_bottom_base_xor: 0, eff_opacity_base_xor: 0, moving: shift::MovingInhPlan::NONE,
     };
     Some(LayoutShiftPlan { sp, entering_snap_parent: pcold.snap_parent, entering_steps: pinh.snap_steps(), entering_dx: pinh.dx, entering_rigid_x: pinh.rigid[0], entering_in_scroll: pcold.in_scroll, any_gliding, recompute_drawn, slack_text, outline_x_rebase: common_outline_rebase })
 }

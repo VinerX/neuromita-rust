@@ -9,6 +9,11 @@
 use std::rc::Rc;
 
 use super::*;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_map, map_cap_bytes, rest_slot, take_slot,
+    trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 #[doc(hidden)] pub mod handler_eq;
 #[doc(hidden)] pub mod text_eq;
@@ -51,34 +56,60 @@ fn opt_f32_bits(a: Option<f32>, b: Option<f32>) -> bool {
 fn same_node_rare(
     a: &crate::cold::Cold<crate::runtime::types::NodeRare>,
     b: &crate::cold::Cold<crate::runtime::types::NodeRare>,
+    allow_live: bool,
 ) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.input.is_none() && a.live.is_empty() && a.retired_size_frac == 0 && a.live_placeholder.is_none();
+        return if allow_live {
+            a.input.as_deref().is_none_or(|i| !i.edit.focused)
+        } else {
+            a.input.is_none() && a.live.is_empty() && a.retired_size_frac == 0 && a.live_placeholder.is_none()
+        };
     }
     let crate::runtime::types::NodeRare {
-        custom_role, input, trace_name, trace_namespace, ride_bottom, live, retired_size_frac, run_layout,
+        custom_role, input, trace_name, trace_namespace, text_wrap, ride_bottom, live, retired_size_frac, run_layout,
         tabular_layout, live_text_seen, live_placeholder, looping, loop_times, frame_motion,
-        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant, mount_whole, modal_exempt,
+        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant, opacity_in_unprompted, mount_whole, modal_exempt, contents,
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
-        scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
+        scroll_edges, wheel_scrolls, stick_bottom_stop, maintain_visible, scroll_snap, scroll_physics, key_scroll, focus_reveal, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
-        help_cut_rest, help_delay, help_anchor, large_content, data, window_drag, ime_purpose,
-        motion_overflow: _, hover_within_overflow: _, lang_overflow: _, scroll_chrome,
+        help_cut_rest, help_delay, help_anchor, large_content, data, window_drag, ime_purpose, private_input,
+        motion_overflow: _, hover_within_overflow: _, lang_overflow: _, font_synthesis, calibrate_baseline, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
-    // Text inputs, live bindings, and latched LiveText placeholders never count as the same.
-    a.input.is_none()
-        && input.is_none()
-        && a.live.is_empty()
-        && live.is_empty()
-        && a.retired_size_frac == 0
-        && *retired_size_frac == 0
-        && a.live_placeholder.is_none()
-        && live_placeholder.is_none()
+    // For paint epochs, text inputs, live bindings, and latched LiveText placeholders never count
+    // as the same; the debug no-op rebuild check allows live bindings and unchanged unfocused inputs.
+    let same_dynamic = if allow_live {
+        let same_input = match (a.input.as_deref(), input.as_deref()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                !x.edit.focused
+                    && !y.edit.focused
+                    && x.edit.text == y.edit.text
+                    && x.edit.anchor == y.edit.anchor
+                    && x.edit.focus == y.edit.focus
+            }
+            _ => false,
+        };
+        same_input
+            && a.live.len() == live.len()
+            && a.retired_size_frac == *retired_size_frac
+            && a.live_placeholder.is_some() == live_placeholder.is_some()
+    } else {
+        a.input.is_none()
+            && input.is_none()
+            && a.live.is_empty()
+            && live.is_empty()
+            && a.retired_size_frac == 0
+            && *retired_size_frac == 0
+            && a.live_placeholder.is_none()
+            && live_placeholder.is_none()
+    };
+    same_dynamic
         && a.custom_role == *custom_role
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
+        && a.text_wrap == *text_wrap
         && a.ride_bottom == *ride_bottom
         && opt_rc_eq(&a.run_layout, run_layout)
         && opt_rc_eq(&a.tabular_layout, tabular_layout)
@@ -91,8 +122,10 @@ fn same_node_rare(
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
+        && a.opacity_in_unprompted == *opacity_in_unprompted
         && a.mount_whole == *mount_whole
         && a.modal_exempt == *modal_exempt
+        && a.contents == *contents
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
         && a.above == *above
@@ -103,7 +136,11 @@ fn same_node_rare(
         && a.scroll_edges == *scroll_edges
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop
+        && a.maintain_visible == *maintain_visible
         && opt_box_eq(&a.scroll_snap, scroll_snap)
+        && a.scroll_physics == *scroll_physics
+        && a.key_scroll == *key_scroll
+        && a.focus_reveal == *focus_reveal
         && opt_box_eq(&a.sticky, sticky)
         && opt_box_eq(&a.growth, growth)
         && a.glide == *glide
@@ -120,16 +157,24 @@ fn same_node_rare(
         && crate::el::data::same_el_data(&a.data, data)
         && a.window_drag == *window_drag
         && a.ime_purpose == *ime_purpose
+        && a.private_input == *private_input
+        && a.font_synthesis == *font_synthesis
+        && a.calibrate_baseline == *calibrate_baseline
         && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)
 }
 
 fn same_node_cold(
     a: &crate::runtime::types::NodeColdSlot,
     b: &crate::runtime::types::NodeColdSlot,
+    allow_live: bool,
 ) -> bool {
     if crate::runtime::types::NodeColdSlot::cold_ptr_eq(a, b) {
         return a.rare.get().is_none_or(|r| {
-            r.input.is_none() && r.live.is_empty() && r.retired_size_frac == 0 && r.live_placeholder.is_none()
+            if allow_live {
+                r.input.as_deref().is_none_or(|i| !i.edit.focused)
+            } else {
+                r.input.is_none() && r.live.is_empty() && r.retired_size_frac == 0 && r.live_placeholder.is_none()
+            }
         });
     }
     let NodeCold {
@@ -150,7 +195,7 @@ fn same_node_cold(
         && a.help_side == *help_side
         && a.help_open == *help_open
         && a.trailing_space_on_double_click == *trailing_space_on_double_click
-        && same_node_rare(&a.rare, rare)
+        && same_node_rare(&a.rare, rare, allow_live)
 }
 
 fn same_node(
@@ -263,7 +308,98 @@ fn same_node(
 
     memo_reuse::same_visual(&old.vis, vis)
         && same_handlers(&old.handlers, handlers)
-        && same_node_cold(&old.cold, cold)
+        && same_node_cold(&old.cold, cold, false)
+}
+
+/// Debug-only check: whether a completed `CommitKind::Rebuild` produced the same present tree
+/// (topology, parent-space layout, visuals, text, focus/a11y metadata, and handler presence) as
+/// the previous commit, ignoring live-value updates and unchanged unfocused text inputs.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn rebuild_unchanged(
+    tree: &types::TreeState,
+    old_scratch: &types::OldTreeScratch,
+    undo: &types::CommitUndo,
+    taffy: &LayoutEngine,
+    delta: &types::CommitDelta,
+) -> bool {
+    if !delta.inserted.is_empty()
+        || !delta.removed.is_empty()
+        || !delta.topo_changed.is_empty()
+        || !delta.parked.is_empty()
+        || !delta.unparked.is_empty()
+        || !undo.exiting_changed.is_empty()
+    {
+        return false;
+    }
+    let old_view = tree.old_tree_view(old_scratch, undo);
+    let old_geom = tree.prev_geom(taffy);
+    let new_geom = types::NodeGeom::curr(
+        taffy,
+        &tree.local_overrides,
+        &tree.exiting_boxes,
+        &[],
+        &tree.root_origins,
+    );
+    for (s, new_n) in tree.walk_nodes() {
+        if !tree.is_present(s) {
+            continue;
+        }
+        if !old_view.old_is_present(s) {
+            return false;
+        }
+        let Some(old_n) = old_view.old_node(s) else {
+            return false;
+        };
+        if old_n.id != new_n.id {
+            return false;
+        }
+        // Focused text inputs mutate `TextEdit` in place before the commit, so skip attributing
+        // keys/presses while a field holds focus.
+        if new_n.input.as_deref().is_some_and(|i| i.edit.focused)
+            || old_n.input.as_deref().is_some_and(|i| i.edit.focused)
+        {
+            return false;
+        }
+        let old_r = old_geom.local_of_old(&old_view, old_n);
+        let new_r = new_geom.local_with_parent(new_n, new_n.parent().and_then(|p| tree.get_node(p)));
+        if old_r.x.to_bits() != new_r.x.to_bits()
+            || old_r.y.to_bits() != new_r.y.to_bits()
+            || old_r.w.to_bits() != new_r.w.to_bits()
+            || old_r.h.to_bits() != new_r.h.to_bits()
+        {
+            return false;
+        }
+        if new_n.epoch == old_n.epoch {
+            continue;
+        }
+        if old_n.role_tag != new_n.role_tag
+            || !old_n.flags.same_for_epoch(new_n.flags)
+            || old_n.vis_flags != new_n.vis_flags
+            || !old_n.layout_flags.same_for_epoch(new_n.layout_flags)
+            || !types::inset_bits_eq(old_geom.inset(old_n), new_geom.inset(new_n))
+            || !old_n.same_motion(new_n)
+            || !old_n.same_hover_within(new_n)
+            || !old_n.same_lang(new_n)
+            || old_n.key != new_n.key
+        {
+            return false;
+        }
+        let same_text = match (old_n.text(), new_n.text()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_text_spec(a, b),
+            _ => false,
+        };
+        if !same_text
+            || !memo_reuse::same_visual(&old_n.vis, &new_n.vis)
+            || !same_handlers(&old_n.handlers, &new_n.handlers)
+            || !same_node_cold(&old_n.cold, &new_n.cold, true)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -271,11 +407,58 @@ fn is_line_widget_parent(n: &Node) -> bool {
     n.text().is_some_and(|t| !t.cold.line_widgets.is_empty())
 }
 
+#[derive(Default)]
+struct KeepEpochScratch {
+    candidates: Vec<usize>,
+    preserved: Vec<(usize, u32)>,
+    old_by_id: HashMap<NodeId, usize>,
+}
+
+impl ScratchBuf for KeepEpochScratch {
+    fn clear(&mut self) {
+        self.candidates.clear();
+        self.preserved.clear();
+        self.old_by_id.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.candidates, 1024);
+        shrink_clear(&mut self.preserved, 1024);
+        clear_shrink_map(&mut self.old_by_id, 1024);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.candidates, 64);
+        shrink_clear(&mut self.preserved, 64);
+        clear_shrink_map(&mut self.old_by_id, 64);
+    }
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.candidates)
+            .saturating_add(vec_cap_bytes(&self.preserved))
+            .saturating_add(map_cap_bytes(&self.old_by_id))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static KEEP_EPOCH_SCRATCH: std::cell::RefCell<ScratchSlot<KeepEpochScratch>> =
+        const { std::cell::RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_keep_epoch_scratch() { rest_slot(&KEEP_EPOCH_SCRATCH); }
+fn trim_keep_epoch_scratch() { trim_slot(&KEEP_EPOCH_SCRATCH); }
+
+#[inline]
+fn take_keep_epoch_scratch() -> ScratchGuard<KeepEpochScratch> {
+    take_slot(&KEEP_EPOCH_SCRATCH, rest_keep_epoch_scratch, trim_keep_epoch_scratch)
+}
+
 #[cold]
 #[inline(never)]
-fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo) -> HashMap<NodeId, usize> {
-    let mut map: HashMap<NodeId, usize> =
-        HashMap::with_capacity_and_hasher(undo.updated_nodes.len() + undo.removed.len(), Default::default());
+fn fill_old_id_map(
+    old_view: &types::OldTreeView<'_>,
+    undo: &types::CommitUndo,
+    map: &mut HashMap<NodeId, usize>,
+) {
+    map.clear();
+    map.reserve(undo.updated_nodes.len() + undo.removed.len());
     for (s, _) in &undo.updated_nodes {
         if let Some(n) = old_view.old_node(*s) {
             map.entry(n.id).or_insert(*s);
@@ -286,7 +469,6 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
             map.entry(n.id).or_insert(*s);
         }
     }
-    map
 }
 
 /// Gives each rebuilt node in `delta.updated ∪ delta.inserted` the previous commit's `epoch` when
@@ -309,13 +491,14 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
     if delta.updated.is_empty() && delta.inserted.is_empty() {
         return;
     }
-    let mut candidates: rune_core::SmallVec<usize, 16> = rune_core::SmallVec::new();
+    let mut ks = take_keep_epoch_scratch();
+    let KeepEpochScratch { candidates, preserved, old_by_id } = &mut *ks;
+    candidates.reserve(delta.updated.len() + delta.inserted.len());
     candidates.extend_from_slice(&delta.updated);
     candidates.extend_from_slice(&delta.inserted);
     if candidates.len() > 1 {
         candidates.sort_unstable();
     }
-    let mut preserved: rune_core::SmallVec<(usize, u32), 16> = rune_core::SmallVec::new();
     {
         let old_view = tree.old_tree_view(old_scratch, undo);
         let old_geom = tree.prev_geom(taffy);
@@ -327,7 +510,7 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
             &tree.root_origins,
         );
         let undo_entries = undo.removed.len().saturating_add(undo.updated_nodes.len());
-        let mut old_by_id: Option<HashMap<NodeId, usize>> = None;
+        let mut old_by_id_built = false;
         let mut prev_slot: Option<usize> = None;
         for &s in candidates.as_slice() {
             if prev_slot == Some(s) {
@@ -341,8 +524,11 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
             let oi = if old_view.old_node(s).is_some_and(|n| n.id == new_n.id) {
                 s
             } else if candidates.len().saturating_mul(undo_entries) > 4096 {
-                let map = old_by_id.get_or_insert_with(|| build_old_id_map(&old_view, undo));
-                let Some(&oi) = map.get(&new_n.id) else {
+                if !old_by_id_built {
+                    fill_old_id_map(&old_view, undo, old_by_id);
+                    old_by_id_built = true;
+                }
+                let Some(&oi) = old_by_id.get(&new_n.id) else {
                     continue;
                 };
                 oi

@@ -103,6 +103,12 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => runtime.on_network_change;
+        /// Runs when the host OS's active keyboard input source or IME conversion mode changes.
+        ///
+        /// Fires strictly on sanitized [`crate::InputSource`] transitions. Read reactively via
+        /// [`Cx::input_source`](crate::Cx::input_source); drive headless tests via
+        /// `Runtime::set_input_source`.
+        on_input_source_change(f: fn(&mut S, crate::InputSource, &mut Tx)) => runtime.on_input_source_change;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
         /// is low on macOS, Linux, or Windows), or it was hidden, minimised or covered whole (and on
         /// macOS, Linux, Windows, iOS, and Android when the OS reports memory pressure, on iOS when
@@ -135,6 +141,10 @@ impl<S: 'static> App<S> {
         /// CJK conversion, the emoji picker, dictation), as for `text_input`. While a composition
         /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
         /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
+        /// Pair with [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only) (or
+        /// [`El::keyboard_focus_only`](crate::El::keyboard_focus_only)) and [`Tx::blur`] so
+        /// focusable toolbar controls stay reachable via `Tab` without stealing typing from
+        /// unfocused `on_key` on click.
         on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime; crate::runtime::hooks::register_edit;
     }
     app_setters! { @opt_hook
@@ -184,6 +194,28 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture; rune_core::render_used::mark_layer_isolation;
+    } app_setters! { @opt
+        /// Runs on the UI thread when the user shakes the device (for example to offer "Report a
+        /// problem" alongside [`Tx::capture_frame`]).
+        ///
+        /// - **iOS:** `UIResponder.motionEnded:withEvent:` (`UIEventSubtypeMotionShake`), only when
+        ///   no focused text field has undo or redo history so shake-to-undo keeps working.
+        /// - **Android:** `SensorManager` accelerometer (`SENSOR_DELAY_UI`), registered only while
+        ///   this callback is set and the view is resumed (unregistered on pause/stop/destroy).
+        /// - **Desktop & web:** never called by the host. Drive tests with
+        ///   [`Runtime::shake`](crate::Runtime::shake).
+        on_shake(f: fn(&mut S, &mut Tx)) => runtime.on_shake;
+        /// Runs on the UI thread when the user takes a screenshot while the app is visible.
+        ///
+        /// - **iOS:** `UIApplicationUserDidTakeScreenshotNotification`, observed only while this
+        ///   callback is set and the view is visible.
+        /// - **Android 14+ (API 34+):** `Activity.registerScreenCaptureCallback`, registered only
+        ///   while this callback is set, the activity is started, and
+        ///   `android.permission.DETECT_SCREEN_CAPTURE` is granted in `AndroidManifest.xml`
+        ///   (no-op on older Android versions or when the permission is omitted).
+        /// - **Desktop & web:** never called by the host. Drive tests with
+        ///   [`Runtime::screenshot`](crate::Runtime::screenshot).
+        on_screenshot(f: fn(&mut S, &mut Tx)) => runtime.on_screenshot;
     } app_setters! { @opt_hook
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
@@ -515,7 +547,9 @@ impl<S: 'static> App<S> {
     app_setters! { @box
         /// Runs on the UI thread with the full raw command-line arguments and caller working directory
         /// ([`crate::LaunchArgs`]) of every secondary process handed off by
-        /// [`crate::single_instance`] (Linux, Windows, and unbundled macOS executables).
+        /// [`crate::single_instance`] (Linux, Windows, unbundled macOS executables, and bundled
+        /// macOS apps that opt in with [`crate::single_instance_with`] and
+        /// [`crate::SingleInstanceOptions::macos_bundled`]).
         ///
         /// Preserves non-UTF-8 Unix filenames, arbitrary CLI flags, and relative paths alongside the
         /// invoking process's `cwd`. Deliveries that arrive before the first window starts run before

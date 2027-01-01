@@ -746,10 +746,11 @@ fn map_buffer_on_submit_invokes_error_callback_outside_locks_when_unavailable() 
     use std::sync::{Arc, Mutex};
     use crate::dx12::exports::command::CommandEncoder;
     use crate::error_hub::ErrorHub;
-    use crate::types::{BufferAsyncError, MapMode};
+    use crate::types::{BufferAsyncError, ErrorFilter, MapMode};
 
     for active_pass in [false, true] {
         let hub = ErrorHub::new();
+        let scope = hub.push_error_scope(ErrorFilter::Validation);
         let before = hub.error_gen();
         let (enc, lock) = CommandEncoder::new_for_test(Arc::clone(&hub), active_pass);
         let mut got = None;
@@ -761,10 +762,13 @@ fn map_buffer_on_submit_invokes_error_callback_outside_locks_when_unavailable() 
             |_, _| panic!("stage closure must not run when encoder is unavailable"),
         );
         assert_eq!(got, Some(Err(BufferAsyncError)));
+        let captured = rune_core::task::block_on(scope.pop());
         if active_pass {
             assert!(hub.error_gen() > before, "active pass must report validation error");
+            assert!(captured.is_some(), "active pass must capture validation error");
         } else {
             assert_eq!(hub.error_gen(), before, "finished encoder must not report validation error");
+            assert!(captured.is_none(), "finished encoder must not capture validation error");
         }
     }
 
@@ -777,4 +781,53 @@ fn map_buffer_on_submit_invokes_error_callback_outside_locks_when_unavailable() 
         *got_cb.lock().unwrap() = Some(res);
     });
     assert_eq!(*got.lock().unwrap(), Some(Err(BufferAsyncError)));
+}
+
+#[test]
+fn validate_viewport_enforces_finiteness_bounds_and_depth_range() {
+    use crate::dx12::command::validate::{
+        D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN, validate_viewport,
+    };
+
+    let ok = validate_viewport(0.0, 0.0, 1280.0, 720.0, 0.0, 1.0).expect("valid viewport");
+    assert_eq!(
+        (ok.TopLeftX, ok.TopLeftY, ok.Width, ok.Height, ok.MinDepth, ok.MaxDepth),
+        (0.0, 0.0, 1280.0, 720.0, 0.0, 1.0)
+    );
+    // Negative origins (used by offscreen damage/effect sub-passes), zero extent, and exact edges.
+    assert!(validate_viewport(-12.0, -20.0, 48.0, 32.0, 0.25, 0.75).is_ok());
+    assert!(validate_viewport(0.0, 0.0, 0.0, 0.0, 0.5, 0.5).is_ok());
+    assert!(validate_viewport(
+        D3D12_VIEWPORT_BOUNDS_MIN,
+        D3D12_VIEWPORT_BOUNDS_MIN,
+        65535.0,
+        65535.0,
+        0.0,
+        1.0
+    )
+    .is_ok());
+    assert!(validate_viewport(D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, 0.0, 0.0, 0.0, 1.0).is_ok());
+
+    for (x, y, w, h, min_d, max_d) in [
+        (f32::NAN, 0.0, 16.0, 16.0, 0.0, 1.0),
+        (0.0, f32::INFINITY, 16.0, 16.0, 0.0, 1.0),
+        (0.0, 0.0, f32::NEG_INFINITY, 16.0, 0.0, 1.0),
+        (0.0, 0.0, 16.0, f32::NAN, 0.0, 1.0),
+        (0.0, 0.0, 16.0, 16.0, f32::NAN, 1.0),
+        (0.0, 0.0, 16.0, 16.0, 0.0, f32::INFINITY),
+        (0.0, 0.0, -1.0, 16.0, 0.0, 1.0),
+        (0.0, 0.0, 16.0, -0.5, 0.0, 1.0),
+        (D3D12_VIEWPORT_BOUNDS_MIN - 1.0, 0.0, 16.0, 16.0, 0.0, 1.0),
+        (0.0, D3D12_VIEWPORT_BOUNDS_MIN - 1.0, 16.0, 16.0, 0.0, 1.0),
+        (32760.0, 0.0, 8.0, 16.0, 0.0, 1.0),
+        (0.0, 32760.0, 16.0, 8.0, 0.0, 1.0),
+        (0.0, 0.0, 16.0, 16.0, -0.1, 1.0),
+        (0.0, 0.0, 16.0, 16.0, 0.0, 1.1),
+        (0.0, 0.0, 16.0, 16.0, 0.8, 0.2),
+    ] {
+        assert!(
+            matches!(validate_viewport(x, y, w, h, min_d, max_d), Err(Dx12Error::InvalidArgument(_))),
+            "expected viewport rejection for ({x}, {y}, {w}, {h}, {min_d}, {max_d})"
+        );
+    }
 }

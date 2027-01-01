@@ -9,6 +9,7 @@ use rune_wayland::protocol::wl_keyboard::WlKeyboard;
 use rune_wayland::protocol::wl_pointer::WlPointer;
 use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::protocol::wl_touch::WlTouch;
 use rune_wayland::{Proxy, QueueHandle};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
@@ -30,7 +31,9 @@ use crate::platform::layer_shell_machine::frame_callback;
 use crate::popup::{
     PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity, PopupId,
 };
-use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
+use crate::{
+    Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, TouchPhase,
+};
 
 /// Upper bound on queued wire events per host instance to keep memory strictly bounded.
 #[doc(hidden)] pub const MAX_PENDING_EVENTS_PER_HOST: usize = 256;
@@ -138,7 +141,17 @@ use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, Po
         y: f32,
         wheel: WheelInput,
     },
-    /// Pointer button pressed on a surface not owned by the receiving host while popups are open.
+    Touch {
+        id: PopupId,
+        touch_id: u64,
+        seat: u32,
+        serial: u32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    },
+    /// Pointer button or touch pressed on a surface not owned by the receiving host while popups
+    /// are open.
     OutsidePointerPress,
     KeyboardFocus {
         id: PopupId,
@@ -150,6 +163,10 @@ use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, Po
         modifier_state: KeyModifierState,
     },
     KeyboardKey(Box<WireKeyEvent>),
+    FileDrop {
+        id: PopupId,
+        step: Box<crate::window::FileStep>,
+    },
     SeatRemoved {
         seat: u32,
     },
@@ -190,13 +207,32 @@ impl WirePopupEvent {
         match self {
             Self::PointerMotion { .. }
             | Self::PointerWheel { .. }
+            | Self::Touch {
+                phase: TouchPhase::Moved,
+                ..
+            }
             | Self::FrameReady { .. }
             | Self::PreferredScale { .. }
             | Self::PreferredFractionalScale { .. }
             | Self::KeyboardModifiers { .. } => EvictionTier::Noisy,
             Self::PointerEnter { .. }
             | Self::PointerButton { pressed: true, .. }
+            | Self::Touch {
+                phase: TouchPhase::Started,
+                ..
+            }
             | Self::KeyboardFocus { focused: true, .. } => EvictionTier::EnterOrPress,
+            Self::FileDrop { step, .. } => match **step {
+                crate::window::FileStep::Move(_) | crate::window::FileStep::MoveWith { .. } => {
+                    EvictionTier::Noisy
+                }
+                crate::window::FileStep::Enter(..)
+                | crate::window::FileStep::EnterWith { .. }
+                | crate::window::FileStep::EnterTextWith { .. }
+                | crate::window::FileStep::EnterFilesAndTextWith { .. }
+                | crate::window::FileStep::EnterOfferWith { .. } => EvictionTier::EnterOrPress,
+                _ => EvictionTier::Critical,
+            },
             Self::KeyboardKey(key) => {
                 if !key.pressed
                     || (!key.repeat
@@ -219,6 +255,10 @@ impl WirePopupEvent {
             | Self::PointerLeave { .. }
             | Self::PointerCancel { .. }
             | Self::PointerButton { pressed: false, .. }
+            | Self::Touch {
+                phase: TouchPhase::Ended | TouchPhase::Cancelled,
+                ..
+            }
             | Self::OutsidePointerPress
             | Self::KeyboardFocus { focused: false, .. }
             | Self::SeatRemoved { .. }
@@ -336,8 +376,10 @@ impl WireScaleState {
     #[doc(hidden)] pub seat: WlSeat,
     #[doc(hidden)] pub has_pointer: bool,
     #[doc(hidden)] pub has_keyboard: bool,
+    #[doc(hidden)] pub has_touch: bool,
     #[doc(hidden)] pub pointer: Option<WlPointer>,
     #[doc(hidden)] pub keyboard: Option<WlKeyboard>,
+    #[doc(hidden)] pub touch: Option<WlTouch>,
     #[doc(hidden)] pub input: SeatInputState,
 }
 

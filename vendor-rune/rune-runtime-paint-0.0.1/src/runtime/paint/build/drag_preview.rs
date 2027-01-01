@@ -181,6 +181,19 @@ fn populate_preview_scene(
         if n.vis.icon_turn != 0.0 { scene.set(n.id, P_ICON_TURN, n.vis.icon_turn); }
         if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
         if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
+        if n.vis.effect.is_some() {
+            if let Some((s, id)) = src_scene.zip(live_id) {
+                for p in P_EFFECT_DATA {
+                    if let Some(v) = scene_access::get_custom(s, id, p) { scene.set(n.id, p, v); }
+                }
+            } else {
+                for b in n.live.iter() {
+                    if let crate::live::Property::EffectData(lane) = b.property && let Some(v) = b.peek_f32() {
+                        scene.set(n.id, P_EFFECT_DATA[usize::from(lane & 3)], if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+            }
+        }
     }
     let _ = scene.frame();
     scene
@@ -292,7 +305,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let w = (geom.w(&nodes[i]) - ins[0] - ins[2]).max(0.0);
             relayout::lay_out_text(&mut self.text, &mut nodes[i], &tables, geom, w, scale);
             if nodes[i].text().is_some_and(|t| {
-                !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
+                !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.cold.ellipsis_el.is_some() || !t.cold.line_widgets.is_empty()
             }) {
                 inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &topo, &tables, &mut local_overrides, &mut root_origins, i, scale);
             }
@@ -666,7 +679,8 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
-            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, None, turn_pivot, sc * s);
+            let size_px = [((rect_pt[2] - rect_pt[0]) * s).max(0.0), ((rect_pt[3] - rect_pt[1]) * s).max(0.0)];
+            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, None, turn_pivot, size_px, sc * s);
             let (node_turn, turn_index) = if pmod.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
@@ -729,6 +743,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                 }, crate::runtime::paint::content::SelRanges::Sorted(crate::runtime::selectable::SortedSelectionRanges::EMPTY))
             } else { (None, None, [0.0; 4]) };
             let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
+            let eff_font_smoothing = self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.font_smoothing).or(pcold.font_smoothing);
             if first_instance < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
             if (eff_brightness - 1.0).abs() > 1e-6 { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
             if let Some(matrix) = eff_color_matrix { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -737,6 +752,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
             paint_content::clip::apply_node_rounded_clip(&mut self.instances[primitive_start..], &mut self.surfaces[surface_start..], clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)));
             if let Some(at) = faded_slot { for inst in &mut self.instances[at..at + 2] { inst.fade = [0; 4]; } }
+            if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() { self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt); }
             border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             if self.tree.node(i).vis.clip.is_some() { clip = self.tree.node(i).clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);
@@ -744,6 +760,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) = (rounded, anchor, anchor_to, blur, screen_units, eff_brightness, eff_color_matrix, smart_invert_exempt);
+            next_cold.font_smoothing = eff_font_smoothing;
             let clip_id = self.paint.store_inh_clips(if is_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
             let mod_id = self.paint.store_inh_mod(if is_root { 0 } else { pinh.mod_id }, inh::InhMod { paint_opacity: o, hit_opacity: 0.0, scale: sc, group: 0.0, mark: 0, turn: turn_index });

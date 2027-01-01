@@ -121,9 +121,20 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
     #[inline(always)] #[doc(hidden)] pub fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
     #[inline(always)] #[doc(hidden)] pub fn modal_exempt(&self) -> bool { self.cold.modal_exempt }
+    #[inline(always)] #[doc(hidden)] pub fn is_contents(&self) -> bool {
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.contents)
+    }
+    /// Whether this node currently acts as a CSS `display: contents` wrapper (has a parent box to
+    /// promote children into, is not an anchored overlay, and is not inside a hidden subtree).
+    #[inline(always)] #[doc(hidden)] pub fn is_contents_active(&self) -> bool {
+        !self.hidden()
+            && self.parent().is_some()
+            && self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.contents && r.above.is_none())
+    }
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
+    #[inline(always)] #[doc(hidden)] pub fn private_input(&self) -> bool { self.cold.private_input }
     #[inline] #[doc(hidden)] pub fn large_content(&self) -> Option<&crate::el::LargeContentSpec> {
         self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.large_content.as_deref())
     }
@@ -176,6 +187,12 @@ impl Node {
         } else {
             true
         }
+    }
+    #[inline] #[doc(hidden)] pub fn font_synthesis(&self) -> crate::text::FontSynthesis {
+        self.cold.get().and_then(|c| c.rare.get()).map_or(crate::text::FontSynthesis::ALL, |r| r.font_synthesis)
+    }
+    #[inline] #[doc(hidden)] pub fn calibrate_baseline(&self) -> bool {
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.calibrate_baseline)
     }
     #[inline(always)] #[doc(hidden)] pub const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
@@ -365,6 +382,7 @@ impl Node {
         self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
             r.live.iter().any(|b| {
                 !b.property.is_color()
+                    && !b.property.is_shader_uniform()
                     && !matches!(
                         b.property,
                         crate::live::Property::Blur
@@ -375,6 +393,7 @@ impl Node {
                             | crate::live::Property::IconProgress
                             | crate::live::Property::ConicAngle
                             | crate::live::Property::DashPhase
+                            | crate::live::Property::EffectData(_)
                             | crate::live::Property::Opacity
                     )
             })

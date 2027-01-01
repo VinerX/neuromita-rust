@@ -164,7 +164,7 @@ impl NoopInstance {
         let enabled = if cfg!(feature = "test-gpu-noop") {
             desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         } else {
-            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         };
         Self {
             id: DeviceKey::next(),
@@ -445,6 +445,12 @@ impl NoopDevice {
     #[must_use]
     pub fn create_compute_pipeline(&self, _desc: &ComputePipelineDescriptor<'_>) -> NoopComputePipeline {
         NoopComputePipeline::new(&self.inner)
+    }
+
+    /// Creates a no-op empty pipeline cache matching the native signature.
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, _label: Label<'_>) -> NoopPipelineCache {
+        NoopPipelineCache
     }
 
     #[must_use]

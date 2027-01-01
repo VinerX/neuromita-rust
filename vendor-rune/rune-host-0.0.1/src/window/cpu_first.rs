@@ -58,10 +58,14 @@
 ///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` and start background GPU
 ///   handover on idle, but never defer software adapters (`lavapipe`/`llvmpipe`), handing over once
 ///   ready and staying gracefully on `CpuPainter` if no GPU device can be created at all.
-///   Transparent windows open on the GPU whenever a GPU surface can be made; under
-///   [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with automatic adapter selection
+///   On Wayland, visible transparent windows also open on `CpuPainter` (with `wl_shm` ARGB8888
+///   buffers) under [`CpuFirst::Auto`] or [`CpuFirst::Gpu`] with automatic adapter selection and
+///   hand over to the GPU once ready. Other transparent windows open on the GPU whenever a GPU
+///   surface can be made; under [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with
+///   automatic adapter selection
 ///   (`WGPU_ADAPTER_NAME` unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver
-///   is installed), a
+///   is installed), or if an X11 display lacks `DRI3` and only a software Vulkan adapter
+///   (`llvmpipe`/`lavapipe`) is available, a
 ///   visible transparent window falls back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888
 ///   on Wayland; a 32-bit ARGB TrueColor visual on X11, or a 24-bit opaque window with the theme
 ///   background if the X server has no 32-bit visual) and stays on the CPU without retrying
@@ -624,8 +628,12 @@ impl WebStart {
 /// `WindowSpec::cpu_first`).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 #[doc(hidden)] pub fn opens_on_cpu(host: &crate::window::host::Host) -> bool {
+    let mode = host.effective_cpu_first();
+    if host.first_present.bypasses_cpu_first(mode, !cfg!(target_os = "windows") || cfg!(feature = "dx12-backend")) {
+        return false;
+    }
     let pool_gpu = host.gpu_pool.borrow().upgrade().filter(|gpu| !gpu.is_lost()).map(|gpu| gpu.adapter.get_info());
-    host.effective_cpu_first().opens_on_cpu_with_pool_info(
+    mode.opens_on_cpu_with_pool_info(
         crate::gpu::pick::env_policy(), host.options.transparent,
         host.gpu.is_some() || host.has_parked_gpu() || host.initial_gpu.is_some(), pool_gpu.as_ref(),
     )

@@ -7,9 +7,10 @@ use crate::geometry::{Point, Rect};
 use crate::long_text::{
     Text as LongText, Unit, bounding_boxes as long_bounding_boxes,
     byte_at_point as long_byte_at_point, content_key as long_content_key,
-    drawn_state as long_drawn_state, long_text, spelling_run_at as long_spelling_run_at,
+    drawn_state as long_drawn_state, highlight_run_at as long_highlight_run_at, long_text,
+    spelling_run_at as long_spelling_run_at,
 };
-use crate::roles::{Action, ActionData, ActionRequest, TextPosition, TextSelection};
+use crate::roles::{Action, ActionData, ActionRequest, TextEdit, TextPosition, TextSelection};
 use crate::text::{TextPosition as TreeTextPosition, TextRange};
 use crate::tree::{A11yTree, NodeRef};
 
@@ -20,18 +21,37 @@ use super::wire::{
 };
 use super::wrapper::NodeWrapper;
 
-const TEXT_ATTRIBUTE_NAMES: [&str; 2] = ["language", "invalid"];
+const TEXT_ATTRIBUTE_NAMES: [&str; 3] = ["language", "invalid", "mark"];
 
 fn text_attribute_by_name(node: &NodeRef<'_>, name: &str) -> Option<String> {
     match name {
         "language" => node.language().map(String::from),
         "invalid" => node.data().is_spelling_error().then(|| "spelling".into()),
+        "mark" => node.is_marked_text().then(|| "true".into()),
         _ => None,
     }
 }
 
 fn to_atspi_offset(index: usize) -> Result<i32> {
     i32::try_from(index).map_err(|_| Error::TooManyCharacters)
+}
+
+fn node_usv_count(node: &NodeRef<'_>) -> usize {
+    if let Some((text, _)) = long_text(node) {
+        text.usv_count_with(long_content_key(node))
+    } else {
+        node.document_range().end().to_global_usv_index()
+    }
+}
+
+fn editable_offset(offset: i32, len: usize) -> Option<usize> {
+    usize::try_from(offset).ok().filter(|&at| at <= len)
+}
+
+fn editable_range(start: i32, end: i32, len: usize) -> Option<(usize, usize)> {
+    let from = editable_offset(start, len)?;
+    let to = if end == -1 { len } else { editable_offset(end, len)? };
+    (from <= to).then_some((from, to))
 }
 
 fn long_usv_span(text: LongText<'_>, a: usize, b: usize, key: u64) -> (usize, usize) {
@@ -201,6 +221,11 @@ impl PlatformNode {
                     let state = long_drawn_state(&node, text);
                     if long_spelling_run_at(&state.lines, text.len(), at).2 {
                         return Ok("spelling".into());
+                    }
+                } else if attribute_name == "mark" {
+                    let state = long_drawn_state(&node, text);
+                    if long_highlight_run_at(&state.lines, text.len(), at).2 {
+                        return Ok("true".into());
                     }
                 }
                 return Ok(text_attribute_by_name(&node, attribute_name).unwrap_or_default());
@@ -373,7 +398,9 @@ impl PlatformNode {
                 let key = long_content_key(&node);
                 let at = long_byte_at_offset(text, offset, key).ok_or(Error::IndexOutOfRange)?;
                 let state = long_drawn_state(&node, text);
-                let (span_a, span_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                let (sp_a, sp_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                let (hl_a, hl_b, is_hl) = long_highlight_run_at(&state.lines, text.len(), at);
+                let (span_a, span_b) = (sp_a.max(hl_a), sp_b.min(hl_b));
                 let mut result = FxHashMap::default();
                 if include_defaults {
                     for name in TEXT_ATTRIBUTE_NAMES {
@@ -384,6 +411,9 @@ impl PlatformNode {
                 }
                 if is_err && (include_defaults || !node.data().is_spelling_error()) {
                     result.insert("invalid", "spelling".into());
+                }
+                if is_hl && (include_defaults || !node.data().is_highlighted()) {
+                    result.insert("mark", "true".into());
                 }
                 let (usv_start, usv_end) = long_usv_span(text, span_a, span_b, key);
                 return Ok((result, to_atspi_offset(usv_start)?, to_atspi_offset(usv_end)?));
@@ -402,6 +432,7 @@ impl PlatformNode {
             let end = pos.forward_to_format_end();
             let (mut run_start, mut run_end, cur) = (start.to_global_usv_index(), end.to_global_usv_index(), pos.to_global_usv_index());
             let want_spelling = pos.inner_node().data().is_spelling_error();
+            let want_highlighted = pos.inner_node().is_marked_text();
             let want_lang = pos.inner_node().language();
             let mut fmt_range = pos.to_degenerate_range();
             fmt_range.set_start(start);
@@ -409,7 +440,7 @@ impl PlatformNode {
             let (mut at, mut past_cur) = (run_start, false);
             fmt_range.traverse_text::<_, ()>(|run_node, slice| {
                 let next = at + slice.chars().count();
-                let matches = run_node.data().is_spelling_error() == want_spelling && run_node.language() == want_lang;
+                let matches = run_node.data().is_spelling_error() == want_spelling && run_node.is_marked_text() == want_highlighted && run_node.language() == want_lang;
                 if !past_cur {
                     if next <= cur {
                         if !matches { run_start = next; }
@@ -482,6 +513,120 @@ impl PlatformNode {
                 target_tree,
                 target_node,
                 data: Some(ActionData::ScrollToPoint(point)),
+            });
+            Ok(true)
+        })
+    }
+
+    fn resolve_for_editable_text<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+    {
+        self.resolve_with_context(|node, tree, context| {
+            if NodeWrapper(&node).supports_editable_text() {
+                f(node, tree, context)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn insert_text(&self, position: i32, text: &str, length: i32) -> Result<bool> {
+        self.resolve_for_editable_text(|node, tree, context| {
+            if node.is_disabled() || node.is_read_only() || node.is_password_input() {
+                return Ok(false);
+            }
+            let Some(at) = editable_offset(position, node_usv_count(&node)) else {
+                return Ok(false);
+            };
+            let slice = if length < 0 {
+                text
+            } else {
+                let len = (length as usize).min(text.len());
+                &text[..text.floor_char_boundary(len)]
+            };
+            let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Edit(TextEdit::Insert(at, slice.into()))),
+            });
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn delete_text(&self, start_pos: i32, end_pos: i32) -> Result<bool> {
+        self.resolve_for_editable_text(|node, tree, context| {
+            if node.is_disabled() || node.is_read_only() || node.is_password_input() {
+                return Ok(false);
+            }
+            let Some((from, to)) = editable_range(start_pos, end_pos, node_usv_count(&node)) else {
+                return Ok(false);
+            };
+            let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Edit(TextEdit::Delete(from, to))),
+            });
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn copy_text(&self, start_pos: i32, end_pos: i32) -> Result<()> {
+        self.resolve_for_editable_text(|node, tree, context| {
+            if node.is_disabled() || node.is_password_input() {
+                return Ok(());
+            }
+            let Some((from, to)) = editable_range(start_pos, end_pos, node_usv_count(&node)) else {
+                return Ok(());
+            };
+            let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Edit(TextEdit::Copy(from, to))),
+            });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn cut_text(&self, start_pos: i32, end_pos: i32) -> Result<bool> {
+        self.resolve_for_editable_text(|node, tree, context| {
+            if node.is_disabled() || node.is_read_only() || node.is_password_input() {
+                return Ok(false);
+            }
+            let Some((from, to)) = editable_range(start_pos, end_pos, node_usv_count(&node)) else {
+                return Ok(false);
+            };
+            let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Edit(TextEdit::Cut(from, to))),
+            });
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn paste_text(&self, position: i32) -> Result<bool> {
+        self.resolve_for_editable_text(|node, tree, context| {
+            if node.is_disabled() || node.is_read_only() || node.is_password_input() {
+                return Ok(false);
+            }
+            let Some(at) = editable_offset(position, node_usv_count(&node)) else {
+                return Ok(false);
+            };
+            let (target_node, target_tree) = tree.locate_node(node.id()).ok_or(Error::Defunct)?;
+            context.do_action(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Edit(TextEdit::Paste(at))),
             });
             Ok(true)
         })

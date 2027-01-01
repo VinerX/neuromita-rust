@@ -35,6 +35,8 @@ pub(crate) use rune_core::dwrite_com;
 pub mod engine;
 #[cfg(feature = "text-full")]
 mod exports;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+mod external_run;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub use rune_text_fonts as fonts;
@@ -78,6 +80,14 @@ mod whitespace;
 
 #[cfg(feature = "text-full")]
 pub use exports::*;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalFont;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalGlyph;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use rune_text_types::unicode;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalGlyphRun;
 #[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;
 
@@ -165,6 +175,8 @@ pub struct TextSystem {
     tabular: layout::tabular::TabularCache,
     /// Zero-`Weak` 2-slot cache for incremental single-paragraph shaping and line breaking.
     incremental_edit: layout::shape::incremental::IncrementalEditCache,
+    /// Zero-`Weak` 2-slot cache for incremental tail-shaping of streamed styled paragraphs.
+    stream_append: layout::shape::append::StreamAppendCache,
     runs: Cache<Rc<RunLayout>>,
     generation: u32,
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
@@ -195,8 +207,14 @@ pub struct TextSystem {
     /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
+    /// Bounded cache of saved inline glyph-mask slots across adjacent live-zoom raster scales.
+    zoom_masks: atlas::glyph_emit::ZoomMaskCache,
     /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.
     frame_counter: u16,
+    /// Last observed process-wide `set_unicode_line_breaks` value for cache invalidation.
+    last_unicode_line_breaks: bool,
+    /// Paint-only vertical baseline calibration toggle for the active text leaf.
+    calibrate_baseline: bool,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

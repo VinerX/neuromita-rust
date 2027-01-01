@@ -1,4 +1,7 @@
-//! Desktop development only. Use `scripts/rune-dev`: it validates edits before dx sees them.
+//! Live-reload support: on desktop, `rune dev` / `scripts/rune-dev` drives `subsecond` (`dx`) and
+//! native `cdylib` patching (validating edits before `dx` sees them). On `wasm32`, `hot` compiles
+//! without `subsecond` patching; use `scripts/web-build.sh --dev --watch` (with optional `--split`)
+//! for in-page module swaps and cold-chunk hot-swapping.
 //! Long-lived state belongs to Runtime, never to tip-crate statics or cached view trait objects.
 
 use std::any::Any;
@@ -7,7 +10,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
+use crate::time::UNIX_EPOCH;
 
 use rune_json::{Value, json};
 
@@ -500,11 +504,13 @@ pub(crate) fn headless_core_ref(
             #[cfg(feature = "native-surface")]
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
             renderer.set_fade_stops(core.fade_stops());
+            renderer.set_dither(core.dither());
             renderer.set_element_shaders(core.element_shaders());
             renderer.set_layer_masks(core.layer_masks());
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+            renderer.set_layer_render_effects(core.layer_render_effects());
             renderer.set_presence_blur_cohort(core.presence_blur_cohort());
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.set_effect_backdrops(core.effect_backdrops());

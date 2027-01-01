@@ -255,7 +255,7 @@ impl RuntimeCore {
                 action,
                 Action::Key { stage: false, .. }
                     | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _)
-                    | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)
+                    | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..) | Action::FocusControl(_)
             ) {
                 self.kbd.focus_owed = None;
                 self.kbd.pending_virtual_focus = None;
@@ -267,7 +267,7 @@ impl RuntimeCore {
                 Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..)
                     | Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. }
                     | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..)
-                    | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_)
+                    | Action::Files(_) | Action::PrimaryRepost(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_)
             );
             if routed { self.latch_routed_action(app, ctx.tx); }
             let retained_routed = routed && self.commit.retained.prune_and_has_live();
@@ -310,9 +310,9 @@ impl RuntimeCore {
             };
             if matches!(
                 action,
-                Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
+                Action::Layout(..) | Action::ScreenLayout(..) | Action::LayoutBounds(..) | Action::DrawnLayout(..)
                     | Action::VisibleRows(..) | Action::FullyVisibleRows(..)
-                    | Action::VisibleRowsDetail(..) | Action::Visible(..) | Action::Intersection(..)
+                    | Action::VisibleRowsDetail(..) | Action::Visible(..) | Action::VisibleGone(..) | Action::Intersection(..)
                     | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..) | Action::NearTop(..)
             ) {
@@ -341,12 +341,22 @@ impl RuntimeCore {
                 let burst_res: Result<(ActionResult, TextActionKind, bool), Action> = Err(action);
                 let (res, input, text_kind) = match burst_res {
                     Ok((res, last_kind, burst_input)) => (res, burst_input, last_kind),
-                    Err(action) => (
-                        self.run_action(app, action, press_activation, mods_snapshot, ctx.tx),
-                        input, text_kind,
-                    ),
+                    Err(action) => {
+                        let is_primary_repost = matches!(action, Action::PrimaryRepost(_));
+                        let res = self.run_action(app, action, press_activation, mods_snapshot, ctx.tx);
+                        if is_primary_repost && !self.frame.queue.is_empty() {
+                            for item in std::mem::take(&mut self.frame.queue).into_deque().into_iter().rev() {
+                                pending_actions.push_front(item);
+                            }
+                        }
+                        (res, input, text_kind)
+                    }
                 };
                 self.record_action_result(res, input, true, ctx, #[cfg(debug_assertions)] checks);
+                if !*ctx.ran && !*ctx.ran_layout && !res.retained_only
+                    && ctx.tx.cold().is_some_and(|c| c.focus_to.is_some())
+                    && self.focus_mounted_ask(app, ctx.tx) && input
+                { *ctx.why |= CommitWhy::INPUT; }
                 ctx.deferred_text_edit = if text_kind == TextActionKind::None {
                     None
                 } else {
@@ -358,7 +368,7 @@ impl RuntimeCore {
                 || ctx.tx.cold().is_some_and(|c| {
                     !c.pick_reads.is_empty() || !c.highlight_reads.is_empty()
                         || !c.gpu_resource_reads.is_empty() || c.cancel_pointer
-                        || c.handoff_drag_out.is_some()
+                        || c.handoff_drag_out.is_some() || c.start_drag_out.is_some()
                 }))
                 && self.finish_action_post_cold(app, ctx, &mut pending_actions)
             {
@@ -366,7 +376,7 @@ impl RuntimeCore {
             }
         }
         if self.commit.panic.caught_in_frame() {
-            self.kbd.modifier_keys.pending_seeds.clear();
+            self.kbd.modifier_keys.clear_pending();
         }
         self.recycle_action_deque(pending_actions);
     }
@@ -479,8 +489,7 @@ impl RuntimeCore {
             self.apply_keeps(app);
             self.finish_deferred_field_menu(app, ctx.tx, None);
             self.finish_deferred_popup_menu(app, ctx.tx, None);
-            let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
-            if !pending_reveals.is_empty() { ctx.tx.cold_mut().scroll_to.extend(pending_reveals); }
+            self.take_pending_reveals(ctx.tx);
             *ctx.ran = false;
         }
         if flags.split {
@@ -525,7 +534,7 @@ impl RuntimeCore {
     ) {
         if matches!(
             action,
-            Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false)
+            Action::Layout(..) | Action::ScreenLayout(..) | Action::LayoutBounds(..) | Action::DrawnLayout(_, _, false)
                 | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)
         ) {
             *ctx.ran_layout |= self
@@ -604,7 +613,7 @@ impl RuntimeCore {
         }
         if self.run_pick_reads(app, ctx.tx) { ctx.deferred_text_edit = None; }
         if self.commit.panic.caught_in_frame() { return true; }
-        if ctx.tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some()) {
+        if ctx.tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some() || c.start_drag_out.is_some()) {
             ctx.deferred_text_edit = None;
         }
         let cancelled = self.flush_cancel_pointer(
@@ -683,6 +692,7 @@ impl RuntimeCore {
                         || c.tx.cold().is_some_and(|cold| {
                             !cold.keys.is_empty()
                                 || !cold.dispatch_actions.is_empty()
+                                || !cold.scoped_pointers.is_empty()
                                 || cold.keymap_op.is_some()
                                 || cold.cancel_pending_key_sequence
                         })
@@ -729,6 +739,15 @@ impl RuntimeCore {
                     c.rt.key(ev);
                 }
                 c.rt.latch_keymap(c.tx);
+                if c.tx.cold().is_some_and(|cold| !cold.scoped_pointers.is_empty()) {
+                    let (did_run, did_shared) = c.rt.run_scoped_pointers(c.app, c.tx);
+                    if did_run {
+                        *c.ran = true;
+                        *c.ran_shared |= did_shared;
+                        *c.handler_ran = true;
+                        *c.why |= CommitWhy::INPUT;
+                    }
+                }
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(
                     c.app,
                     c.tx,

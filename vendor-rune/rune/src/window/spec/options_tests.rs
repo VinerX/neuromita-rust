@@ -197,6 +197,85 @@ fn rejoin_spaces_action_handles_all_spaces_and_move_to_active_space_panels() {
 }
 
 #[test]
+fn rejoin_spaces_steps_flushes_transaction_between_clear_and_restore() {
+    assert_eq!(rejoin_spaces_steps(RejoinAction::None), &[]);
+    assert_eq!(rejoin_spaces_steps(RejoinAction::OrderOut), &[RejoinStep::OrderOut]);
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, false, false)),
+        &[RejoinStep::ClearBehavior, RejoinStep::FlushTransaction, RejoinStep::RestoreBehavior],
+    );
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, true, false)),
+        &[
+            RejoinStep::OrderOut,
+            RejoinStep::ClearBehavior,
+            RejoinStep::FlushTransaction,
+            RejoinStep::RestoreBehavior,
+        ],
+    );
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, true, true)),
+        &[],
+    );
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(LAUNCHER_PANEL_COLLECTION_BEHAVIOR, true, false)),
+        &[RejoinStep::OrderOut],
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_overlay_rejoin_wiring_flushes_and_recovers_shown_overlay() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let presentation = std::fs::read_to_string(
+        manifest.join("../rune-host/src/platform/macos/presentation.rs"),
+    )
+    .expect("read presentation.rs");
+    let rejoin_body = presentation
+        .split("fn rejoin_spaces(panel: &NSPanel) -> bool {")
+        .nth(1)
+        .and_then(|s| s.split("fn fade(").next())
+        .expect("rejoin_spaces body");
+    assert!(
+        rejoin_body.contains("rejoin_spaces_steps(action)"),
+        "rejoin_spaces must drive AppKit calls from rejoin_spaces_steps",
+    );
+    assert!(
+        rejoin_body.contains("RejoinStep::FlushTransaction => super::flush_present_transaction()"),
+        "rejoin_spaces must flush the Core Animation transaction between clearing and restoring collectionBehavior",
+    );
+    let stranded_body = presentation
+        .split("pub fn rejoin_if_stranded(&self) -> bool {")
+        .nth(1)
+        .and_then(|s| s.split("pub fn prewarm(").next())
+        .expect("Panel::rejoin_if_stranded body");
+    assert!(
+        stranded_body.contains("!self.presence.get().visible() || !rejoin_spaces(&self.panel)")
+            && stranded_body.contains("self.panel.order_front_regardless();"),
+        "rejoin_if_stranded must rejoin a shown stranded panel and order it back in",
+    );
+
+    let lifetime = std::fs::read_to_string(manifest.join("../rune-host/src/overlay/lifetime.rs"))
+        .expect("read lifetime.rs");
+    let shown_guard = lifetime
+        .split("if self.presence.shown() {")
+        .nth(1)
+        .and_then(|s| s.split("self.last_pointer = None;").next())
+        .expect("show_fading already-shown guard");
+    let rejoin_pos = shown_guard
+        .find("panel.rejoin_if_stranded()")
+        .expect("rejoin_if_stranded call in show_fading");
+    let refresh_pos = shown_guard
+        .find("self.refresh_macos_occlusion_after_order_in(app);")
+        .expect("occlusion refresh after rejoin_if_stranded");
+    let return_pos = shown_guard.find("return;").expect("early return in show_fading");
+    assert!(
+        rejoin_pos < refresh_pos && refresh_pos < return_pos,
+        "show_fading must rejoin a stranded shown macOS overlay and refresh occlusion before returning",
+    );
+}
+
+#[test]
 fn app_and_window_spec_app_id_default_override_and_clear() {
     let spec = || crate::AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| crate::el());
     assert_eq!(crate::App::new(spec()).app_id, None);
@@ -321,15 +400,16 @@ fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbi
     use winit::dpi::{LogicalPosition, Position};
 
     // Ordinary windows with default options order front immediately; any pre-show property defers.
-    assert!(!macos_defers_initial_show(false, false, false, false, false, false, false));
-    assert!(macos_defers_initial_show(false, true, false, false, false, false, false));
-    assert!(macos_defers_initial_show(false, false, true, false, false, false, false));
-    assert!(macos_defers_initial_show(false, false, false, true, false, false, false));
-    assert!(macos_defers_initial_show(false, false, false, false, true, false, false));
-    assert!(macos_defers_initial_show(false, false, false, false, false, true, false));
-    assert!(macos_defers_initial_show(false, false, false, false, false, false, true));
-    // Exhaustive check across all 128 flag combinations; panels always keep their own hidden path.
-    for bits in 0u8..(1 << 7) {
+    assert!(!macos_defers_initial_show(false, false, false, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, true, false, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, true, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, true, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, true, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, true, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, false, true, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, false, false, true));
+    // Exhaustive check across all 256 flag combinations; panels always keep their own hidden path.
+    for bits in 0u16..(1 << 8) {
         let panel = (bits & (1 << 0)) != 0;
         let restorable = (bits & (1 << 1)) != 0;
         let tabbing = (bits & (1 << 2)) != 0;
@@ -337,11 +417,28 @@ fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbi
         let level = (bits & (1 << 4)) != 0;
         let always_on_top = (bits & (1 << 5)) != 0;
         let click_through = (bits & (1 << 6)) != 0;
-        let expected = !panel && (restorable || tabbing || collection || level || always_on_top || click_through);
+        let transient = (bits & (1 << 7)) != 0;
+        let expected = !panel
+            && (restorable
+                || tabbing
+                || collection
+                || level
+                || always_on_top
+                || click_through
+                || transient);
         assert_eq!(
-            macos_defers_initial_show(panel, restorable, tabbing, collection, level, always_on_top, click_through),
+            macos_defers_initial_show(
+                panel,
+                restorable,
+                tabbing,
+                collection,
+                level,
+                always_on_top,
+                click_through,
+                transient,
+            ),
             expected,
-            "bits={bits:#09b}",
+            "bits={bits:#010b}",
         );
     }
 
@@ -673,4 +770,93 @@ fn linux_window_options_defaults_builders_and_forwarding() {
 
     #[cfg(target_pointer_width = "64")]
     assert!(std::mem::size_of::<WindowOptions>() <= 64);
+}
+
+#[test]
+fn macos_panel_key_policy_defaults_to_on_demand_and_allows_none() {
+    let default_panel = MacWindowOptions::default().nonactivating_panel(true);
+    assert_eq!(default_panel.panel_key_policy(), crate::KeyPolicy::OnDemand);
+    assert_eq!(
+        WindowOptions::launcher_panel().macos_options().panel_key_policy(),
+        crate::KeyPolicy::OnDemand,
+    );
+
+    let pointer_only = MacWindowOptions::default()
+        .nonactivating_panel(true)
+        .key_policy(crate::KeyPolicy::None);
+    assert_eq!(pointer_only.panel_key_policy(), crate::KeyPolicy::None);
+    assert!(!pointer_only.panel_key_policy().takes_keys());
+
+    let overlaid = pointer_only
+        .with_portable_exclude(Some(true))
+        .with_runtime_document(None, Some(&false));
+    assert_eq!(overlaid.panel_key_policy(), crate::KeyPolicy::None);
+
+    let shared = crate::SharedWindowSpec::new("shelf", "Shelf", (240.0, 160.0), |_: &(), _| crate::el())
+        .macos_window(pointer_only);
+    assert_eq!(shared.macos_window.panel_key_policy(), crate::KeyPolicy::None);
+
+    let via_opts = WindowOptions::default()
+        .macos(|m| m.nonactivating_panel(true).key_policy(crate::KeyPolicy::None));
+    let shared_via_opts = crate::SharedWindowSpec::new("shelf", "Shelf", (240.0, 160.0), |_: &(), _| crate::el())
+        .options(via_opts);
+    assert_eq!(shared_via_opts.macos_window.panel_key_policy(), crate::KeyPolicy::None);
+
+    let shared_reset = shared_via_opts.options(WindowOptions::default());
+    assert_eq!(shared_reset.macos_window.panel_key_policy(), crate::KeyPolicy::OnDemand);
+}
+
+#[test]
+fn macos_adopted_panel_input_tracks_click_through_concealed_and_opacity() {
+    assert_eq!(adopted_panel_input(true), crate::OverlayInput::All);
+    assert_eq!(adopted_panel_input(false), crate::OverlayInput::None);
+
+    let handle = crate::WindowHandle::new("panel");
+    assert!(handle.accepts_pointer_hittest_now(false));
+    assert!(!handle.accepts_pointer_hittest_now(true));
+
+    handle.native.concealed.store(true, std::sync::atomic::Ordering::Release);
+    assert!(!handle.accepts_pointer_hittest_now(false));
+    handle.native.concealed.store(false, std::sync::atomic::Ordering::Release);
+
+    handle.set_opacity_state(0.0);
+    assert!(!handle.accepts_pointer_hittest_now(false));
+    handle.set_opacity_state(0.5);
+    assert!(handle.accepts_pointer_hittest_now(false));
+    assert!(!handle.accepts_pointer_hittest_now(true));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_adopted_panel_syncs_input_on_create_set_click_through_and_show() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| {
+        std::fs::read_to_string(manifest.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    };
+    let macos = read("../rune-host/src/platform/macos.rs");
+    assert!(
+        macos.contains("adopted_panel_input(!click_through)"),
+        "Panel::adopt_window must seed OverlayInput from the window's click_through flag",
+    );
+    let create = read("../rune-host/src/window/host/create/mod.rs");
+    assert!(
+        create.contains("adopt_window(&window, size, &mac_opts, self.wide_color, click_through)"),
+        "Host creation must pass resolved click_through into Panel::adopt_window",
+    );
+    for (rel, show_marker) in [
+        ("../rune-host/src/window/host/create/mod.rs", "w.native.panel.is_some() { w.show(focus); }"),
+        ("../rune-host/src/window/macos.rs", "w.native.panel.is_some() { w.show(focus); }"),
+        ("../rune-host/src/window/host/lifecycle/show.rs", "if let Some(w) = &mut self.win { w.show(focus); }"),
+        ("../rune-host/src/window/host/inspect.rs", "w.show(true);"),
+    ] {
+        let src = read(rel);
+        let sync_idx = src.find("self.sync_macos_panel_input()").unwrap_or_else(|| panic!("{rel} must sync panel input"));
+        let show_idx = src.find(show_marker).unwrap_or_else(|| panic!("{rel} missing {show_marker}"));
+        assert!(sync_idx < show_idx, "{rel} must sync panel input before showing the panel");
+    }
+    let appearance = read("../rune-host/src/window/host/lifecycle/appearance.rs");
+    assert!(
+        appearance.contains("panel.set_input(crate::window::spec::options::adopted_panel_input(hittest))"),
+        "sync_macos_panel_input must update Panel::set_input from live hit-test state",
+    );
 }

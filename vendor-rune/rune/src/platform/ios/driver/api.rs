@@ -67,6 +67,7 @@ pub(in crate::platform::ios) trait IosApp {
         curve: crate::KeyboardCurve,
     );
     fn take_keyboard_dismiss_request(&mut self) -> bool;
+    fn has_interactive_keyboard_dismiss_at(&self, _x: f32, _y: f32) -> bool { false }
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
     fn notify_network_path_change(&mut self);
@@ -80,6 +81,9 @@ pub(in crate::platform::ios) trait IosApp {
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
     /// Scrolls the focused or primary vertical scrollable container to the top.
     fn scroll_to_top(&mut self) -> bool;
+    fn has_on_screenshot(&self) -> bool;
+    fn shake(&mut self) -> bool;
+    fn screenshot(&mut self) -> bool;
     fn will_terminate(&mut self);
     fn touch(
         &mut self,
@@ -136,6 +140,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn perform_responder_paste(&mut self, from_open_popup: bool) -> bool;
     fn wants_system_paste_shortcut(&mut self) -> bool;
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
+    fn focus_gen(&self) -> u64 { 0 }
+    fn touch_long_press(&self) -> f64 { crate::platform::ios::field_touch::CARET_TAP_MAX_SECS }
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
     fn touch_handle_release(&mut self);
@@ -175,6 +181,13 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
     fn take_look_up(&mut self) -> Option<crate::LookUpRequest>;
     fn cancel_shares(&mut self);
+    fn take_auth_session(&mut self, waker: Waker) -> Option<crate::auth_session::Shown>;
+    fn cancel_auth_sessions(&mut self);
+    #[cfg(feature = "pay")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)>;
+    #[cfg(feature = "pay")]
+    fn answer_payment(&mut self, id: u64, result: crate::PaymentResult);
+    fn cancel_payments(&mut self);
     fn current_system_chrome(&self) -> crate::SystemChrome;
     fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;
     fn take_inspect_socket(&mut self) -> Option<String>;

@@ -113,6 +113,12 @@ impl RuntimeCore {
         self.host.text_menus && self.host.popups.front().is_some_and(|r| r.text_menu)
     }
 
+    /// Whether the front queued or open pop-up is marked `Request::text_menu`, regardless of
+    /// whether `host.text_menus` is enabled (used by the web host to place touch text menus).
+    #[doc(hidden)] pub fn front_popup_is_text_menu(&self) -> bool {
+        self.host.popups.front().is_some_and(|r| r.text_menu)
+    }
+
     /// Dismisses the front text menu (queued or open) without invoking a pick, used when a touch
     /// hold transitions into selection dragging or a web selection handle grab begins.
     #[doc(hidden)] pub fn dismiss_front_text_menu(&mut self) -> bool {
@@ -235,9 +241,15 @@ impl RuntimeCore {
     ///
     /// When the active touch already entered `Mode::Menu` (for example a long press that opened
     /// this very menu), keep the contact alive so lifting it suppresses activation without a tap
-    /// and dragging can still widen a text selection into `Mode::SelectDrag`.
+    /// and dragging can still widen a text selection into `Mode::SelectDrag`. Native host text
+    /// menus (iOS `UIEditMenuInteraction`, Android floating `ActionMode`) are non-modal overlays
+    /// that do not grab the pointer, so outside a long-press they leave in-flight touches, held
+    /// presses, raw/arena gestures, and multi-tap press runs intact.
     #[doc(hidden)] pub fn release_pointer_for_popup(&mut self) -> bool {
         if self.host.popups.is_empty() || (self.pointer.pos.is_none() && !self.pointer_captured()) {
+            return false;
+        }
+        if self.front_is_text_menu() && !self.touch_in_menu() {
             return false;
         }
         if self.touch_in_menu() {

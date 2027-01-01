@@ -53,10 +53,12 @@ pub(super) use api::IosApp;
 
 pub(super) struct BoxedApp {
     pub(super) host: Option<ErasedLayerHost>,
+    initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) state: Box<dyn IosAppState>,
     pending_observability: Option<WindowObservability>,
     pub(super) color_scheme: ColorScheme,
     surface_config: super::host::IosSurfaceConfig,
+    prewarm_shaders: Vec<crate::ShaderSpec>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
@@ -109,6 +111,7 @@ impl BoxedApp {
             wide_color_blend: prepared.wide_color_blend,
             wide_color_depth: prepared.wide_color_depth,
             frame_latency: prepared.frame_latency,
+            prewarm_effects: prepared.prewarm_effects,
         };
         let handle = {
             let h = WindowHandle::new(&prepared.window_key);
@@ -121,8 +124,10 @@ impl BoxedApp {
             state: prepared.state,
             pending_observability: Some(prepared.observability),
             host: None,
+            initial_gpu: prepared.gpu.map(Arc::new),
             color_scheme: prepared.color_scheme,
             surface_config,
+            prewarm_shaders: prepared.prewarm_shaders,
             on_window: prepared.on_window,
             on_window_released: prepared.on_window_released,
             on_ready: prepared.on_ready,
@@ -331,8 +336,11 @@ impl IosApp for BoxedApp {
                 self.surface_config.wide_color_blend,
                 self.surface_config.wide_color_depth,
                 self.surface_config.frame_latency,
+                self.initial_gpu.clone(),
             )
         }?;
+        self.initial_gpu = None;
+        host.set_prewarm(self.surface_config.prewarm_effects, &self.prewarm_shaders);
         host.enable_system_clipboard();
         if let Some(observability) = self.pending_observability.take() {
             host.set_observability(observability, Some(self.handle.key()));
@@ -355,6 +363,8 @@ impl IosApp for BoxedApp {
             rt.set_wide_color_depth(self.surface_config.wide_color_depth);
             picker::enable_host_file_dialogs(rt);
             rt.host.share_sheets = true;
+            rt.host.auth_session_host = true;
+            rt.host.payment_host = cfg!(feature = "pay");
         }
         self.state.set_live_visible(visible);
         self.state.window_focus(active);
@@ -416,6 +426,10 @@ impl IosApp for BoxedApp {
     fn set_keyboard_inset(&mut self, points: f32) { self.keyboard_inset = points; if let Some(rt) = self.state.core_mut() { rt.set_keyboard_inset(points); } }
     fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve) { self.keyboard_inset = target; if let Some(rt) = self.state.core_mut() { rt.animate_keyboard_inset(target, duration_secs, curve); } }
     fn take_keyboard_dismiss_request(&mut self) -> bool { self.state.core_mut().is_some_and(|rt| rt.take_keyboard_dismiss_request()) }
+    fn has_interactive_keyboard_dismiss_at(&self, x: f32, y: f32) -> bool {
+        let Some((vx, vy)) = self.state.map_window_point(x, y) else { return false; };
+        self.state.core().is_some_and(|rt| rt.has_interactive_keyboard_dismiss_at(vx, vy))
+    }
 
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
         if let Some(rt) = self.state.core_mut() {
@@ -466,6 +480,9 @@ impl IosApp for BoxedApp {
     fn notify_network_path_change(&mut self) { self.state.notify_network_path_change(); }
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) { self.state.notify_clock_change(kind); }
     fn scroll_to_top(&mut self) -> bool { self.state.scroll_to_top() }
+    fn has_on_screenshot(&self) -> bool { self.state.has_on_screenshot() }
+    fn shake(&mut self) -> bool { self.state.shake() }
+    fn screenshot(&mut self) -> bool { self.state.screenshot() }
     fn will_terminate(&mut self) { self.will_terminate_impl(); }
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) { self.state.dispatch_window_platform_pointer(id, phase, x, y, time_secs, telemetry); }
 
@@ -579,6 +596,8 @@ impl IosApp for BoxedApp {
 
     fn wants_system_paste_shortcut(&mut self) -> bool { self.state.can_perform_edit_action(EditAction::Paste) }
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> { self.state.core()?.touch_selection_snapshot() }
+    fn focus_gen(&self) -> u64 { self.state.core().map_or(0, |rt| rt.focus_gen()) }
+    fn touch_long_press(&self) -> f64 { self.state.core().map_or(super::field_touch::CARET_TAP_MAX_SECS, |rt| rt.touch_long_press()) }
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool { self.state.core_mut().is_some_and(|rt| rt.touch_handle_grab(handle, x, y)) }
 
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool { let mut dragged = false; self.state.with_driver(&mut |c, a| dragged = c.touch_handle_drag(a, x, y)); dragged }
@@ -648,6 +667,13 @@ impl IosApp for BoxedApp {
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> { self.state.core_mut()?.take_share(waker) }
     fn take_look_up(&mut self) -> Option<crate::LookUpRequest> { self.state.core_mut()?.host.take_look_up_requests().pop() }
     fn cancel_shares(&mut self) { self.state.with_driver(&mut |rt, app| rt.cancel_shares(app)); }
+    fn take_auth_session(&mut self, waker: Waker) -> Option<crate::auth_session::Shown> { self.state.core_mut()?.take_auth_session(waker) }
+    fn cancel_auth_sessions(&mut self) { self.state.with_driver(&mut |rt, app| { super::browser::forget_auth_sessions(&rt.host.auth_sessions); rt.cancel_auth_sessions(app); }); }
+    #[cfg(feature = "pay")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> { self.state.core_mut()?.take_payment() }
+    #[cfg(feature = "pay")]
+    fn answer_payment(&mut self, id: u64, result: crate::PaymentResult) { if let Some(rt) = self.state.core_mut() { rt.answer_payment(id, result); } }
+    fn cancel_payments(&mut self) { self.state.with_driver(&mut |rt, app| rt.cancel_payments(app)); }
     fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
     fn receive_frame_captures(&mut self) -> bool { self.host.as_ref().zip(self.state.core_mut()).is_some_and(|(h, c)| h.receive_frame_captures(c)) }
 
@@ -690,6 +716,8 @@ impl IosApp for BoxedApp {
         self.cancel_frame_captures(crate::CaptureError::WindowClosed);
         self.cancel_file_dialogs();
         self.cancel_shares();
+        self.cancel_auth_sessions();
+        self.cancel_payments();
         self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;

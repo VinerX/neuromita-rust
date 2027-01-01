@@ -8,7 +8,7 @@ pub(super) fn scan_tag_name_end(bytes: &[u8], start: usize) -> usize {
         return start;
     }
     while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b':' | b'_'))
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b':' | b'_' | b'.'))
     {
         i += 1;
     }
@@ -63,6 +63,44 @@ pub(super) fn find_closing_tag_delim(bytes: &[u8], i: usize) -> Option<usize> {
         .iter()
         .position(|&b| b == b'>' || b == b'<')
         .map(|rel| i + rel)
+}
+
+/// Byte length of an HTML5 comment starting with `<!--`, including abrupt `<!-->` / `<!--->`
+/// and `--!>` closers.
+pub(super) fn comment_end(rest: &str) -> Option<usize> {
+    if rest.starts_with("<!-->") {
+        return Some(5);
+    }
+    if rest.starts_with("<!--->") {
+        return Some(6);
+    }
+    let body = rest.get(4..)?;
+    let bytes = body.as_bytes();
+    let mut j = 0;
+    while j + 2 < bytes.len() {
+        if bytes[j] == b'-' && bytes[j + 1] == b'-' {
+            if bytes[j + 2] == b'>' {
+                return Some(4 + j + 3);
+            }
+            if bytes[j + 2] == b'!' && bytes.get(j + 3) == Some(&b'>') {
+                return Some(4 + j + 4);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+pub(crate) fn starts_with_cdata_ci(bytes: &[u8], i: usize) -> bool {
+    bytes
+        .get(i..)
+        .is_some_and(|rest| rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<![cdata["))
+}
+
+/// Scans past a `<![CDATA[...]]>` section starting at `i` without quote state, returning the
+/// byte offset immediately after `]]>` or `None` if unclosed.
+pub(crate) fn find_cdata_end(text: &str, i: usize) -> Option<usize> {
+    text.get(i + 9..)?.find("]]>").map(|end| i + 9 + end + 3)
 }
 
 pub(crate) fn find_tag_end(bytes: &[u8], i: usize) -> Option<usize> {

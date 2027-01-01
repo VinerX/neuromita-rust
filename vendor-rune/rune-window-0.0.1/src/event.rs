@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, Weak};
+use std::time::Duration;
 
 use rune_core::time::Instant;
 
@@ -231,13 +232,28 @@ pub enum WindowEvent {
     /// Window gained (`true`) or lost (`false`) keyboard focus.
     Focused(bool),
     /// Keyboard key pressed or released.
-    KeyboardInput { device_id: DeviceId, event: KeyEvent, is_synthetic: bool },
+    KeyboardInput {
+        device_id: DeviceId,
+        event: KeyEvent,
+        is_synthetic: bool,
+        /// Timestamp from the platform's event clock (macOS seconds since boot, 32-bit wrapping
+        /// milliseconds on Wayland/X11/Windows, `DOMHighResTimeStamp` since time origin on web),
+        /// or `None` for client-generated repeats and synthetic events without a system timestamp.
+        time: Option<Duration>,
+    },
     /// Active keyboard modifiers changed.
     ModifiersChanged(Modifiers),
     /// IME composition state or committed text changed.
     Ime(Ime),
     /// Pointer moved inside the window (physical pixels).
-    CursorMoved { device_id: DeviceId, position: PhysicalPosition<f64> },
+    CursorMoved {
+        device_id: DeviceId,
+        position: PhysicalPosition<f64>,
+        /// Timestamp from the platform's event clock (macOS seconds since boot, 32-bit wrapping
+        /// milliseconds on Wayland/X11/Windows, `DOMHighResTimeStamp` since time origin on web),
+        /// or `None` for synthetic events without a system timestamp.
+        time: Option<Duration>,
+    },
     /// Pointer entered the window.
     CursorEntered { device_id: DeviceId },
     /// Pointer left the window.
@@ -252,9 +268,36 @@ pub enum WindowEvent {
         delta: MouseScrollDelta,
         phase: TouchPhase,
         source: MouseScrollSource,
+        /// Whether the OS inverted this event's scroll direction from the device's movement
+        /// (natural scrolling), or `None` when the platform does not report it.
+        inverted: Option<bool>,
+        /// Whether this event is post-lift OS inertial momentum (for example AppKit's
+        /// `NSEvent.momentumPhase`), or `None` when the platform does not report it.
+        momentum: Option<bool>,
+        /// Whether fingers are resting on the trackpad before scrolling has begun (for example
+        /// AppKit's `NSEventPhaseMayBegin`, which still reports `phase: TouchPhase::Started` so
+        /// existing momentum-catch callers keep working), or `None` when the platform does not
+        /// report it.
+        may_begin: Option<bool>,
+        /// When direct finger contact ends (`phase == TouchPhase::Ended` with
+        /// `momentum != Some(true)`), whether post-lift OS inertial momentum is already queued to
+        /// follow, or `None` for other phases or when the platform does not report it.
+        momentum_follows: Option<bool>,
+        /// Timestamp from the platform's event clock (macOS seconds since boot, 32-bit wrapping
+        /// milliseconds on Wayland/X11/Windows, `DOMHighResTimeStamp` since time origin on web),
+        /// or `None` when the platform did not supply one.
+        time: Option<Duration>,
     },
     /// Mouse button pressed or released.
-    MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },
+    MouseInput {
+        device_id: DeviceId,
+        state: ElementState,
+        button: MouseButton,
+        /// Timestamp from the platform's event clock (macOS seconds since boot, 32-bit wrapping
+        /// milliseconds on Wayland/X11/Windows, `DOMHighResTimeStamp` since time origin on web),
+        /// or `None` for synthetic events without a system timestamp.
+        time: Option<Duration>,
+    },
     /// Two-finger pinch-to-zoom gesture.
     PinchGesture { device_id: DeviceId, delta: f64, phase: TouchPhase },
     /// Two-finger pan gesture.

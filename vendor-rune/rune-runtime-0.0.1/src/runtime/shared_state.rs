@@ -193,7 +193,7 @@ fn run_update_unscoped(
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
-pub(crate) fn update_app_unscoped_dyn<S: 'static>(
+#[doc(hidden)] pub fn update_app_unscoped_dyn<S: 'static>(
     core: &mut RuntimeCore,
     app: &mut AppRefMut<'_, S>,
     f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
@@ -511,6 +511,18 @@ impl<S: 'static> SharedRuntime<S> {
         self.hooks.as_ref().is_some_and(|h| h.on_back_gesture.is_some())
     }
 
+    #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
+    #[inline]
+    #[doc(hidden)] pub fn has_on_shake(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_shake.is_some())
+    }
+
+    #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
+    #[inline]
+    #[doc(hidden)] pub fn has_on_screenshot(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_screenshot.is_some())
+    }
+
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily_dyn`] has lent it.
     #[inline(always)]
     #[doc(hidden)] pub fn core_mut(&mut self) -> &mut RuntimeCore {
@@ -537,7 +549,7 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     #[inline]
-    fn note_mutated(&mut self, mutated: bool) {
+    #[doc(hidden)] pub fn note_mutated(&mut self, mutated: bool) {
         self.shared.core.note_mutated(self.peer.id(), &self.seen_revision, mutated);
     }
 

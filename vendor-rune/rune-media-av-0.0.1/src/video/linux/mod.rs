@@ -33,26 +33,45 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod abi;
 mod audio_sink;
+mod autoplug;
 #[cfg(test)]
 mod autoplug_tests;
+#[cfg(test)]
+mod buffering_tests;
 pub(crate) mod caps;
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod dmabuf_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod ffi;
 mod gpu;
 pub(crate) mod lifecycle;
+mod mapped;
+mod orient;
+#[cfg(test)]
+mod orient_tests;
 #[cfg(test)]
 mod pause_tests;
 #[cfg(target_os = "linux")]
 mod pipeline;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod preroll_tests;
+#[cfg(target_os = "linux")]
+mod probe;
+#[cfg(target_os = "linux")]
+pub(super) use probe::probe_info;
 pub(crate) mod state;
 #[cfg(target_os = "linux")]
-mod still;
+pub(in crate::video) mod still;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
+#[cfg(test)]
+mod thumbnail_tests;
 
 #[cfg(target_os = "linux")]
 use self::pipeline::WorkerHandle;
@@ -88,7 +107,7 @@ struct GstHost<'a> {
     native: &'a mut Native,
     /// Video frame deferred until after `shared.native` and `shared.ctl` locks drop, so any
     /// `NativeSurface` waker callback runs with no player locks held.
-    pending_push: Option<(DecodedFrame, u64)>,
+    pending_push: Option<(DecodedFrame, u64, Orient)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -181,6 +200,10 @@ impl LinuxMediaHost for GstHost<'_> {
         self.native.worker.as_ref().is_some_and(WorkerHandle::ended)
     }
 
+    fn buffering(&self) -> bool {
+        self.native.worker.as_ref().is_some_and(WorkerHandle::buffering)
+    }
+
     fn note_pulled(&mut self, now: Instant) {
         if let Some(worker) = &self.native.worker {
             worker.note_pulled(now);
@@ -192,7 +215,8 @@ impl LinuxMediaHost for GstHost<'_> {
     }
 
     fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String> {
-        self.pending_push = Some((frame, frame_id));
+        let orient = self.native.worker.as_ref().map_or(Orient::UP, WorkerHandle::orient);
+        self.pending_push = Some((frame, frame_id, orient));
         Ok(())
     }
 }
@@ -200,6 +224,12 @@ impl LinuxMediaHost for GstHost<'_> {
 #[cfg(target_os = "linux")]
 pub(super) fn created(shared: &Arc<Shared>) {
     if let Err(err) = validate_source_syntax(&shared.source, &shared.headers) {
+        lock(&shared.ctl).fail(err);
+        return;
+    }
+    if let Some(audio) = &shared.audio
+        && let Err(err) = validate_source_syntax(&audio.source, &audio.headers)
+    {
         lock(&shared.ctl).fail(err);
     }
 }
@@ -229,12 +259,12 @@ pub(super) fn decode(
     if native.still.is_none() {
         let _meta = probe(native, source, headers, Kind::Video)?;
     }
-    let (frame, pts) = native
+    let still = native
         .still
         .as_mut()
-        .ok_or_else(|| "no playable video track".to_owned())?
-        .decode_at(req.at)?;
-    Ok((VirtualPicture::Bytes { frame, orient: Orient::UP }, pts))
+        .ok_or_else(|| "no playable video track".to_owned())?;
+    let (frame, pts) = still.decode_at(req.at)?;
+    Ok((VirtualPicture::Bytes { frame, orient: still.orient() }, pts))
 }
 
 #[cfg(target_os = "linux")]
@@ -266,6 +296,9 @@ pub(super) fn drive(shared: &Arc<Shared>) {
             rune_core::time::now(),
             false,
         );
+        if let Some(w) = &native.worker {
+            w.sync_audio_track(ctl.audio_tracks.requested, ctl.audio_tracks.request_gen);
+        }
     }
     shared.settle(true);
 }
@@ -291,6 +324,15 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     ctl.is_seeking() || worker_seeking
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let ctl = lock(&shared.ctl);
+    ctl.playing() && !ctl.failed() && !ctl.ended() && ctl.buffering
 }
 
 #[cfg(target_os = "linux")]
@@ -321,13 +363,20 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
             rune_core::time::now(),
             true,
         );
-        (active, host.pending_push)
+        let pending = host.pending_push;
+        if let Some(w) = &native.worker {
+            w.sync_audio_track(ctl.audio_tracks.requested, ctl.audio_tracks.request_gen);
+        }
+        (active, pending)
     };
-    if let Some((frame, frame_id)) = pending_push {
+    if let Some((frame, frame_id, orient)) = pending_push {
         let res = match frame {
-            DecodedFrame::Bytes(bytes) => surface.push_bytes(bytes, frame_id),
-            DecodedFrame::PooledBytes(pooled) => pooled.push_to(surface, frame_id),
-            DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf(dmabuf, frame_id),
+            DecodedFrame::Bytes(bytes) => surface.push_bytes_oriented(bytes, frame_id, orient),
+            DecodedFrame::PooledBytes(pooled) => pooled.push_oriented_to(surface, frame_id, orient),
+            DecodedFrame::MappedBytes(mapped) => {
+                surface.push_mapped_bytes_oriented(mapped, frame_id, orient)
+            }
+            DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf_oriented(dmabuf, frame_id, orient),
         };
         if let Err(err) = res {
             let mut native = lock(&shared.native);

@@ -362,6 +362,145 @@ fn copying_lines_takes_one_side_without_numbers_or_markers() {
     assert!(copied.ends_with("\n\tline twenty-nine\n\tline 30"));
 }
 
+#[test]
+fn selected_text_survives_hovering_other_side_and_switches_on_press() {
+    let drag = |rt: &mut Runtime<App>, start: &str, end: &str| {
+        let (from, to) = (find(rt, start), find(rt, end));
+        let (x0, y0) = (from.rect[0] + 1.0, from.rect[1] + 10.0);
+        let (x1, y1) = (to.rect[0] + 200.0, to.rect[1] + 10.0);
+        rt.pointer_move(x0, y0);
+        tick(rt);
+        rt.pointer_down(x0, y0);
+        tick(rt);
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            rt.pointer_move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            tick(rt);
+        }
+        rt.pointer_up(x1, y1);
+        tick(rt);
+    };
+    let hover = |rt: &mut Runtime<App>, target: &str| {
+        let r = find(rt, target).rect;
+        rt.pointer_move(r[0] + 20.0, r[1] + 10.0);
+        tick(rt);
+    };
+    let copy_key = KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } };
+
+    // Unified mode: removed -> hover added, drag removed -> release on added, then select added -> hover removed.
+    let diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "old one\nold two\n", "new one\nnew two\n")]);
+    let mut rt = runtime(diff, (800.0, 400.0));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    drag(&mut rt, "df0.o1/code/text", "df0.o2/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("old one\nold two"));
+    hover(&mut rt, "df0.n1/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("old one\nold two"), "hovering added line keeps removed selection");
+    rt.key(copy_key.clone());
+    tick(&mut rt);
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("old one\nold two"));
+
+    drag(&mut rt, "df0.o1/code/text", "df0.n1/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("old one\nold two"), "releasing drag over added line keeps removed selection");
+
+    drag(&mut rt, "df0.n1/code/text", "df0.n2/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("new one\nnew two"), "pressing added line starts a new-side selection");
+    hover(&mut rt, "df0.o1/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("new one\nnew two"), "hovering removed line keeps added selection");
+
+    // Split mode: hovering the opposite half preserves the active selection until a press switches sides.
+    let mut split = DiffState::new(vec![FileDiff::from_texts("a.rs", "old one\nold two\n", "new one\nnew two\n")]);
+    split.set_mode(DiffMode::Split);
+    let mut rt = runtime(split, (800.0, 400.0));
+
+    drag(&mut rt, "df0.o1/old/code/text", "df0.o2/old/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("old one\nold two"));
+    hover(&mut rt, "df0.o1/new/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("old one\nold two"), "hovering new half keeps old selection");
+
+    drag(&mut rt, "df0.o1/new/code/text", "df0.o2/new/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("new one\nnew two"), "pressing new half switches selection side");
+    hover(&mut rt, "df0.o1/old/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("new one\nnew two"), "hovering old half keeps new selection");
+}
+
+#[test]
+fn select_both_sides_in_unified_mode_copies_removed_and_added_together() {
+    let mut d = tabbed();
+    assert!(!d.select_both_sides());
+    d.set_select_both_sides(true);
+    assert!(d.select_both_sides());
+    let want = "\tlet a = 1;\n\tlet b = 2;\n\tlet b = 3;\n\ta + b";
+    for (start, end) in [
+        (LineRef::new(Side::Old, 2), LineRef::new(Side::New, 4)),
+        (LineRef::new(Side::New, 4), LineRef::new(Side::Old, 2)),
+        (LineRef::new(Side::New, 2), LineRef::new(Side::New, 4)),
+    ] {
+        d.set_selection(Some(LineRange { file: 0, start, end }));
+        assert_eq!(d.selected_text().as_deref(), Some(want));
+    }
+    // Split mode keeps single-side copy even when enabled.
+    d.set_mode(DiffMode::Split);
+    assert_eq!(d.selected_text().as_deref(), Some("\tlet a = 1;\n\tlet b = 3;\n\ta + b"));
+    // Replacing files preserves the option.
+    d.set_files(vec![FileDiff::from_texts("g.rs", "a\n", "b\n")]);
+    assert!(d.select_both_sides());
+
+    let drag = |rt: &mut Runtime<App>, start: &str, end: &str| {
+        let (from, to) = (find(rt, start), find(rt, end));
+        let (x0, y0) = (from.rect[0] + 1.0, from.rect[1] + 10.0);
+        let (x1, y1) = (to.rect[0] + 200.0, to.rect[1] + 10.0);
+        rt.pointer_move(x0, y0);
+        tick(rt);
+        rt.pointer_down(x0, y0);
+        tick(rt);
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            rt.pointer_move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            tick(rt);
+        }
+        rt.pointer_up(x1, y1);
+        tick(rt);
+    };
+
+    // Unified code drag includes both removed and added lines in display order.
+    let mut unified = tabbed();
+    unified.set_select_both_sides(true);
+    let mut rt = runtime(unified, (800.0, 400.0));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    drag(&mut rt, "df0.c2/code/text", "df0.c4/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some(want));
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    tick(&mut rt);
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(want));
+
+    // Hovering between removed and added lines stays live-only with no view-change warnings.
+    for target in ["df0.o3/code/text", "df0.n3/code/text"] {
+        rt.frame(0.3);
+        let r = find(&rt, target).rect;
+        rt.pointer_move(r[0] + 20.0, r[1] + 10.0);
+        tick(&mut rt);
+    }
+    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
+
+    // Toggling back off invalidates memoized rows and restores single-side drag selection.
+    rt.state.diff.set_select_both_sides(false);
+    rt.invalidate();
+    rt.frame(1.0);
+    drag(&mut rt, "df0.c2/code/text", "df0.c4/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("\tlet a = 1;\n\tlet b = 3;\n\ta + b"));
+
+    // Split code drag stays single-side when enabled.
+    let mut split = tabbed();
+    split.set_select_both_sides(true);
+    split.set_mode(DiffMode::Split);
+    let mut rt = runtime(split, (800.0, 400.0));
+    drag(&mut rt, "df0.c2/old/code/text", "df0.c4/old/code/text");
+    assert_eq!(rt.selected_text().as_deref(), Some("\tlet a = 1;\n\tlet b = 2;\n\ta + b"));
+}
+
 fn press(rt: &mut Runtime<App>, end: &str) {
     let e = find(rt, end);
     let (x, y) = (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);

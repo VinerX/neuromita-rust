@@ -199,6 +199,7 @@ fn run_worker(
             &pipe.import_formats,
             &pipe.dmabuf_lifecycle,
             &pipe.plane_pool,
+            None,
         ) {
             Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
                 pipe.downgrade_dmabuf();
@@ -209,6 +210,7 @@ fn run_worker(
                 let push_res = match frame {
                     DecodedFrame::Bytes(bytes) => surface.push_bytes(bytes, frame_id),
                     DecodedFrame::PooledBytes(pooled) => pooled.push_to(&surface, frame_id),
+                    DecodedFrame::MappedBytes(mapped) => surface.push_mapped_bytes(mapped, frame_id),
                     DecodedFrame::Dmabuf(dmabuf) => surface.push_dmabuf(dmabuf, frame_id),
                 };
                 match push_res {

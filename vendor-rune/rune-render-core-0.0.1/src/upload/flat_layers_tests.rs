@@ -493,6 +493,91 @@ fn per_layer_fade_stops_match_frame_or_downgrade_to_linear() {
     assert_eq!(uploads.flat_layers[1].fade[2] & 0x80, 0);
 }
 
+#[test]
+fn dropped_layer_effect_classifies_offscreen_only_layers_and_warns_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{
+        WARNED_DROPPED_LAYER_EFFECT, claim_dropped_layer_effect_warning, dropped_layer_effect,
+    };
+    use crate::{
+        Blend, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM,
+        LAYER_RENDER_EFFECT_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM,
+    };
+
+    let bounds = [0.0, 0.0, 40.0, 40.0];
+    let plain = Instance::begin_layer(bounds, [0.0, 0.0, 20.0, 20.0], LayerSpec::default());
+    assert_eq!(dropped_layer_effect(&plain), None);
+
+    let faded = Instance::begin_layer(
+        bounds,
+        NO_CLIP,
+        LayerSpec { opacity: 0.5, clip_radius: 6.0, ..LayerSpec::default() },
+    );
+    assert_eq!(dropped_layer_effect(&faded), None);
+
+    let mut cached = plain;
+    cached.params[3] = 1.0;
+    cached.radii[3] = 8.0;
+    assert_eq!(dropped_layer_effect(&cached), None);
+
+    let mut fade_stops = plain;
+    fade_stops.params[3] = crate::instance::LAYER_FADE_STOPS_PARAM;
+    assert_eq!(dropped_layer_effect(&fade_stops), None);
+
+    let turned = plain.turned(0.5, [20.0, 20.0]);
+    assert_eq!(dropped_layer_effect(&turned), Some("rotation"));
+    assert_eq!(
+        dropped_layer_effect(&plain.affine([2.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
+        Some("affine transform"),
+    );
+    assert_eq!(
+        dropped_layer_effect(&plain.perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])),
+        Some("perspective/3D transform"),
+    );
+    let blurred = Instance::begin_layer(
+        bounds,
+        NO_CLIP,
+        LayerSpec { blur: 4.0, ..LayerSpec::default() },
+    );
+    assert_eq!(dropped_layer_effect(&blurred), Some("layer blur"));
+
+    for (param, expected) in [
+        (LAYER_MASK_PARAM, "layer mask"),
+        (LAYER_SHADER_PARAM, "element shader"),
+        (LAYER_MOTION_BLUR_PARAM, "motion blur"),
+        (LAYER_SCROLL_FADE_BLUR_PARAM, "scroll-fade blur"),
+        (LAYER_DROP_SHADOW_PARAM, "drop shadow"),
+        (LAYER_RENDER_EFFECT_PARAM, "render effect"),
+    ] {
+        let mut tagged = plain;
+        tagged.params[3] = param;
+        assert_eq!(dropped_layer_effect(&tagged), Some(expected));
+    }
+
+    let mut cutout = plain;
+    cutout.radii[3] = 8.0;
+    assert_eq!(dropped_layer_effect(&cutout), Some("cutout"));
+
+    let additive = Instance::begin_layer(
+        bounds,
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    );
+    assert_eq!(dropped_layer_effect(&additive), Some("blend mode"));
+    assert_eq!(dropped_layer_effect(&plain.isolated()), Some("layer isolation"));
+
+    let local_flag = AtomicBool::new(false);
+    assert!(claim_dropped_layer_effect_warning(&local_flag));
+    assert!(!claim_dropped_layer_effect_warning(&local_flag));
+
+    let child = solid_rect([4.0, 4.0, 10.0, 10.0], [1.0; 4], NO_CLIP);
+    let (mut out, mut scopes) = (Vec::new(), Vec::new());
+    flatten_layers_into(&[turned, child, Instance::end_layer()], [0.0; 2], &mut out, &mut scopes);
+    assert!(WARNED_DROPPED_LAYER_EFFECT.load(Ordering::Relaxed));
+    assert_eq!(scopes, vec![(0, 2)]);
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "uber-shaders"))]
 mod gpu {
     use rune_image::pixels::ImageAtlas;
@@ -509,33 +594,7 @@ mod gpu {
     const BLACK_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-        let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-        #[cfg(target_os = "windows")]
-        {
-            desc.backends = rune_gpu::Backends::DX12;
-        }
-        desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-        let instance = rune_gpu::Instance::new(desc);
-        let pick = match rune_gpu::pick::pick(&instance, None, false) {
-            Ok(pick) => pick,
-            Err(err) => {
-                rune_gpu::skip_test_without_gpu(&err);
-                return None;
-            }
-        };
-        let limits = rune_gpu::Limits::downlevel_defaults()
-            .using_resolution(pick.adapter.limits())
-            .using_alignment(pick.adapter.limits());
-        let (device, queue) =
-            rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
-                label: Some("rune-render-flat-layers-test"),
-                required_features: rune_gpu::backend::free_features(&pick.adapter),
-                required_limits: limits,
-                memory_hints: rune_gpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            }))
-            .expect("request_device failed for flat_layers GPU test");
-        Some((device, queue))
+        crate::test_gpu::picked_device_and_queue()
     }
 
     fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {

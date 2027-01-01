@@ -21,9 +21,9 @@ use super::*;
 /// | Target | Backing handle | Copies | `on_release` callback | GPU release fence | Producer acquire fence | Formats |
 /// |---|---|---|---|---|---|---|
 /// | macOS / iOS | `macos::PixelBuffer` (`IOSurface` / `CVPixelBuffer`) | None (sampled in place) | Fires once after GPU release, drop, error, `clear`, or skip | None | `MTLSharedEvent` + value (`ProducerFence::from_metal_shared_event`, `PixelBuffer::ready_after`) | BGRA, RGBA16F, NV12, P010 |
-/// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | None (direct-sampled in place, cached by `DmabufBuffer` identity) for single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`, `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) whose explicit modifier supports linear-filterable `SAMPLED_IMAGE`; 1 GPU copy into 3-slot pool for `NV12`, `P010`, `ARGB2101010`/`XRGB2101010`, and `TRANSFER_SRC`-only modifiers | Fires once: for direct-sampled frames only after the frame is retired (replaced, cleared, or dropped) and GPU sampling completes; for copy-fallback frames once the GPU copy completes; also on error, drop, `clear`, or skip (keep 2–3 buffers when recycling via `on_release`) | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
-/// | Windows | `windows::SharedTexture` (named, unnamed NT `OwnedHandle`, `ID3D11Texture2D`, `ID3D12Resource`, or `D3d11FrameBridge`) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8, RGBA16F, NV12, P010 (including array slices) |
-/// | Android | `android::HardwareBuffer` (`AHardwareBuffer` via `VK_ANDROID_external_memory_android_hardware_buffer`) | None (direct-sampled in place, cached by AHB identity) for linear-filterable `SAMPLED_IMAGE` RGB formats including `RGBX8`; 1 GPU copy or cached-source `VkSamplerYcbcrConversion` blit into 3-slot pool for `TRANSFER_SRC`-only / YCbCr / vendor external formats | Fires once after sampling or copy/blit completes and `AHardwareBuffer_release`, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `HardwareBuffer::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | RGBA8, RGBX8, RGBA16F, R10G10B10A2, Y8Cb8Cr8_420, P010, and vendor external MediaCodec YUV |
+/// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | None (direct-sampled in place, cached by `DmabufBuffer` identity) for single-plane RGB/f16 and packed 4:4:4 formats (`ARGB8888`, `ABGR8888`, `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`, `XYUV8888`, `XVYU2101010`) and biplanar `NV12`/`P010` (per-plane `MUTABLE_FORMAT` views when `samplerYcbcrConversion` and `VkImageFormatListCreateInfo` are supported) whose explicit modifier supports linear-filterable `SAMPLED_IMAGE`; 1 GPU copy into 3-slot pool for `ARGB2101010`/`XRGB2101010`, `TRANSFER_SRC`-only or non-`MUTABLE_FORMAT` modifiers, and `Dmabuf::prefer_copy(true)` when `TRANSFER_SRC` is importable | Fires once: for direct-sampled frames only after the frame is retired (replaced, cleared, or dropped) and GPU sampling completes; for copy-fallback frames once the GPU copy completes; also on error, drop, `clear`, or skip (keep 2–3 buffers when recycling via `on_release`, or pass `Dmabuf::prefer_copy(true)`) | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010, XYUV8888, XVYU2101010 |
+/// | Windows | `windows::SharedTexture` (named, unnamed NT `OwnedHandle`, `ID3D11Texture2D`, `ID3D12Resource`, or `D3d11FrameBridge`) | Default: 1 GPU copy into 3-slot pool; opt-in `SharedTexture::direct_sample(true)`: none (sampled in place) for eligible single-slice `BGRA8`, `RGBA16F`, `NV12`, and `P010` textures, with transparent copy fallback otherwise | Fires once: after copy completes on the copy path, or after retire + last GPU sampling completes when direct-sampled; also on error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (after copy, or after retire + last GPU sampling when direct-sampled) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8, RGBA16F, NV12, P010, AYUV, Y410 (including array slices) |
+/// | Android | `android::HardwareBuffer` (`AHardwareBuffer` via `VK_ANDROID_external_memory_android_hardware_buffer`) | None (direct-sampled in place, cached by AHB identity) for linear-filterable `SAMPLED_IMAGE` RGB formats including `RGBX8`, and for YCbCr / `VkExternalFormatANDROID` formats drawn by ungraded `SurfaceRenderer` via an immutable `VkSamplerYcbcrConversion` sampler (when `samplerYcbcrConversion` is enabled and neither `ImportCapabilities::prefer_copy` nor `HardwareBuffer::prefer_copy` is set); 1 GPU copy or cached-source `VkSamplerYcbcrConversion` blit into 3-slot pool for `TRANSFER_SRC`-only RGB, PowerVR / `RUNE_AHB_FORCE_COPY`, `prefer_copy(true)`, standalone `SurfaceImporter::import` / `ExternalSurface`, active grading, or unsupported formats | Fires once after `AHardwareBuffer_release`: for direct-sampled frames only after the frame is retired (replaced, cleared, or dropped) and GPU sampling completes; for copy/blit-fallback frames once the GPU copy/blit completes; also on error, drop, `clear`, or skip (keep 2–3+ buffers when recycling via `on_release`) | None | `sync_file` fd (`ProducerFence::from_sync_file`, `HardwareBuffer::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | RGBA8, RGBX8, RGBA16F, R10G10B10A2, Y8Cb8Cr8_420, P010, and vendor external MediaCodec YUV (protected content rejected) |
 /// | Web (`wasm32-unknown-unknown` + `web-video`) | `web::WebExternalImage` (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`, `OffscreenCanvas`, `HTMLVideoElement`) | 1 GPU copy via `Queue::copy_external_image_to_texture` (zero WASM linear-memory copy; WebGL2 stages `VideoFrame`/`OffscreenCanvas` and flipped/premultiplied `ImageBitmap` through a reusable 2D canvas) | Fires once after `VideoFrame::close()` / JS handle drop, error, `clear`, or skip | None | None | RGBA8 (browser-managed color conversion) |
 /// | Other (WASI, `wasm32` without `web-video`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +63,11 @@ impl GpuFrameContract {
 
     /// Contract for Linux (Vulkan `dmabuf` import with explicit DRM format modifiers).
     ///
-    /// `zero_copy` stays `false` (matching [`Self::ANDROID`]) because `NV12`, `P010`,
-    /// `ARGB2101010`/`XRGB2101010`, and `TRANSFER_SRC`-only modifiers still copy into a 3-slot
-    /// pool. Single-plane RGB/f16 formats whose explicit modifier supports linear-filterable
+    /// `zero_copy` stays `false` (matching [`Self::ANDROID`]) because `ARGB2101010`/`XRGB2101010`,
+    /// `TRANSFER_SRC`-only modifiers, `NV12`/`P010` modifiers or drivers without `MUTABLE_FORMAT`
+    /// per-plane direct-sample support, and `Dmabuf::prefer_copy(true)` frames still copy into a
+    /// 3-slot pool. Single-plane RGB/f16, packed 4:4:4 (`XYUV8888`/`XVYU2101010`), and supported
+    /// biplanar `NV12`/`P010` frames whose explicit modifier supports linear-filterable
     /// `SAMPLED_IMAGE` are direct-sampled in place and stay retained until replaced, cleared, or
     /// dropped and GPU sampling completes.
     pub const LINUX: Self = Self {
@@ -77,7 +79,12 @@ impl GpuFrameContract {
         producer_acquire_fence: true,
     };
 
-    /// Contract for Windows (named D3D11/D3D12 shared BGRA8 texture import).
+    /// Contract for Windows (D3D11/D3D12 shared texture import).
+    ///
+    /// `zero_copy` stays `false` because the default path copies into a 3-slot pool and opt-in
+    /// `windows::SharedTexture::direct_sample(true)` falls back to copying for ineligible
+    /// resources (such as multi-slice arrays, `DENY_SHADER_RESOURCE`, cross-adapter textures, and
+    /// `AYUV`/`Y410`).
     pub const WINDOWS: Self = Self {
         supported: true,
         zero_copy: false,
@@ -88,6 +95,12 @@ impl GpuFrameContract {
     };
 
     /// Contract for Android (Vulkan `VK_ANDROID_external_memory_android_hardware_buffer` import).
+    ///
+    /// `zero_copy` stays `false` because `TRANSFER_SRC`-only RGB, PowerVR / `RUNE_AHB_FORCE_COPY`,
+    /// `HardwareBuffer::prefer_copy(true)`, standalone `SurfaceImporter::import` / `ExternalSurface`,
+    /// and active color-grading draws fall back to a 3-slot pooled copy or `VkSamplerYcbcrConversion`
+    /// blit. Direct-sampled RGB and YCbCr/external frames stay retained until replaced, cleared, or
+    /// dropped and GPU sampling completes.
     pub const ANDROID: Self = Self {
         supported: true,
         zero_copy: false,

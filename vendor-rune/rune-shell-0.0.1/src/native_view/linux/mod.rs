@@ -43,15 +43,24 @@
 //!   GStreamer/mpv, or EGL/Vulkan surfaces). GTK and WebKitGTK open their own private `wl_display`
 //!   connection and cannot attach to a `wl_surface` on winit's display; GTK-backed web views are
 //!   explicitly out of scope for raw `El::native_view` in v1.
+//! - **Under-hosting (`El::native_view_under`):** On Wayland `xdg_toplevel` windows with
+//!   `wl_subcompositor` and a translucent-capable surface (reported via
+//!   `Cx::native_view_under_supported`), `Under` slots stack below the parent via
+//!   `wl_subsurface.place_below` in back-to-front paint order, stay mapped behind non-modal
+//!   occluders and modals, settle to `set_desync` after the parent commit, and carry an empty
+//!   input `wl_region` so pointer/wheel input reaches Rune's parent surface. X11 and layer-shell
+//!   overlays remain `Above`-only.
 //! - **No conflicting `wp_viewport`:** Rune never attaches `wp_viewport` to the embedder's
 //!   `wl_surface` so embedder-managed viewports never trigger protocol errors.
 //! - **Hide rather than misclip:** Core `wl_subsurface` has no visual pixel clipping or cutout
 //!   regions (`wl_region` only affects input, not pixels). Whenever a Wayland slot is unmounted,
-//!   behind a modal, partially clipped by a scroll view/ancestor/window edge, or intersected by
-//!   any non-modal occluder, Rune destroys its `wl_subsurface` (unmapping it immediately while
-//!   keeping its `wl_surface` and [`NativeView::in_window`](super::NativeView::in_window) live)
-//!   and sets an empty input region so no misclipped or clickable surface remains above Rune
-//!   content.
+//!   behind a modal, partially clipped by a scroll view/ancestor/window edge (unless the slot
+//!   opted into [`NativeView::set_self_clipped`](super::NativeView::set_self_clipped), in which
+//!   case Rune keeps it mapped at the visible clip origin with a clip-sized input `wl_region`
+//!   while the embedder crops its own buffer or `wp_viewport`), or intersected by any non-modal
+//!   occluder, Rune destroys its `wl_subsurface` (unmapping it immediately while keeping its
+//!   `wl_surface` and [`NativeView::in_window`](super::NativeView::in_window) live) and sets an
+//!   empty input region so no misclipped or clickable surface remains above Rune content.
 //! - **Occupied bit and focus handoff boundaries:** Core Wayland provides no client API to query
 //!   child subsurfaces or move `wl_keyboard` focus into a subsurface on Tab. Apps should declare
 //!   content via [`NativeView::set_occupied`](super::NativeView::set_occupied) for
@@ -63,6 +72,7 @@
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod plan;
 #[doc(hidden)] pub mod rounded_clip;
+#[doc(hidden)] pub mod wayland_plan;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod backend;
@@ -82,6 +92,7 @@
     use std::rc::Rc;
 
     use winit::event_loop::OwnedDisplayHandle;
+    use winit::raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};
 
     use super::super::NativeViewDraw;
     use super::super::focus::{PlatformFocusEvent, ResponderCommand};
@@ -99,6 +110,8 @@
         on_host_focus_change: fn(&mut dyn Any, bool),
         poll: fn(&mut dyn Any),
         sync: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32),
+        sync_wayland: fn(&mut dyn Any, WaylandDisplayHandle, WaylandWindowHandle, &[NativeViewDraw], f32),
+        after_present: fn(&mut dyn Any),
         detach_all: fn(&mut dyn Any),
         detach_destroyed: fn(&mut dyn Any),
         drop_inner: fn(Box<dyn Any>),
@@ -174,6 +187,20 @@
         downcast_mut(inner).sync(window, draws, scale);
     }
 
+    fn sync_wayland_impl(
+        inner: &mut dyn Any,
+        display: WaylandDisplayHandle,
+        handle: WaylandWindowHandle,
+        draws: &[NativeViewDraw],
+        scale: f32,
+    ) {
+        downcast_mut(inner).sync_wayland(display, handle, draws, scale);
+    }
+
+    fn after_present_impl(inner: &mut dyn Any) {
+        downcast_mut(inner).after_present();
+    }
+
     fn detach_all_impl(inner: &mut dyn Any) {
         downcast_mut(inner).detach_all();
     }
@@ -210,6 +237,8 @@
             on_host_focus_change: on_host_focus_change_impl,
             poll: poll_impl,
             sync: sync_impl,
+            sync_wayland: sync_wayland_impl,
+            after_present: after_present_impl,
             detach_all: detach_all_impl,
             detach_destroyed: detach_destroyed_impl,
             drop_inner: drop_inner_impl,
@@ -322,6 +351,38 @@
                 (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
             });
             (h.sync)(inner.as_mut(), window, draws, scale);
+        }
+
+        #[doc(hidden)] pub fn sync_wayland(
+            &mut self,
+            display: WaylandDisplayHandle,
+            handle: WaylandWindowHandle,
+            draws: &[NativeViewDraw],
+            scale: f32,
+        ) {
+            let slot = self.inner.get_mut();
+            if slot.is_none() && draws.is_empty() {
+                return;
+            }
+            let Some(h) = LINUX_NATIVE_VIEW_HOOK.get() else {
+                debug_assert!(
+                    draws.is_empty(),
+                    "NativeViews::sync_wayland dispatched without native view hook registered"
+                );
+                return;
+            };
+            let inner = slot.get_or_insert_with(|| {
+                (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
+            });
+            (h.sync_wayland)(inner.as_mut(), display, handle, draws, scale);
+        }
+
+        #[doc(hidden)] pub fn after_present(&mut self) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.after_present)(inner);
+            }
         }
 
         #[doc(hidden)] pub fn detach_all(&mut self) {

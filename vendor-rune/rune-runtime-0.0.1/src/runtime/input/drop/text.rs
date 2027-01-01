@@ -116,7 +116,11 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn take_over_for_drop(&mut self) -> (FileDragId, Option<(String, Option<DragOperation>)>) {
+        self.cancel_pending_uri_preview_read();
         let prev = self.pointer.file_drag.over.take();
+        if prev.is_some() {
+            self.stop_file_drag_edge_scroll();
+        }
         let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
         let prev_override = prev.and_then(|o| {
             let aim = o.aimed.flatten()?;
@@ -128,7 +132,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn text_target_in_chain(&self, chain: &[usize]) -> Option<Target> {
         chain.iter().copied().find_map(|i| {
             let drop = self.tree.node(i).handlers.drop.as_ref()?;
-            drop.takes_text_drop().then_some(Target { i, files: Vec::new(), rejected: Vec::new(), opaque: true })
+            drop.takes_text_drop().then_some(Target::opaque(i))
         })
     }
 

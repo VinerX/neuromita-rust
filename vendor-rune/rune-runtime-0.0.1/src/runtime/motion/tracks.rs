@@ -76,6 +76,10 @@ mod cold;
     /// the last frame animating.
     non_text_fill_animating: bool,
     live_latched: bool,
+    /// Forces live wall-clock slicing budgets even while `wall_start` is `None`, so tests can
+    /// exercise multi-frame slicing alongside virtual-clock timer sub-stepping.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub force_wall_clock_budgets: bool,
     #[doc(hidden)] pub loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
     #[doc(hidden)] pub retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
@@ -103,6 +107,10 @@ mod cold;
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     #[doc(hidden)] pub ride_dy: HashMap<NodeId, f32>,
+    /// Initial enclosing-row `pinned_after` phase `(scale, phase_pt)` recorded when a node is
+    /// newly mounted with `El::ride_bottom`, keeping its pixel-snap phase aligned with its final
+    /// resting phase once `ride_bottom` is removed at settle.
+    #[doc(hidden)] pub ride_phase_base: HashMap<NodeId, (f32, f64)>,
     /// Last wrapped width and live-layout flag of text following an active frame spring.
     #[doc(hidden)] pub reflow_widths: HashMap<NodeId, ReflowState>,
     #[doc(hidden)] pub wrap_glides: HashMap<NodeId, wrap_glide::WrapGlide>,
@@ -167,6 +175,8 @@ impl MotionState {
             has_secure_nodes: false,
             non_text_fill_animating: false,
             live_latched: false,
+            #[cfg(any(test, feature = "test-helpers"))]
+            force_wall_clock_budgets: false,
             loops: HashMap::default(),
             retreating_shadows: HashMap::default(),
             loop_wake: None,
@@ -179,6 +189,7 @@ impl MotionState {
             order_scratch: Vec::new(),
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
+            ride_phase_base: HashMap::default(),
             reflow_widths: HashMap::default(),
             wrap_glides: HashMap::default(),
             landing_holds: Default::default(),

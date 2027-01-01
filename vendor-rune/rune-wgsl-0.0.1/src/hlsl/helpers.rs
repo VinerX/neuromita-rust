@@ -29,18 +29,19 @@ pub(super) fn collect_hlsl_buffer_structs(
     module: &ValidatedModule,
     out: &mut HashSet<String>,
 ) {
-    match ty {
-        Type::Struct(name) => {
-            if out.insert(name.clone())
-                && let Some(sl) = module.struct_layout(name)
-            {
-                for f in &sl.fields {
-                    collect_hlsl_buffer_structs(&f.ty, module, out);
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Struct(name) => {
+                if out.insert(name.clone())
+                    && let Some(sl) = module.struct_layout(name)
+                {
+                    stack.extend(sl.fields.iter().map(|f| &f.ty));
                 }
             }
+            Type::Array { elem, .. } => stack.push(elem),
+            _ => {}
         }
-        Type::Array { elem, .. } => collect_hlsl_buffer_structs(elem, module, out),
-        _ => {}
     }
 }
 
@@ -147,6 +148,13 @@ pub(super) fn assign_to_bin_op(op: AssignOp) -> BinOp {
         AssignOp::Shr => BinOp::Shr,
         AssignOp::Assign => unreachable!(),
     }
+}
+
+/// FXC miscompiles `-2147483648` to `0x7fffffff`; emit `(-2147483647 - 1)` instead.
+pub(super) const HLSL_I32_MIN: &str = "(-2147483647 - 1)";
+
+pub(super) fn format_hlsl_i32(v: i32) -> String {
+    if v == i32::MIN { HLSL_I32_MIN.to_owned() } else { v.to_string() }
 }
 
 pub(super) fn format_hlsl_f32(v: f64) -> String {

@@ -133,7 +133,7 @@ impl IncrementalConfigKey {
     }
 
     #[inline]
-    fn heap_bytes(&self) -> usize {
+    pub(super) fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.element_features)
     }
 }
@@ -302,7 +302,7 @@ fn tight_edit_bounds(
 }
 
 #[inline]
-fn build_incremental_break_params(
+pub(super) fn build_incremental_break_params(
     shaped: &crate::engine::ShapedParagraph,
     text: &str,
     spec: &TextInput<'_>,
@@ -498,9 +498,10 @@ impl TextSystem {
             || self.incremental_edit.slots.iter().all(Option::is_none)
             || !spec.spans.is_empty()
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
-            || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
-            || spec.code_block != CodeBlockLayout::DEFAULT || spec.style.size <= 0.0
+            || fit || has_indented_blocks || pretty || spec.balance || spec.text_box_trim != crate::TextBoxTrim::None || !spec.line_layouts.is_empty()
+            || spec.code_block != CodeBlockLayout::DEFAULT || spec.word_break != crate::WordBreak::Normal || spec.wrap_trailing_spaces || !spec.has_default_font_extras() || spec.style.size <= 0.0
             || !self.font_state.script_fallbacks.is_empty()
+            || !self.font_state.family_size_adjust.is_empty()
             || (matches!(spec.style.family, Family::Mono | Family::SystemMono) && !text.is_ascii())
         {
             return None;
@@ -538,7 +539,7 @@ impl TextSystem {
                     return None;
                 }
                 let mut routes = Vec::new();
-                fallback::routes_into(inserted, &mut routes);
+                fallback::routes_into_with(inserted, self.font_state.text_emoji_fallback, &mut routes);
                 if !routes.is_empty() { return None; }
             }
             let (ins_ascii, ins_bidi, ins_brack) = scan_text_flags(inserted);
@@ -760,6 +761,7 @@ impl TextSystem {
             if hit || slot.same_commit_diff.is_some_and(|s| s.prev_definite_key == old_key || s.prev_definite_layout_id == old_id) { slot.same_commit_diff = None; }
             if eligible && old_id != 0 && new_id != 0 && slot.layout_id == old_id { slot.last_key = new_key; slot.layout_id = new_id; slot.top2_width = None; }
         }
+        self.stream_append.rebind_moved(old_key, old_id, new_key, new_id, eligible);
     }
 
     /// Rebinds any [`IncrementalEditCache`] slot referencing `old` to `new` after a fractional-`y`
@@ -772,6 +774,7 @@ impl TextSystem {
                 scd.prev_definite_layout_id = new;
             }
         }
+        self.stream_append.rebind_layout_id(old, new);
     }
 }
 

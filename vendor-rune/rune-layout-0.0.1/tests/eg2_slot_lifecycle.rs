@@ -549,6 +549,71 @@ fn stage_unvisited_retire_abort_and_commit_semantics() {
 }
 
 #[test]
+fn rehydrate_slots_restores_mounted_exiting_and_free_slots_and_stages_unvisited_retire() {
+    use rune_layout::RehydrateSlot;
+
+    let mut st = LayoutStore::with_capacity(0);
+    let spec = [
+        RehydrateSlot::Mounted(0),
+        RehydrateSlot::Free,
+        RehydrateSlot::Exiting(42),
+        RehydrateSlot::Free,
+        RehydrateSlot::Mounted(100_000),
+        RehydrateSlot::Mounted(7),
+    ];
+    st.rehydrate_slots(spec.len(), |i| spec[i]);
+
+    assert_eq!(st.slot_len(), 6);
+    assert_eq!(st.live_count(), 3);
+    assert_eq!(st.exiting_count(), 1);
+    assert_eq!(st.resident_count(), 4);
+    assert_eq!(st.slot_of_key(0), Some(SlotId(0)));
+    assert_eq!(st.slot_of_key(42), Some(SlotId(2)));
+    assert_eq!(st.slot_of_key(100_000), Some(SlotId(4)));
+    assert_eq!(st.slot_of_key(7), Some(SlotId(5)));
+    assert!(st.is_slot_exiting(SlotId(2)));
+
+    // First commit after rehydration: existing mounted slots keep their exact `SlotId`, `can_reuse`
+    // is false (`MUTATED_BIT` set), new keys recycle free holes in ascending order, and unvisited
+    // mounted slots stage for retirement while exiting slots stay intact.
+    st.begin_commit();
+    assert!(!st.can_reuse(0, SlotId(0)));
+    assert!(!st.can_reuse(100_000, SlotId(4)));
+    assert_eq!(st.alloc_slot_for_key(100_000), SlotId(4));
+    assert_eq!(st.alloc_slot_for_key(0), SlotId(0));
+    assert_eq!(st.alloc_slot_for_key(99), SlotId(1));
+    assert_eq!(st.alloc_slot_for_key(100), SlotId(3));
+
+    let m0 = st.begin_children();
+    let (s0, d0) = st.sync_node(0, 0, LayoutStyle::default(), None, false, m0, false);
+    assert_eq!(s0, SlotId(0));
+    assert!(d0, "rehydrated mounted slot must re-sync even when authored style matches default");
+    let m4 = st.begin_children();
+    let (s4, d4) = st.sync_node(100_000, 4, fixed_leaf(24.0, 12.0), None, false, m4, false);
+    assert_eq!(s4, SlotId(4));
+    assert!(d4);
+    let m99 = st.begin_children();
+    st.sync_node(99, 1, fixed_leaf(10.0, 10.0), None, false, m99, false);
+    let m100 = st.begin_children();
+    st.sync_node(100, 3, fixed_leaf(10.0, 10.0), None, false, m100, false);
+
+    // Key 7 (SlotId(5)) was not visited so it stages for retirement; exiting key 42 stays untouched.
+    st.stage_unvisited_retire();
+    assert_eq!(st.staged_retire_slots(), &[SlotId(5)]);
+    st.commit_staged_retire();
+
+    assert_eq!(st.slot_of_key(7), None);
+    assert_eq!(st.slot_of_key(0), Some(SlotId(0)));
+    assert_eq!(st.slot_of_key(99), Some(SlotId(1)));
+    assert_eq!(st.slot_of_key(42), Some(SlotId(2)));
+    assert_eq!(st.slot_of_key(100), Some(SlotId(3)));
+    assert_eq!(st.slot_of_key(100_000), Some(SlotId(4)));
+    assert!(st.is_slot_exiting(SlotId(2)));
+    assert_eq!(st.live_count(), 4);
+    assert_eq!(st.exiting_count(), 1);
+}
+
+#[test]
 fn reuse_and_unpark_slots_identity_preserve_slot_indices() {
     let mut st = LayoutStore::new();
     st.begin_commit();
@@ -665,4 +730,97 @@ fn abort_full_commit_and_restore_and_clear_prev_boxes_restore_geometry() {
     assert!(st.box_layout(s2).bit_eq(&b2));
     assert!(st.box_layout(root).bit_eq(&b_root));
     assert!(!st.has_any_box_written());
+}
+
+#[test]
+fn abort_partial_commit_clears_sibling_final_caches_after_speculative_solve() {
+    let col_style = || LayoutStyle::rune_base(FlexDirection::Column);
+    let mut root_style = col_style();
+    root_style.set_size(Size::new(length(400.0), length(400.0)));
+    let mut grow_style = col_style();
+    grow_style.set_flex_grow(1.0);
+    grow_style.set_flex_shrink(1.0);
+    grow_style.set_min_height(LengthPercentageAuto::length(0.0));
+    let mut pill_style = col_style();
+    pill_style.set_position(Position::Absolute);
+    pill_style.set_inset(Rect {
+        left: LengthPercentageAuto::length(0.0),
+        right: LengthPercentageAuto::length(0.0),
+        top: LengthPercentageAuto::AUTO,
+        bottom: LengthPercentageAuto::length(10.0),
+    });
+    pill_style.set_height(length(32.0));
+    let dock_style = col_style();
+    let editor_style = |h: f32| {
+        let mut s = col_style();
+        s.set_height(length(h));
+        s
+    };
+    let room = Size::new(AvailableSpace::Definite(400.0), AvailableSpace::Definite(400.0));
+
+    let sync_full = |st: &mut LayoutStore, editor_h: f32| {
+        st.begin_commit();
+        let mp = st.begin_children();
+        let (pill, pd) = st.sync_node(10, 0, pill_style.clone(), None, false, mp, false);
+        let mi = st.begin_children();
+        st.push_child(pill);
+        let (inner, id) = st.sync_node(11, 1, grow_style.clone(), None, false, mi, pd);
+        let ms = st.begin_children();
+        st.push_child(inner);
+        let (sibling, sd) = st.sync_node(12, 2, grow_style.clone(), None, false, ms, id);
+        let me = st.begin_children();
+        let (editor, ed) = st.sync_node(20, 3, editor_style(editor_h), None, false, me, false);
+        let md = st.begin_children();
+        st.push_child(editor);
+        let (dock, dd) = st.sync_node(21, 4, dock_style.clone(), None, false, md, ed);
+        let mr = st.begin_children();
+        st.push_child(sibling);
+        st.push_child(dock);
+        let (root, _) = st.sync_node(1, 5, root_style.clone(), None, false, mr, sd || dd);
+        st.finish_flatten();
+        (root, sibling, inner, pill, dock, editor)
+    };
+
+    let mut st = LayoutStore::new();
+    let (root, sibling, inner, pill, dock, editor) = sync_full(&mut st, 40.0);
+    st.compute_layout(root, room, zero_leaf);
+    st.clear_box_written();
+    assert_eq!(st.box_layout(sibling).h, 360.0);
+    assert_eq!(st.box_layout(inner).h, 360.0);
+    assert_eq!(st.box_layout(pill).y, 318.0);
+    assert_eq!(st.box_layout(dock).h, 40.0);
+
+    // Speculative partial solve grows `editor` 40 -> 64, shrinking `sibling` and moving `pill` up,
+    // then aborts. Re-solving the rolled-back tree must keep `dock` at 40 (no stale 64 measure).
+    let run_aborted_growth = |st: &mut LayoutStore| {
+        st.begin_partial_commit([editor]);
+        let me = st.begin_children();
+        st.sync_node(20, 3, editor_style(64.0), None, false, me, false);
+        st.mark_dirty_and_ancestors(editor, [dock, root]);
+        st.compute_layout(root, room, zero_leaf);
+        assert_eq!(st.box_layout(pill).y, 294.0);
+        st.abort_partial_commit();
+        assert_eq!(st.box_layout(sibling).h, 360.0);
+        assert_eq!(st.box_layout(inner).h, 360.0);
+        assert_eq!(st.box_layout(pill).y, 318.0);
+        assert_eq!(st.box_layout(dock).h, 40.0);
+    };
+
+    run_aborted_growth(&mut st);
+    st.compute_layout(root, room, zero_leaf);
+    st.clear_box_written();
+    assert_eq!(st.box_layout(dock).h, 40.0);
+    assert_eq!(st.box_layout(sibling).h, 360.0);
+    assert_eq!(st.box_layout(inner).h, 360.0);
+    assert_eq!(st.box_layout(pill).y, 318.0);
+
+    // Now abort a speculative 40 -> 64 growth and immediately run the fallback full commit at 64.
+    // Clean `sibling` must not hit the aborted `PerformLayout` cache with rolled-back child boxes.
+    run_aborted_growth(&mut st);
+    sync_full(&mut st, 64.0);
+    st.compute_layout(root, room, zero_leaf);
+    assert_eq!(st.box_layout(dock).h, 64.0);
+    assert_eq!(st.box_layout(sibling).h, 336.0);
+    assert_eq!(st.box_layout(inner).h, 336.0);
+    assert_eq!(st.box_layout(pill).y, 294.0);
 }

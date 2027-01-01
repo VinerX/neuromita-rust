@@ -193,6 +193,49 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
     assert_eq!(PhysicalDevice16BitStorageFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
     assert_eq!(PhysicalDeviceShaderFloat16Int8Features::default().s_type, StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
+    assert_eq!(PhysicalDeviceMultiviewFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_MULTIVIEW_FEATURES);
+    assert_eq!(PhysicalDeviceMultiviewProperties::default().s_type, StructureType::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES);
+    assert_eq!(RenderPassMultiviewCreateInfo::default().s_type, StructureType::RENDER_PASS_MULTIVIEW_CREATE_INFO);
+    assert_eq!(StructureType::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES.as_raw(), 1_000_094_000);
+    assert_eq!(PhysicalDeviceSubgroupProperties::default().s_type, StructureType::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceMultiviewFeatures>(), 32);
+        assert_eq!(offset_of!(PhysicalDeviceMultiviewFeatures, multiview), 16);
+        assert_eq!(size_of::<PhysicalDeviceMultiviewProperties>(), 24);
+        assert_eq!(offset_of!(PhysicalDeviceMultiviewProperties, max_multiview_view_count), 16);
+        assert_eq!(offset_of!(PhysicalDeviceMultiviewProperties, max_multiview_instance_index), 20);
+        assert_eq!(size_of::<RenderPassMultiviewCreateInfo>(), 64);
+        assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_view_masks), 24);
+        assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_view_offsets), 40);
+        assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_correlation_masks), 56);
+        assert_eq!(size_of::<PhysicalDeviceSubgroupProperties>(), 32);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, subgroup_size), 16);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, supported_stages), 20);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, supported_operations), 24);
+        assert_eq!(offset_of!(PhysicalDeviceSubgroupProperties, quad_operations_in_all_stages), 28);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceMultiviewFeatures>(), 20);
+        assert_eq!(size_of::<PhysicalDeviceMultiviewProperties>(), 16);
+        assert_eq!(size_of::<RenderPassMultiviewCreateInfo>(), 32);
+    }
+    let ded_req = MemoryDedicatedRequirements::default();
+    assert_eq!(ded_req.s_type, StructureType::MEMORY_DEDICATED_REQUIREMENTS);
+    assert_eq!((ded_req.prefers_dedicated_allocation, ded_req.requires_dedicated_allocation), (FALSE, FALSE));
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<MemoryDedicatedRequirements>(), 24);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, prefers_dedicated_allocation), 16);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, requires_dedicated_allocation), 20);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<MemoryDedicatedRequirements>(), 16);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, prefers_dedicated_allocation), 8);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, requires_dedicated_allocation), 12);
+    }
     assert!(props2.p_next.is_null());
 
     // SAFETY: all three structs start with `(StructureType, *mut c_void)` and live on stack.
@@ -271,6 +314,7 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     let d10 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_0, DeviceExtensions::default()) }.unwrap();
     assert!(!d10.has_trim_command_pool());
     assert!(!d10.has_bind_image_memory2());
+    assert!(!d10.has_get_image_memory_requirements2());
     assert!(!d10.has_timeline_semaphore());
     assert!(!d10.has_swapchain());
     assert!(!d10.has_display_timing());
@@ -284,6 +328,7 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     let d11 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_1, dexts) }.unwrap();
     assert!(d11.has_trim_command_pool());
     assert!(d11.has_bind_image_memory2());
+    assert!(d11.has_get_image_memory_requirements2());
     assert!(d11.has_timeline_semaphore());
     assert!(d11.has_swapchain());
     assert!(d11.has_display_timing());
@@ -392,4 +437,284 @@ fn transient_attachment_and_lazy_memory_flags_match_vulkan_spec() {
         | MemoryPropertyFlags::HOST_COHERENT
         | MemoryPropertyFlags::HOST_CACHED;
     assert!(!other_mem.intersects(MemoryPropertyFlags::LAZILY_ALLOCATED));
+}
+
+#[test]
+fn entry_exposes_get_instance_proc_addr_and_external_fence_fd_name() {
+    use core::ffi::{CStr, c_char};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn dummy_fn() {}
+    unsafe extern "system" fn fake_gipa(_inst: InstanceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: caller passes a static NUL-terminated C string literal.
+        if unsafe { CStr::from_ptr(name) } == c"vkCreateInstance" {
+            CALLED.store(true, Ordering::SeqCst);
+            Some(dummy_fn)
+        } else {
+            None
+        }
+    }
+    unsafe extern "system" fn fake_enum_ext(
+        _layer: *const c_char,
+        _count: *mut u32,
+        _props: *mut ExtensionProperties,
+    ) -> Result {
+        Result::SUCCESS
+    }
+    unsafe extern "system" fn fake_create_inst(
+        _info: *const InstanceCreateInfo,
+        _alloc: *const c_void,
+        _out: *mut InstanceHandle,
+    ) -> Result {
+        Result::SUCCESS
+    }
+
+    assert_eq!(KHR_EXTERNAL_FENCE_FD_NAME, c"VK_KHR_external_fence_fd");
+
+    let lib = Arc::new(DynLib::open_self());
+    let entry = Entry::from_raw_for_test(lib, fake_gipa, fake_enum_ext, fake_create_inst);
+    let gipa: PFN_vkGetInstanceProcAddr = entry.get_instance_proc_addr();
+    CALLED.store(false, Ordering::SeqCst);
+    // SAFETY: invokes `fake_gipa` with null instance and a static C string literal.
+    let resolved = unsafe { gipa(InstanceHandle::null(), c"vkCreateInstance".as_ptr()) };
+    assert!(resolved.is_some());
+    assert!(CALLED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn create_with_and_load_handle_errors_null_and_cleanup() {
+    use core::ffi::{CStr, c_char};
+    use core::mem;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    static FAIL_INST_LOAD: AtomicBool = AtomicBool::new(false);
+    static FAIL_DEV_LOAD: AtomicBool = AtomicBool::new(false);
+    static DESTROYED_INST: AtomicU64 = AtomicU64::new(0);
+    static DESTROYED_DEV: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system" fn dummy_fn() {}
+    unsafe extern "system" fn fake_destroy_inst(h: InstanceHandle, _alloc: *const c_void) {
+        DESTROYED_INST.store(h.as_raw(), Ordering::SeqCst);
+    }
+    unsafe extern "system" fn fake_destroy_dev(h: DeviceHandle, _alloc: *const c_void) {
+        DESTROYED_DEV.store(h.as_raw(), Ordering::SeqCst);
+    }
+    unsafe extern "system" fn fake_gdpa(_dev: DeviceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: loader passes static NUL-terminated C string literals.
+        let s = unsafe { CStr::from_ptr(name) };
+        if s == c"vkDestroyDevice" {
+            // SAFETY: type-erasing `fake_destroy_dev` for `PFN_vkVoidFunction`.
+            return Some(unsafe {
+                mem::transmute::<
+                    unsafe extern "system" fn(DeviceHandle, *const c_void),
+                    unsafe extern "system" fn(),
+                >(fake_destroy_dev)
+            });
+        }
+        if FAIL_DEV_LOAD.load(Ordering::SeqCst) && s == c"vkGetDeviceQueue" {
+            return None;
+        }
+        Some(dummy_fn)
+    }
+    unsafe extern "system" fn fake_gipa(_inst: InstanceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: loader passes static NUL-terminated C string literals.
+        let s = unsafe { CStr::from_ptr(name) };
+        if s == c"vkDestroyInstance" {
+            // SAFETY: type-erasing `fake_destroy_inst` for `PFN_vkVoidFunction`.
+            return Some(unsafe {
+                mem::transmute::<
+                    unsafe extern "system" fn(InstanceHandle, *const c_void),
+                    unsafe extern "system" fn(),
+                >(fake_destroy_inst)
+            });
+        }
+        if s == c"vkGetDeviceProcAddr" {
+            // SAFETY: type-erasing `fake_gdpa` for `PFN_vkVoidFunction`.
+            return Some(unsafe {
+                mem::transmute::<PFN_vkGetDeviceProcAddr, unsafe extern "system" fn()>(fake_gdpa)
+            });
+        }
+        if FAIL_INST_LOAD.load(Ordering::SeqCst) && s == c"vkCreateDevice" {
+            return None;
+        }
+        Some(dummy_fn)
+    }
+    unsafe extern "system" fn fake_enum_ext(
+        _layer: *const c_char,
+        _count: *mut u32,
+        _props: *mut ExtensionProperties,
+    ) -> Result {
+        Result::SUCCESS
+    }
+    unsafe extern "system" fn fake_create_inst(
+        _info: *const InstanceCreateInfo,
+        _alloc: *const c_void,
+        _out: *mut InstanceHandle,
+    ) -> Result {
+        Result::SUCCESS
+    }
+
+    let entry = Entry::from_raw_for_test(
+        Arc::new(DynLib::open_self()),
+        fake_gipa,
+        fake_enum_ext,
+        fake_create_inst,
+    );
+    let ici = InstanceCreateInfo::default();
+    let iexts = InstanceExtensions::default();
+
+    DESTROYED_INST.store(0, Ordering::SeqCst);
+    FAIL_INST_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader never dereferences `ici` or invokes returned dummy symbols.
+    let err = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| {
+            Err(Result::ERROR_EXTENSION_NOT_PRESENT)
+        })
+    }
+    .err();
+    assert_eq!(err, Some(Result::ERROR_EXTENSION_NOT_PRESENT));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0);
+
+    // SAFETY: fake loader rejects null handle without calling `vkDestroyInstance`.
+    let null_err = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| Ok(InstanceHandle::null()))
+    }
+    .err();
+    assert_eq!(null_err, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0);
+
+    FAIL_INST_LOAD.store(true, Ordering::SeqCst);
+    // SAFETY: `load_instance` does not destroy a caller-owned handle on load failure.
+    let load_err = unsafe { entry.load_instance(InstanceHandle::from_raw(0x11), API_VERSION_1_0, iexts) }.err();
+    assert_eq!(load_err, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0);
+
+    // SAFETY: `create_instance_with` destroys the newly created handle when table loading fails.
+    let fail_err = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| {
+            Ok(InstanceHandle::from_raw(0x42))
+        })
+    }
+    .err();
+    assert_eq!(fail_err, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0x42);
+
+    FAIL_INST_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader resolves all required instance symbols.
+    let inst = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| {
+            Ok(InstanceHandle::from_raw(0x99))
+        })
+    }
+    .expect("instance load succeeds");
+    assert_eq!(inst.handle().as_raw(), 0x99);
+
+    let phd = PhysicalDevice::from_raw(0x7);
+    let dci = DeviceCreateInfo::default();
+    let dexts = DeviceExtensions::default();
+
+    DESTROYED_DEV.store(0, Ordering::SeqCst);
+    FAIL_DEV_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader propagates callback error without calling `vkDestroyDevice`.
+    let derr = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| {
+            Err(Result::ERROR_FEATURE_NOT_PRESENT)
+        })
+    }
+    .err();
+    assert_eq!(derr, Some(Result::ERROR_FEATURE_NOT_PRESENT));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0);
+
+    // SAFETY: fake loader rejects null device handle without calling `vkDestroyDevice`.
+    let dnull = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| Ok(DeviceHandle::null()))
+    }
+    .err();
+    assert_eq!(dnull, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0);
+
+    FAIL_DEV_LOAD.store(true, Ordering::SeqCst);
+    // SAFETY: `load_device` does not destroy a caller-owned handle on load failure.
+    let dload = unsafe { inst.load_device(DeviceHandle::from_raw(0x22), API_VERSION_1_0, dexts) }.err();
+    assert_eq!(dload, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0);
+
+    // SAFETY: `create_device_with` destroys the newly created handle when table loading fails.
+    let dfail = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| {
+            Ok(DeviceHandle::from_raw(0x55))
+        })
+    }
+    .err();
+    assert_eq!(dfail, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0x55);
+
+    FAIL_DEV_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader resolves all required device symbols.
+    let dev = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| {
+            Ok(DeviceHandle::from_raw(0x88))
+        })
+    }
+    .expect("device load succeeds");
+    assert_eq!(dev.handle().as_raw(), 0x88);
+}
+
+#[test]
+fn fragment_density_map_abi_matches_vulkan_spec() {
+    assert_eq!(EXT_FRAGMENT_DENSITY_MAP_NAME, c"VK_EXT_fragment_density_map");
+    assert_eq!(EXT_FRAGMENT_DENSITY_MAP_2_NAME, c"VK_EXT_fragment_density_map2");
+    assert_eq!(StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT.as_raw(), 1_000_218_000);
+    assert_eq!(StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT.as_raw(), 1_000_218_001);
+    assert_eq!(StructureType::RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT.as_raw(), 1_000_218_002);
+    assert_eq!(StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT.as_raw(), 1_000_332_000);
+    assert_eq!(ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT.as_raw(), 1_000_218_000);
+    assert_eq!(ImageCreateFlags::SUBSAMPLED_EXT.as_raw(), 0x0000_4000);
+    assert_eq!(ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT.as_raw(), 0x0000_0200);
+    assert_eq!(ImageViewCreateFlags::FRAGMENT_DENSITY_MAP_DYNAMIC_EXT.as_raw(), 0x0000_0001);
+    assert_eq!(ImageViewCreateFlags::FRAGMENT_DENSITY_MAP_DEFERRED_EXT.as_raw(), 0x0000_0002);
+    assert_eq!(AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT.as_raw(), 0x0100_0000);
+    assert_eq!(FormatFeatureFlags::FRAGMENT_DENSITY_MAP_EXT.as_raw(), 0x0100_0000);
+    assert_eq!(PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT.as_raw(), 0x0080_0000);
+
+    let f1 = PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
+    let f2 = PhysicalDeviceFragmentDensityMap2FeaturesEXT::default();
+    let props = PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
+    let rp = RenderPassFragmentDensityMapCreateInfoEXT::default();
+    assert_eq!(f1.s_type, StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT);
+    assert_eq!(f2.s_type, StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT);
+    assert_eq!(props.s_type, StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT);
+    assert_eq!(rp.s_type, StructureType::RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT);
+    assert!(f1.p_next.is_null() && f2.p_next.is_null() && props.p_next.is_null() && rp.p_next.is_null());
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapFeaturesEXT>(), 32);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map), 16);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map_dynamic), 20);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map_non_subsampled_images), 24);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMap2FeaturesEXT>(), 24);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMap2FeaturesEXT, fragment_density_map_deferred), 16);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapPropertiesEXT>(), 40);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, min_fragment_density_texel_size), 16);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, max_fragment_density_texel_size), 24);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, fragment_density_invocations), 32);
+        assert_eq!(size_of::<RenderPassFragmentDensityMapCreateInfoEXT>(), 24);
+        assert_eq!(offset_of!(RenderPassFragmentDensityMapCreateInfoEXT, fragment_density_map_attachment), 16);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapFeaturesEXT>(), 20);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map), 8);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapFeaturesEXT, fragment_density_map_non_subsampled_images), 16);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMap2FeaturesEXT>(), 12);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMap2FeaturesEXT, fragment_density_map_deferred), 8);
+        assert_eq!(size_of::<PhysicalDeviceFragmentDensityMapPropertiesEXT>(), 28);
+        assert_eq!(offset_of!(PhysicalDeviceFragmentDensityMapPropertiesEXT, fragment_density_invocations), 24);
+        assert_eq!(size_of::<RenderPassFragmentDensityMapCreateInfoEXT>(), 16);
+        assert_eq!(offset_of!(RenderPassFragmentDensityMapCreateInfoEXT, fragment_density_map_attachment), 8);
+    }
 }

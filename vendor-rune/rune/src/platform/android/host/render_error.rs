@@ -96,6 +96,8 @@ impl Host {
         if let Some(cpu) = &mut self.cpu_surface {
             cpu.detach_surface();
         }
+        #[cfg(feature = "media")]
+        rune_media_av::video::android_bridge::set_android_cpu_renderer_active(false);
     }
 
     #[cfg(not(feature = "cpu-boot"))]
@@ -145,7 +147,12 @@ impl Host {
             .get_or_insert_with(crate::platform::android::surface::cpu::CpuSurface::new);
         // SAFETY: `self.native_window` stays alive until `release_native_window`, which always
         // calls `detach_cpu_surface()` first.
-        unsafe { cpu.attach_native_window(self.native_window, viewport, scale) }
+        let res = unsafe { cpu.attach_native_window(self.native_window, viewport, scale) };
+        #[cfg(feature = "media")]
+        if res.is_ok() {
+            rune_media_av::video::android_bridge::set_android_cpu_renderer_active(true);
+        }
+        res
     }
 
     #[cfg(not(feature = "cpu-boot"))]
@@ -163,7 +170,7 @@ impl Host {
             return;
         }
         let msg = format!("GPU setup failed for Android ({gpu_error}); using the CPU renderer");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Surface,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -182,7 +189,7 @@ impl Host {
             return;
         }
         let msg = format!("android render failed: {message}");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Surface,
             rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -269,6 +276,7 @@ impl Host {
                 let srgb_blend = self.stack.top_srgb_blend();
                 let transparent = self.stack.top_transparent();
                 let present_mode = self.stack.top_present_mode();
+                let features = self.stack.compositor_features();
                 let (res, gpu_replaced) = if let Some(surface) = &mut self.surface {
                     let prev_gpu_gen = surface.gpu_generation();
                     // SAFETY: `self.native_window` is live until `detach_surface` / drop.
@@ -280,10 +288,12 @@ impl Host {
                             srgb_blend,
                             transparent,
                             present_mode,
+                            features,
                         )
                     };
                     (res, surface.gpu_generation() != prev_gpu_gen)
                 } else {
+                    let initial_gpu = self.stack.take_initial_gpu();
                     // SAFETY: `self.native_window` is live until `detach_surface` / drop.
                     let res = unsafe {
                         AndroidSurface::from_native_window(
@@ -293,6 +303,8 @@ impl Host {
                             srgb_blend,
                             transparent,
                             present_mode,
+                            features,
+                            initial_gpu,
                         )
                     }
                     .map(|(surface, size, applied_scale)| {

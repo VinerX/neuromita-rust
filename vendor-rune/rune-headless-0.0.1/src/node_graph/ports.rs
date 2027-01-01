@@ -9,16 +9,17 @@ use rune::{
 };
 
 use super::geometry::port_local_anchor_for_size;
+use super::labels::NodeGraphLabel;
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
-use super::navigation::{ArrowKeys, KeyTarget};
+use super::navigation::KeyTarget;
+use super::node_drag::handle_node_drag;
 use super::state::NodeGraphState;
 use super::types::{
     GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx, PortDirection,
     PortEndpoint, PortSide, PortSpec,
 };
 use super::view::SharedCtx;
-use crate::zoom_pan::DRAG_THRESHOLD;
 
 /// Element key assigned to a mounted node wrapper inside a [`NodeGraph`](super::NodeGraph).
 pub fn node_el_key(graph_key: &str, node_id: &GraphNodeId) -> String {
@@ -217,23 +218,25 @@ pub(super) fn build_node_el(
         drop_target,
     );
 
-    let mut children = Vec::with_capacity(node.ports.len() + 1);
+    let mut children = Vec::with_capacity(if shared.show_ports { node.ports.len() + 1 } else { 1 });
     children.push(body.size(w, h));
-    for port in &node.ports {
-        if let Some(anchor) = port_local_anchor_for_size(node, eff_size, &port.id) {
-            children.push(build_port_el(
-                state,
-                node,
-                port,
-                anchor,
-                selected,
-                scale,
-                default_port_shape,
-                port_style_for,
-                port_renderer,
-                shared,
-                look,
-            ));
+    if shared.show_ports {
+        for port in &node.ports {
+            if let Some(anchor) = port_local_anchor_for_size(node, eff_size, &port.id) {
+                children.push(build_port_el(
+                    state,
+                    node,
+                    port,
+                    anchor,
+                    selected,
+                    scale,
+                    default_port_shape,
+                    port_style_for,
+                    port_renderer,
+                    shared,
+                    look,
+                ));
+            }
         }
     }
 
@@ -257,7 +260,10 @@ pub(super) fn build_node_el(
     } else {
         10 + depth_bias
     };
-    let cursor = if shared.read_only || !node.draggable {
+    let node_draggable = node.draggable;
+    let cursor = if state.box_zoom_mode() {
+        Cursor::Crosshair
+    } else if shared.read_only || !node_draggable {
         if node.selectable { Cursor::Pointer } else { Cursor::Default }
     } else if dragging {
         Cursor::Grabbing
@@ -265,175 +271,33 @@ pub(super) fn build_node_el(
         Cursor::Move
     };
 
-    let nav_hint = match shared.arrow_keys {
-        ArrowKeys::Nudge => "Use arrow keys to move, brackets to switch nodes.",
-        ArrowKeys::Focus => "Use arrow keys or brackets to switch nodes, Alt+arrow keys to move.",
-    };
+    let role_desc = shared.label_text(if is_group {
+        NodeGraphLabel::GroupRole
+    } else {
+        NodeGraphLabel::NodeRole
+    });
+    let node_desc = shared.label_text(NodeGraphLabel::NodeDescription {
+        ports: node.ports.len(),
+        selected,
+        arrow_keys: shared.arrow_keys,
+        read_only: shared.read_only,
+    });
     let mut wrapper = el()
         .key(node_el_key(&shared.graph_key, &node_id))
         .role("group")
-        .role_description(if is_group { "node group" } else { "graph node" })
+        .role_description(role_desc)
         .label(node.title.clone())
-        .description(format!(
-            "{} ports{}. {nav_hint}",
-            node.ports.len(),
-            if selected { ", selected" } else { "" }
-        ))
+        .description(node_desc)
         .position_in_set(index + 1, total_nodes.max(1))
         .absolute(world_pos[0], world_pos[1])
+        .unmirrored()
         .size(w, h)
         .paint_order(order)
         .focusable(true)
         .focus_selected(selected)
         .cursor(cursor)
-        .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
-            let mods = d.press_mods();
-            let additive = mods.shift || mods.cmd || mods.ctrl;
-            let allow_live = drag_ctx.on_change.is_none();
-            let mut changes = Vec::new();
-            let mut should_activate = false;
-            match d.phase {
-                Phase::Down => {
-                    let graph = (drag_ctx.lens)(s.reborrow());
-                    tx.focus(node_el_key(&drag_ctx.graph_key, &drag_id), false);
-                    let already_selected = graph.is_node_selected(&drag_id);
-                    if (additive || !already_selected) && graph.select_node(&drag_id, additive) {
-                        changes.push(graph.selection_change());
-                    }
-                    if !drag_ctx.read_only {
-                        let origins = graph.drag_origins_for(&drag_id);
-                        if !origins.is_empty() {
-                            changes.extend(graph.step_interaction(
-                                NodeGraphEvent::NodeDown { anchor: drag_id.clone(), origins },
-                                tx,
-                                allow_live,
-                                |_| true,
-                            ));
-                        }
-                    }
-                }
-                Phase::Move => {
-                    if !drag_ctx.read_only {
-                        let (snapped, pointer_world, excluded_ids) = {
-                            let graph = (drag_ctx.lens)(s.reborrow());
-                            let sc = graph.scale().max(f32::EPSILON);
-                            let raw = [d.dx / sc, d.dy / sc];
-                            let anchor_origin =
-                                graph.world_position(&drag_id).unwrap_or([0.0, 0.0]);
-                            let pointer_world = [
-                                anchor_origin[0] + d.start_x + raw[0],
-                                anchor_origin[1] + d.start_y + raw[1],
-                            ];
-                            let (snapped, excluded_ids) =
-                                if let NodeGraphPhase::DraggingNodes { origins, .. } = graph.phase()
-                                {
-                                    let ids = origins.iter().map(|(id, _)| id.clone()).collect();
-                                    (graph.compute_drag_delta(origins, raw), ids)
-                                } else {
-                                    (raw, Vec::new())
-                                };
-                            (snapped, pointer_world, excluded_ids)
-                        };
-                        {
-                            let graph = (drag_ctx.lens)(s.reborrow());
-                            changes.extend(graph.step_interaction(
-                                NodeGraphEvent::NodeMove {
-                                    travel_px: [d.dx, d.dy],
-                                    world_delta: snapped,
-                                },
-                                tx,
-                                allow_live,
-                                |_| true,
-                            ));
-                        }
-                        let candidate = {
-                            let graph = (drag_ctx.lens)(s.reborrow());
-                            if graph.phase().is_dragging_nodes() {
-                                graph.hit_test_group(pointer_world, &excluded_ids)
-                            } else {
-                                None
-                            }
-                        };
-                        let drop_target = candidate.filter(|group_id| {
-                            excluded_ids
-                                .iter()
-                                .any(|nid| drag_ctx.validate_reparent(s.as_state_ref(), nid, Some(group_id)))
-                        });
-                        let graph = (drag_ctx.lens)(s.reborrow());
-                        if graph.phase().is_dragging_nodes() {
-                            changes.extend(graph.step_interaction(
-                                NodeGraphEvent::SetDropTarget(drop_target),
-                                tx,
-                                allow_live,
-                                |_| true,
-                            ));
-                        }
-                    }
-                }
-                Phase::Up if d.cancelled() => {
-                    let graph = (drag_ctx.lens)(s.reborrow());
-                    changes.extend(graph.step_interaction(
-                        NodeGraphEvent::NodeCancel,
-                        tx,
-                        allow_live,
-                        |_| true,
-                    ));
-                }
-                Phase::Up => {
-                    let drop_info = {
-                        let graph = (drag_ctx.lens)(s.reborrow());
-                        if let NodeGraphPhase::DraggingNodes { origins, moved: true, .. } =
-                            graph.phase()
-                        {
-                            let sc = graph.scale().max(f32::EPSILON);
-                            let anchor_origin =
-                                graph.world_position(&drag_id).unwrap_or([0.0, 0.0]);
-                            let pointer_world = [
-                                anchor_origin[0] + d.start_x + d.dx / sc,
-                                anchor_origin[1] + d.start_y + d.dy / sc,
-                            ];
-                            let excluded: Vec<GraphNodeId> =
-                                origins.iter().map(|(id, _)| id.clone()).collect();
-                            let candidate = graph.hit_test_group(pointer_world, &excluded);
-                            let changing: Vec<GraphNodeId> = excluded
-                                .into_iter()
-                                .filter(|nid| {
-                                    graph.should_reparent_node_on_drop(nid, candidate.as_ref())
-                                })
-                                .collect();
-                            Some((candidate, changing))
-                        } else {
-                            None
-                        }
-                    };
-                    let was_drag = drop_info.is_some();
-                    if let Some((candidate, changing)) = drop_info {
-                        let accepted: Vec<GraphNodeId> = changing
-                            .into_iter()
-                            .filter(|nid| drag_ctx.validate_reparent(s.as_state_ref(), nid, candidate.as_ref()))
-                            .collect();
-                        let graph = (drag_ctx.lens)(s.reborrow());
-                        changes.extend(
-                            graph.commit_node_drag_with_reparent(&accepted, candidate, tx),
-                        );
-                    } else {
-                        let graph = (drag_ctx.lens)(s.reborrow());
-                        changes.extend(graph.step_interaction(
-                            NodeGraphEvent::NodeUp,
-                            tx,
-                            allow_live,
-                            |_| true,
-                        ));
-                    }
-                    let moved = was_drag || d.dx.hypot(d.dy) >= DRAG_THRESHOLD;
-                    let plain_mods = !mods.shift && !mods.cmd && !mods.ctrl && !mods.alt;
-                    should_activate = !moved && plain_mods && d.clicks == 2;
-                }
-            }
-            drag_ctx.emit(&mut s, changes, tx);
-            if should_activate && let Some(cb) = &drag_ctx.on_node_activate {
-                cb(s, drag_id.clone(), tx);
-            }
+        .on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
+            handle_node_drag(&drag_ctx, &drag_id, node_draggable, s, d, tx);
         }))
         .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
             key_ctx.handle_key(&mut s, KeyTarget::Node(&key_id), ev, tx)
@@ -488,24 +352,29 @@ fn build_port_el(
         hit_size,
     };
 
-    let dir_name = match port.direction {
-        PortDirection::Input => "input",
-        PortDirection::Output => "output",
-    };
-    let hint = if is_kbd_target {
-        ". Press Enter or Space to complete connection."
-    } else {
-        ". Drag or press Enter to connect."
-    };
-    let type_len = port.data_type.as_deref().map_or(0, |t| 7 + t.len());
-    let mut description = String::with_capacity(8 + node.title.len() + type_len + hint.len());
-    description.push_str("On node ");
-    description.push_str(&node.title);
-    if let Some(t) = port.data_type.as_deref() {
-        description.push_str(", type ");
-        description.push_str(t);
+    let visual = port_renderer(port, port_ctx).inert().a11y_hidden();
+    let base = el()
+        .key(port_el_key(&shared.graph_key, &node.id, &port.id))
+        .absolute(anchor[0] - hit_size * 0.5, anchor[1] - hit_size * 0.5)
+        .unmirrored()
+        .size(hit_size, hit_size)
+        .center()
+        .radius(hit_size * 0.5)
+        .child(visual);
+    if shared.read_only {
+        return base.inert().a11y_hidden();
     }
-    description.push_str(hint);
+
+    let accessible_label = shared.label_text(NodeGraphLabel::Port {
+        label: &port.label,
+        direction: port.direction,
+    });
+    let description = shared.label_text(NodeGraphLabel::PortDescription {
+        node: &node.title,
+        data_type: port.data_type.as_deref(),
+        keyboard_target: is_kbd_target,
+        read_only: false,
+    });
 
     let drag_ctx = shared.clone();
     let drag_ep = endpoint.clone();
@@ -513,19 +382,12 @@ fn build_port_el(
     let key_ep = endpoint;
     let port_label = port.label.clone();
 
-    let visual = port_renderer(port, port_ctx).inert().a11y_hidden();
-
-    el().key(port_el_key(&shared.graph_key, &node.id, &port.id))
-        .role("button")
-        .role_description("connection port")
-        .label([port.label.as_str(), " ", dir_name, " port"].concat())
+    base.role("button")
+        .role_description(shared.label_text(NodeGraphLabel::PortRole))
+        .label(accessible_label)
         .description(description)
-        .absolute(anchor[0] - hit_size * 0.5, anchor[1] - hit_size * 0.5)
-        .size(hit_size, hit_size)
-        .center()
-        .radius(hit_size * 0.5)
         .focusable(true)
-        .cursor(if shared.read_only { Cursor::Default } else { Cursor::Crosshair })
+        .cursor(Cursor::Crosshair)
         .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
             handle_port_drag(&drag_ctx, &drag_ep, hit_size, &mut s, d, tx);
         }))
@@ -534,15 +396,11 @@ fn build_port_el(
             let activate = no_mods
                 && (matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " "));
             if activate {
-                if !key_ctx.read_only {
-                    handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, &mut s, tx);
-                    return true;
-                }
-                return false;
+                handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, &mut s, tx);
+                return true;
             }
             key_ctx.handle_key(&mut s, KeyTarget::Port(&key_ep.node), ev, tx)
         }))
-        .child(visual)
         .focus_ring(look.focus_ring_width, 1.0, look.focus_ring)
 }
 
@@ -628,7 +486,7 @@ fn handle_port_drag(
                 graph.step_interaction(NodeGraphEvent::PortDragUp, tx, false, |_| allowed)
             };
             if changes.iter().any(|c| matches!(c, NodeGraphChange::Connect { .. })) {
-                tx.announce("Connected ports", LiveRegion::Polite);
+                tx.announce(ctx.label_text(NodeGraphLabel::AnnounceConnected), LiveRegion::Polite);
             }
             ctx.emit(s, changes, tx);
         }
@@ -660,16 +518,17 @@ fn handle_port_keyboard_connect(
                 |_| true,
             );
             tx.announce(
-                format!(
-                    "Started connection from {port_label}. Focus a target port and press Enter, or Escape to cancel."
-                ),
+                ctx.label_text(NodeGraphLabel::AnnounceConnectionStarted { port: port_label }),
                 LiveRegion::Polite,
             );
         }
         Some(from) if &from == ep => {
             let graph = (ctx.lens)(s.reborrow());
             graph.cancel_interaction(tx);
-            tx.announce("Cancelled connection", LiveRegion::Polite);
+            tx.announce(
+                ctx.label_text(NodeGraphLabel::AnnounceConnectionCancelled),
+                LiveRegion::Polite,
+            );
         }
         Some(from) => {
             let validation = {
@@ -685,12 +544,21 @@ fn handle_port_keyboard_connect(
                     };
                     if let Some(edge) = connected {
                         tx.instant();
-                        tx.announce("Connected ports", LiveRegion::Polite);
+                        tx.announce(
+                            ctx.label_text(NodeGraphLabel::AnnounceConnected),
+                            LiveRegion::Polite,
+                        );
                         ctx.emit(s, vec![NodeGraphChange::Connect { edge }], tx);
                     }
                 }
-                Ok(_) => tx.announce("Connection rejected", LiveRegion::Polite),
-                Err(err) => tx.announce(format!("Cannot connect: {err}"), LiveRegion::Polite),
+                Ok(_) => tx.announce(
+                    ctx.label_text(NodeGraphLabel::AnnounceConnectionRejected),
+                    LiveRegion::Polite,
+                ),
+                Err(err) => tx.announce(
+                    ctx.label_text(NodeGraphLabel::AnnounceConnectionError { error: &err }),
+                    LiveRegion::Polite,
+                ),
             }
         }
     }
