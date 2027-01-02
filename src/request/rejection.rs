@@ -232,6 +232,14 @@ impl ProviderRejection {
         let unsupported =
             hint.starts_with("unsupported parameter:") || hint.starts_with("unsupported value:");
         let field = field.or_else(|| {
+            if status == 400
+                && let Some((prefix, _)) =
+                    hint.split_once(" in the thinking mode must be passed back")
+                && let Some(name) = prefix.split_whitespace().next_back()
+                && name.trim_matches('`') == RejectionField::ReasoningContent.as_str()
+            {
+                return Some(RejectionField::ReasoningContent);
+            }
             if !unsupported {
                 return None;
             }
@@ -285,6 +293,47 @@ impl ProviderRejection {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn missing_reasoning_history_is_identified_without_logging_provider_text() {
+        for field in ["reasoning_content", "`reasoning_content`"] {
+            let body = json!({"error":{
+                "message": format!("The {field} in the thinking mode must be passed back to the API. private"),
+                "param": null,
+                "type": "invalid_request_error"
+            }});
+            let rejection = ProviderRejection::from_response(Some(400), &body.to_string()).unwrap();
+            assert_eq!(rejection.field, Some(RejectionField::ReasoningContent));
+            assert_eq!(rejection.category, RejectionCategory::InvalidParameter);
+            assert!(
+                !serde_json::to_string(&rejection)
+                    .unwrap()
+                    .contains("private")
+            );
+        }
+        for (message, param, expected) in [
+            ("reasoning_content mentioned in user text", None, None),
+            (
+                "reasoning_content_extra in the thinking mode must be passed back",
+                None,
+                None,
+            ),
+            (
+                "reasoning_content ignored; tools must be passed back",
+                None,
+                None,
+            ),
+            (
+                "reasoning_content in the thinking mode must be passed back",
+                Some("tools"),
+                Some(RejectionField::Tools),
+            ),
+        ] {
+            let body = json!({"error":{"message":message,"param":param}});
+            let rejection = ProviderRejection::from_response(Some(400), &body.to_string()).unwrap();
+            assert_eq!(rejection.field, expected);
+        }
+    }
 
     #[test]
     fn provider_session_errors_are_classified_without_echoing_echoed_identifiers() {
