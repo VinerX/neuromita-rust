@@ -169,6 +169,8 @@ impl Entry {
 
 #[derive(Default)]
 struct State {
+    // Virtual jobs have no RequestHandle. Their lifetime spans reconnects until explicit revocation.
+    virtual_generation: CancellationToken,
     // Only the current failed attempt owns the captured game context.
     retry: Option<retry::Failure>,
     hardcore: Option<retry::ExactAttempt>,
@@ -222,6 +224,7 @@ pub(in crate::game_link) struct Hub {
 }
 
 struct DeliveryAttempt {
+    virtual_generation: CancellationToken,
     id: Uuid,
     uid: Uuid,
     durable: bool,
@@ -355,6 +358,7 @@ impl Hub {
 
     pub(in crate::game_link) fn revoke_tasks(&self) {
         let mut state = self.state();
+        std::mem::take(&mut state.virtual_generation).cancel();
         self.clear_retry(&mut state);
         state.hardcore = None;
         for entry in state.requests.values_mut() {
@@ -573,6 +577,7 @@ impl Hub {
                 job,
                 route.clone(),
                 DeliveryAttempt {
+                    virtual_generation: state.virtual_generation.clone(),
                     id,
                     uid,
                     durable,
@@ -754,15 +759,20 @@ impl Hub {
         attempt: DeliveryAttempt,
     ) {
         let DeliveryAttempt {
+            virtual_generation,
             id,
             uid,
             durable,
             connection,
         } = attempt;
         let mut generation_failed = false;
+        let is_virtual = matches!(&job, Job::Cartridge(_) | Job::Observe(..));
         let outcome = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => return,
+            _ = virtual_generation.cancelled(), if is_virtual => {
+                Completion::Frame(route.frame(uid, 1, "CANCELLED", json!({}), Some("Task revoked")))
+            }
             result = async {
                 let frame = match job {
                     Job::Cartridge(generation) => {
@@ -807,7 +817,7 @@ impl Hub {
             } => result,
         };
         let mut state = self.state();
-        let Some(entry) = state.requests.get_mut(&id) else {
+        let Some(entry) = state.requests.get_mut(&id).filter(|entry| entry.uid == uid) else {
             return;
         };
         let mut frame = if entry.available(&api) {
@@ -974,6 +984,21 @@ pub(super) enum Job {
     Cartridge(Box<cartridge_link::Generation>),
     Observe(Box<Observation>, OwnedMutexGuard<()>),
     Recovered(Value),
+}
+
+#[cfg(test)]
+#[test]
+fn virtual_generation_survives_disconnect_but_not_explicit_revocation() {
+    let hub = Hub::default();
+    let active = hub.state().virtual_generation.clone();
+    hub.disconnect_all();
+    assert!(!active.is_cancelled());
+    hub.revoke_tasks();
+    assert!(active.is_cancelled());
+    let next = hub.state().virtual_generation.clone();
+    assert!(!next.is_cancelled());
+    hub.revoke_tasks();
+    assert!(next.is_cancelled());
 }
 
 fn unavailable() -> Value {

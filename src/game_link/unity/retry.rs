@@ -117,6 +117,7 @@ impl Hub {
             Job::Request(handle),
             route,
             DeliveryAttempt {
+                virtual_generation: state.virtual_generation.clone(),
                 id,
                 uid: attempt,
                 durable: false,
@@ -189,6 +190,7 @@ impl Hub {
             Job::Cartridge(Box::new(generation)),
             route,
             DeliveryAttempt {
+                virtual_generation: state.virtual_generation.clone(),
                 id,
                 uid: attempt,
                 durable: false,
@@ -524,6 +526,7 @@ impl Hub {
             Job::Request(handle),
             route,
             DeliveryAttempt {
+                virtual_generation: state.virtual_generation.clone(),
                 id,
                 uid: attempt,
                 durable: true,
