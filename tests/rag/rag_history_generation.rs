@@ -1443,6 +1443,68 @@ async fn both_sources_disabled_skip_vector_models_and_keep_the_active_window() {
 }
 
 #[tokio::test]
+async fn disabled_history_does_not_block_vector_generation_when_memory_search_is_enabled() {
+    use neuromita::{
+        api::CharacterApi,
+        memory::{MemoryCommand, MemoryId, MemoryPriority, MemoryRecord},
+    };
+
+    let _lock = ONE_APP.lock().await;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let app = ApplicationLifecycle::start(config(tx)).await.unwrap();
+    let owner = CharacterApi::get(CharacterId::Crazy).unwrap();
+    let memory = MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, "Orchid on the shelf");
+    owner
+        .edit_memories(
+            owner.memories().await.unwrap(),
+            vec![MemoryCommand::ImportRecord { record: memory }],
+        )
+        .await
+        .unwrap();
+    let archived = ChatApi::publish_message(
+        CharacterId::Crazy,
+        UserInput::new("Orchid in the archive".into()).unwrap(),
+    )
+    .unwrap();
+    let focus =
+        ChatApi::publish_message(CharacterId::Crazy, UserInput::new("Orchid".into()).unwrap())
+            .unwrap();
+    let settings = SettingsApi::snapshot::<HistoryGenerationSettings>().unwrap();
+    SettingsApi::replace(
+        settings.revision,
+        HistoryGenerationSettings {
+            mode: HistoryGenerationMode::Vector,
+            active_messages: 1,
+            search_history: false,
+            search_memory: true,
+            ..settings.value
+        },
+    )
+    .unwrap();
+    let request = ChatApi::reply(ReplyRequest::new(
+        CharacterId::Crazy,
+        focus,
+        RequestSource::Presenter,
+    ))
+    .unwrap();
+    let call = next_call(&mut calls).await;
+    let evidence = call.input.prepared_knowledge.clone().unwrap_or_default();
+    call.reply.send("Confirmed".into()).unwrap();
+    let done = timeout(Duration::from_secs(5), request.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+    assert!(matches!(
+        done.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+    assert!(evidence.contains("Orchid on the shelf"), "{evidence}");
+    assert!(!evidence.contains("Orchid in the archive"), "{evidence}");
+    assert!(!evidence.contains(&archived.0.to_string()), "{evidence}");
+}
+
+#[tokio::test]
 async fn history_off_preserves_local_facts_without_using_the_embedding_provider() {
     use neuromita::{
         api::CharacterApi,

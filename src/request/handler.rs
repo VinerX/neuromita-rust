@@ -491,7 +491,7 @@ impl MessageHandler {
                             ))?;
                             reservation = joint.reservation;
                             selected = joint.text;
-                        } else {
+                        } else if joint_lexical || history_policy.search_history {
                             let config = if joint_lexical { bounds.lexical_candidates() } else { bounds };
                             let history_result = match history_policy.mode {
                                 HistoryGenerationMode::Off => unreachable!(),
