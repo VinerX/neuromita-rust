@@ -510,15 +510,21 @@ mod windows_acceptance {
         if success {
             let receipt = install.join(".neuromita-update/readiness.json");
             let deadline = Instant::now() + Duration::from_secs(12);
-            while !receipt.exists() {
+            let value = loop {
                 assert!(
                     child.try_wait()?.is_none(),
                     "new Windows PE exited before readiness"
                 );
                 assert!(Instant::now() < deadline, "Windows readiness timed out");
+                if receipt.exists() {
+                    match serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt)?) {
+                        Ok(value) => break value,
+                        Err(error) if error.is_eof() => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
                 thread::sleep(Duration::from_millis(40));
-            }
-            let value: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+            };
             assert_eq!(value["nonce"].as_str(), Some(nonce.to_string().as_str()));
             assert_eq!(value["pid"].as_u64(), Some(child.id() as u64));
             activator.complete_health_check(nonce)?;

@@ -760,14 +760,20 @@ fn wait_for_readiness(
                 if !meta.is_file() || redirected(&meta) || meta.len() > 1024 {
                     return Err(HandoffError::NotReady);
                 }
-                let receipt: ReadyReceipt = serde_json::from_slice(&fs::read(path)?)?;
-                if receipt.nonce != nonce
-                    || receipt.pid != child.id()
-                    || receipt.process_identity != identity
-                {
-                    return Err(HandoffError::NotReady);
+                // create_new exposes the file before the child finishes writing it.
+                match serde_json::from_slice::<ReadyReceipt>(&fs::read(path)?) {
+                    Ok(receipt) => {
+                        if receipt.nonce != nonce
+                            || receipt.pid != child.id()
+                            || receipt.process_identity != identity
+                        {
+                            return Err(HandoffError::NotReady);
+                        }
+                        return Ok(());
+                    }
+                    Err(error) if error.is_eof() => {}
+                    Err(error) => return Err(error.into()),
                 }
-                return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1179,12 +1185,12 @@ mod tests {
         let mode = std::env::var("NEUROMITA_TEST_READY_MODE").unwrap();
         let nonce = Uuid::parse_str(&std::env::var("NEUROMITA_TEST_READY_NONCE").unwrap()).unwrap();
         thread::sleep(Duration::from_millis(120));
-        if mode == "valid" || mode == "mismatch" {
+        if matches!(mode.as_str(), "valid" | "mismatch" | "partial") {
             let receipt = ReadyReceipt {
-                nonce: if mode == "valid" {
-                    nonce
-                } else {
+                nonce: if mode == "mismatch" {
                     Uuid::new_v4()
+                } else {
+                    nonce
                 },
                 pid: process::id(),
                 process_identity: current_process_identity().unwrap(),
@@ -1194,9 +1200,14 @@ mod tests {
                 .write(true)
                 .open(file)
                 .unwrap();
-            output
-                .write_all(&serde_json::to_vec(&receipt).unwrap())
-                .unwrap();
+            let bytes = serde_json::to_vec(&receipt).unwrap();
+            if mode == "partial" {
+                output.write_all(&bytes[..1]).unwrap();
+                thread::sleep(Duration::from_millis(250));
+                output.write_all(&bytes[1..]).unwrap();
+            } else {
+                output.write_all(&bytes).unwrap();
+            }
             output.sync_all().unwrap();
         }
         if mode != "exit" {
@@ -1208,6 +1219,7 @@ mod tests {
     fn real_child_readiness_requires_exact_pid_creation_and_nonce() {
         for (mode, timeout, expected) in [
             ("valid", Duration::from_millis(700), "success"),
+            ("partial", Duration::from_secs(2), "success"),
             ("mismatch", Duration::from_millis(700), "not-ready"),
             ("none", Duration::from_millis(250), "timeout"),
             ("exit", Duration::from_millis(700), "not-ready"),
