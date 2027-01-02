@@ -399,7 +399,10 @@ fn composer(s: &State) -> El {
             .build()
         }))
         .child(spacer())
-        .child(label("Shift + Enter", 10.0, 450.0, SUBTLE).truncate())
+        .children(
+            (!s.group_busy() && s.chat().conversation().active_request().is_none())
+                .then(|| label("Shift + Enter", 10.0, 450.0, SUBTLE).truncate()),
+        )
         .child(request_progress::send_button(s));
     let border = if s.sandbox_composer_accent() {
         ACCENT_BORDER

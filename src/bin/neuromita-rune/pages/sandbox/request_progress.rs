@@ -99,6 +99,17 @@ fn game_text(s: &State, request: &RequestVisual, name: String, text: &str) -> El
         .child(spacer())
 }
 
+fn stop_button(s: &State, key: &str, enabled: bool) -> rune_kit::headless::Button {
+    sk::button_enabled(
+        key,
+        s.t(strings::chat_cancel()),
+        Some('\u{f04d}'),
+        false,
+        enabled,
+        |v| v.h(32.0),
+    )
+}
+
 pub(super) fn game_status(s: &State) -> Option<El> {
     let request = s.live_game_progress()?;
     let scope = s.chat_surface_stamp();
@@ -116,16 +127,9 @@ pub(super) fn game_status(s: &State) -> Option<El> {
             .child(dots())
             .children(request.game_stop().map(|(id, source)| {
                 let intent = RequestIntent::Cancel(id, source);
-                icon_button(
-                    "game-request-stop",
-                    s.t(strings::chat_cancel()),
-                    '\u{f04d}',
-                    28.0,
-                    true,
-                    false,
-                )
-                .on_press(move |s: &mut State| s.request_intent(scope, intent))
-                .build()
+                stop_button(s, "game-request-stop", true)
+                    .on_press(move |s: &mut State| s.request_intent(scope, intent))
+                    .build()
             })),
     )
 }
@@ -386,23 +390,13 @@ pub(super) fn send_button(s: &State) -> El {
     let scope = s.chat_surface_stamp();
     if s.group_busy() {
         let intent = s.group_attempt().map(RequestIntent::CancelGroup);
-        return icon_button(
-            "chat-send",
-            s.t(strings::chat_cancel()),
-            '\u{f04d}',
-            36.0,
-            s.sandbox_live() && intent.is_some(),
-            false,
-        )
-        .on_press(move |s: &mut State| {
-            if let Some(intent) = intent {
-                s.request_intent(scope, intent);
-            }
-        })
-        .build()
-        .radius(9.0)
-        .fill(c(CONTROL))
-        .hover_fill(c(ACCENT_SOFT));
+        return stop_button(s, "chat-send", s.sandbox_live() && intent.is_some())
+            .on_press(move |s: &mut State| {
+                if let Some(intent) = intent {
+                    s.request_intent(scope, intent);
+                }
+            })
+            .build();
     }
     if let Some(request) = s.chat().conversation().active_request() {
         let id = request.metadata.id;
@@ -410,19 +404,11 @@ pub(super) fn send_button(s: &State) -> El {
         let can_cancel = s.sandbox_live()
             && request.snapshot.can_cancel()
             && request.snapshot.cancel_reason.is_none();
-        return icon_button(
-            "chat-send",
-            s.t(strings::chat_cancel()),
-            '\u{f04d}',
-            36.0,
-            can_cancel,
-            false,
-        )
-        .on_press(move |s: &mut State| s.request_intent(scope, RequestIntent::Cancel(id, source)))
-        .build()
-        .radius(9.0)
-        .fill(c(CONTROL))
-        .hover_fill(c(ACCENT_SOFT));
+        return stop_button(s, "chat-send", can_cancel)
+            .on_press(move |s: &mut State| {
+                s.request_intent(scope, RequestIntent::Cancel(id, source))
+            })
+            .build();
     }
     let binding = s.submit_binding();
     let ready = binding.is_some();

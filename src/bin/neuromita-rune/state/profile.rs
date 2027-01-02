@@ -427,7 +427,7 @@ pub(in crate::desktop) fn panel(s: &State) -> El {
                     ))));
                     for &id in review.skipped_ids() {
                         let reason=match review.skip_reason(id) {
-                            "oauth"=>s.t(i18n("rune.python.skip.oauth","ChatGPT Plan требует входа через OAuth. Этот режим пока недоступен.")),
+                            "oauth"=>s.t(i18n("rune.python.skip.oauth","Пресет ChatGPT Plan пропущен. Rune пока не поддерживает его способ входа. Для других пресетов вход в ChatGPT не нужен.")),
                             "key"=>s.t(i18n("rune.python.skip.key","В исходном пресете нет ключа Gemini.")),
                             "model"=>s.t(i18n("rune.python.skip.model","В исходном пресете не выбрана модель.")),
                             _=>s.t(i18n("rune.python.skip.other","Проверьте протокол и настройки модели.")),

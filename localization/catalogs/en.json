@@ -5190,8 +5190,8 @@
     "translation": "No compatible presets. Check Python protocols, credentials and model options."
   },
   "rune.python.skip.oauth": {
-    "source": "ChatGPT Plan требует входа через OAuth. Этот режим пока недоступен.",
-    "translation": "ChatGPT Plan requires OAuth sign-in, which is currently unavailable."
+    "source": "Пресет ChatGPT Plan пропущен. Rune пока не поддерживает его способ входа. Для других пресетов вход в ChatGPT не нужен.",
+    "translation": "Skipped ChatGPT Plan because Rune does not yet support its sign-in method. Other presets do not require ChatGPT sign-in."
   },
   "rune.python.skip.key": {
     "source": "В исходном пресете нет ключа Gemini.",
