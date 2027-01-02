@@ -186,6 +186,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protected_rag_priority_change_does_not_abort_prompt_initialization() {
+        let seed = |text: &str| MemoryCommand::SeedFromPrompt {
+            priority: MemoryPriority::High,
+            content: text.into(),
+            entities: Vec::new(),
+            rag_only: true,
+            days_before_start: None,
+        };
+        for protected in [true, false] {
+            let mut book = CharacterMemories::default();
+            let mut saved = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, "saved");
+            saved.kind = MemoryKind::RagOnly;
+            saved.protected = protected;
+            book.apply_committed(&MemoryChange::Upsert(saved.clone()))
+                .unwrap();
+            let commands = [seed("saved"), seed("independent")];
+            let changes = book.resolve_prompt(&commands, None).unwrap();
+            for change in changes {
+                book.apply_committed(&change).unwrap();
+            }
+            if !protected {
+                saved.priority = MemoryPriority::High;
+            }
+            assert_eq!(book.records[&saved.id], saved);
+            assert_eq!(book.records.len(), 2);
+            assert!(book.resolve_prompt(&commands, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn retained_visibility_wins_without_blocking_unrelated_seeds() {
         let seed = |text: &str, rag_only| MemoryCommand::SeedFromPrompt {
             priority: MemoryPriority::High,

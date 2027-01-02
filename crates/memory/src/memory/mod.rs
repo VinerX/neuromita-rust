@@ -1026,14 +1026,12 @@ impl CharacterMemories {
                         if matches.next().is_some() {
                             return Err("ambiguous exact seeded memory match");
                         }
-                        if previous.state == MemoryState::Active
-                            && (!rag_only || previous.priority == *priority)
-                            && (lore_date.is_none() || previous.lore_date == lore_date)
+                        if previous.protected
+                            || (previous.state == MemoryState::Active
+                                && (!rag_only || previous.priority == *priority)
+                                && (lore_date.is_none() || previous.lore_date == lore_date))
                         {
                             continue;
-                        }
-                        if previous.protected {
-                            return Err("protected memory cannot be re-seeded");
                         }
                         if previous.kind == MemoryKind::Fact
                             && previous.state == MemoryState::Forgotten

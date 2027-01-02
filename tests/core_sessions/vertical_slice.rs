@@ -740,11 +740,12 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
 #[tokio::test]
 async fn conflicting_prompt_seed_preserves_retained_memory_and_reaches_provider() {
     use neuromita::{
-        memory::{MemoryCommand, MemoryKind, MemoryPriority},
+        memory::{MemoryCommand, MemoryId, MemoryKind, MemoryPriority, MemoryRecord},
         prompts::PromptCatalog,
     };
 
     const CONTENT: &str = "Synthetic retained memory";
+    const LOCKED: &str = "Protected lookup record";
     let _serial = CORE_TEST_MUTEX.lock().await;
     let mut server = GeminiServer::start().await;
     let root = std::env::temp_dir().join(format!("neuromita-seed-conflict-{}", Uuid::new_v4()));
@@ -755,7 +756,7 @@ async fn conflicting_prompt_seed_preserves_retained_memory_and_reaches_provider(
         std::fs::write(set.join("main_template.txt"), "[<init.script>]\nFixture").unwrap();
         std::fs::write(
             set.join("init.script"),
-            format!("SEED_MEMORY High | Earlier declaration\nSEED_RAG_MEMORY High | {CONTENT}\n"),
+            format!("SEED_MEMORY High | Earlier declaration\nSEED_RAG_MEMORY High | {CONTENT}\nSEED_RAG_MEMORY High | {LOCKED}\n"),
         )
         .unwrap();
     }
@@ -786,7 +787,7 @@ async fn conflicting_prompt_seed_preserves_retained_memory_and_reaches_provider(
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     let clean_memory = api.characters.memories(CharacterId::Crazy).await.unwrap();
-    assert_eq!(clean_memory.records().len(), 2);
+    assert_eq!(clean_memory.records().len(), 3);
     assert!(
         clean_memory
             .records()
@@ -796,15 +797,21 @@ async fn conflicting_prompt_seed_preserves_retained_memory_and_reaches_provider(
 
     let character = CharacterId::Cappie;
     let empty = api.characters.memories(character).await.unwrap();
+    let mut locked = MemoryRecord::fact(MemoryId::new(), MemoryPriority::Normal, LOCKED);
+    locked.kind = MemoryKind::RagOnly;
+    locked.protected = true;
     let retained = api
         .characters
         .edit_memories(
             character,
             empty,
-            vec![MemoryCommand::Add {
-                priority: MemoryPriority::Normal,
-                content: CONTENT.into(),
-            }],
+            vec![
+                MemoryCommand::Add {
+                    priority: MemoryPriority::Normal,
+                    content: CONTENT.into(),
+                },
+                MemoryCommand::ImportRecord { record: locked },
+            ],
         )
         .await
         .unwrap()
@@ -824,8 +831,10 @@ async fn conflicting_prompt_seed_preserves_retained_memory_and_reaches_provider(
         RequestState::Finished(RequestOutcome::Success(_))
     ));
     let after = api.characters.memories(character).await.unwrap();
-    assert_eq!(after.records().len(), 2);
-    assert!(after.records().contains(&retained.records()[0]));
+    assert_eq!(after.records().len(), 3);
+    for saved in retained.records() {
+        assert!(after.records().contains(saved));
+    }
     assert!(
         after
             .records()
