@@ -1267,6 +1267,27 @@ impl PresetCatalog {
         credentials: Option<&CredentialEdit<'_>>,
     ) -> Result<(), PresetCatalogError> {
         value.validate()?;
+        // Keep old catalogs editable, but never introduce a new unusable fallback.
+        for (id, record) in &value.entries {
+            for fallback in &record.resilience.fallbacks {
+                let target = fallback.preset_id;
+                if matches!(
+                    value.entries[&target].definition,
+                    PresetDefinition::Unconfigured
+                ) && !(previous
+                    .entries
+                    .get(id)
+                    .is_some_and(|old| old.resilience.fallbacks.contains(fallback))
+                    && previous.entries.get(&target).is_some_and(|old| {
+                        matches!(old.definition, PresetDefinition::Unconfigured)
+                    }))
+                {
+                    return Err(PresetCatalogError::Invalid(
+                        "fallback preset must be configured".into(),
+                    ));
+                }
+            }
+        }
         let old_keys = previous.local_credentials();
         let new_keys = value.local_credentials();
         for name in new_keys
@@ -2199,6 +2220,26 @@ mod tests {
             }
         });
         assert_eq!(fixture.keys().len(), 1);
+    }
+
+    #[test]
+    fn fallback_must_be_configured_before_linking_and_remain_configured() {
+        let fixture = CredentialFixture::new();
+        let catalog = fixture.catalog();
+        let mut blank = example("blank");
+        blank.definition = PresetDefinition::Unconfigured;
+        let backup = catalog.create(blank.clone()).unwrap();
+        let main = catalog.create(example("main")).unwrap();
+        let mut linked = example("main");
+        linked
+            .resilience
+            .fallbacks
+            .push(super::super::FallbackPreset { preset_id: backup });
+        assert!(catalog.update(main, linked.clone()).is_err());
+        catalog.update(backup, example("backup")).unwrap();
+        catalog.update(main, linked).unwrap();
+        assert!(catalog.update(backup, blank).is_err());
+        assert!(catalog.configured(backup).unwrap());
     }
 
     #[test]

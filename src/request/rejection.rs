@@ -187,6 +187,12 @@ impl ProviderRejection {
     fn classify(status: u16, error: &Value) -> Self {
         use RejectionCategory as C;
         use RejectionCode as K;
+        let status = error["code"]
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .or_else(|| error["code"].as_str()?.parse::<u16>().ok())
+            .filter(|code| (200..300).contains(&status) && matches!(code, 429 | 503))
+            .unwrap_or(status);
         let details = error["details"].as_array().into_iter().flatten();
         let code = error["code"]
             .as_str()
@@ -472,5 +478,41 @@ mod tests {
                 .category,
             RejectionCategory::ContextLength
         );
+    }
+
+    #[test]
+    fn overloaded_provider_codes_inside_success_responses_keep_their_category() {
+        assert_eq!(
+            ProviderRejection::from_response(Some(429), r#"{"error":{"code":503}}"#)
+                .unwrap()
+                .category,
+            RejectionCategory::RateLimit
+        );
+        for (status, category) in [
+            (429, RejectionCategory::RateLimit),
+            (503, RejectionCategory::ServiceUnavailable),
+        ] {
+            let body = json!({"error":{"code":status,"message":"private overload"}});
+            assert_eq!(
+                ProviderRejection::from_response(Some(200), &body.to_string())
+                    .unwrap()
+                    .category,
+                category
+            );
+            let sse = format!("data: {body}\n\n");
+            assert_eq!(
+                ProviderRejection::from_response(Some(200), &sse)
+                    .unwrap()
+                    .category,
+                category
+            );
+            let string_code = format!("data: {{\"error\":{{\"code\":\"{status}\"}}}}\n\n");
+            assert_eq!(
+                ProviderRejection::from_response(Some(200), &string_code)
+                    .unwrap()
+                    .category,
+                category
+            );
+        }
     }
 }

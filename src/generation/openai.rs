@@ -735,6 +735,14 @@ fn chat_tool_calls(message: &Value) -> Result<Option<&[Value]>, GenerationError>
     }
 }
 
+fn responses_incomplete_reason(response: &Value) -> Option<&'static str> {
+    match response["incomplete_details"]["reason"].as_str()? {
+        "max_output_tokens" => Some("length"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    }
+}
+
 fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, StreamRejection> {
     let value: Value = serde_json::from_str(data)
         .map_err(|_| GenerationError::Response("invalid OpenAI SSE JSON".into()))?;
@@ -766,9 +774,10 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, St
                     });
             }
             Some("response.incomplete") => {
-                return Err(StreamRejection::incomplete(GenerationError::Response(
-                    "Responses stream failed or proposed unsupported output".into(),
-                )));
+                return Err(StreamRejection::incomplete(
+                    GenerationError::Response("Responses stream incomplete".into()),
+                    responses_incomplete_reason(&value["response"]),
+                ));
             }
             Some("response.failed" | "error" | "response.refusal.delta") => {
                 return Err(GenerationError::Response(
@@ -879,12 +888,15 @@ fn stream_event(data: &str, protocol: OpenAiProtocol) -> Result<StreamUpdate, St
                 .into();
             if let Some(reason) = choice["finish_reason"].as_str() {
                 if reason != "stop" && reason != "tool_calls" {
-                    let error =
-                        GenerationError::Response(format!("chat stream finished: {reason}"));
-                    return Err(if reason == "length" {
-                        StreamRejection::incomplete(error)
-                    } else {
-                        error.into()
+                    let error = GenerationError::Response(
+                        "chat stream did not complete successfully".into(),
+                    );
+                    return Err(match reason {
+                        "length" => StreamRejection::incomplete(error, Some("length")),
+                        "content_filter" => {
+                            StreamRejection::incomplete(error, Some("content_filter"))
+                        }
+                        _ => error.into(),
                     });
                 }
                 update.finish_reason = Some(reason.into());
@@ -929,7 +941,10 @@ fn observe(bytes: &[u8], protocol: OpenAiProtocol) -> ResponseMetadata {
     ResponseMetadata {
         answer_text: answer.map(Arc::from),
         finish_reason: (if responses {
-            body["status"].as_str()
+            match body["status"].as_str() {
+                Some("incomplete") => responses_incomplete_reason(&body).or(Some("incomplete")),
+                status => status,
+            }
         } else {
             body["choices"][0]["finish_reason"].as_str()
         })
@@ -1581,6 +1596,33 @@ mod tests {
         let step = stream_event(&end.to_string(), OpenAiProtocol::Compatible).unwrap();
         assert!(step.terminal && step.native.is_none());
         assert_eq!(step.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn incomplete_responses_keep_only_known_causes_in_stream_diagnostics() {
+        for (cause, expected) in [
+            ("max_output_tokens", Some("length")),
+            ("content_filter", Some("content_filter")),
+            ("PRIVATE_REASON", None),
+        ] {
+            let body = json!({"status":"incomplete","incomplete_details":{"reason":cause}});
+            let metadata = observe(body.to_string().as_bytes(), OpenAiProtocol::Responses);
+            assert_eq!(
+                metadata.finish_reason.as_deref(),
+                expected.or(Some("incomplete"))
+            );
+            let frame = json!({"type":"response.incomplete","response":body});
+            let rejected = stream_event(&frame.to_string(), OpenAiProtocol::Responses)
+                .err()
+                .unwrap();
+            assert_eq!(rejected.finish_reason, expected);
+            let frame = json!({"choices":[{"index":0,"finish_reason":expected.unwrap_or(cause)}]});
+            let rejected = stream_event(&frame.to_string(), OpenAiProtocol::Compatible)
+                .err()
+                .unwrap();
+            assert_eq!(rejected.finish_reason, expected);
+            assert!(!format!("{rejected:?}").contains("PRIVATE_REASON"));
+        }
     }
 
     #[test]

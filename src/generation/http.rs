@@ -62,13 +62,15 @@ pub(crate) struct StreamResult {
 pub(super) struct StreamRejection {
     error: GenerationError,
     pub(super) detail: ProviderFailureDetail,
+    pub(super) finish_reason: Option<&'static str>,
 }
 
 impl StreamRejection {
-    pub(super) fn incomplete(error: GenerationError) -> Self {
+    pub(super) fn incomplete(error: GenerationError, finish_reason: Option<&'static str>) -> Self {
         Self {
             error,
             detail: ProviderFailureDetail::IncompleteAnswer,
+            finish_reason,
         }
     }
 }
@@ -78,6 +80,7 @@ impl From<GenerationError> for StreamRejection {
         Self {
             error,
             detail: ProviderFailureDetail::InvalidStream,
+            finish_reason: None,
         }
     }
 }
@@ -460,6 +463,9 @@ pub(super) async fn send_sse<E: Into<StreamRejection>>(
                         }
                         Err(error) => {
                             let rejection: StreamRejection = error.into();
+                            if let Some(reason) = rejection.finish_reason {
+                                finish_reason = Some(reason.to_owned());
+                            }
                             failure = Some(rejection.error);
                             detail = Some(rejection.detail);
                             break;
