@@ -970,13 +970,12 @@ fn knowledge_policy(
 fn history_continuity(s: &State, v: &AppSettings) -> El {
     let history = v.history_generation;
     let topic = history.continuity;
-    if history.mode == HistoryGenerationMode::Off {
+    if history.mode == HistoryGenerationMode::Off
+        || !(history.search_history || history.search_memory)
+    {
         return rune::el();
     }
-    if !super::super::features::knowledge::KnowledgeFeature::joint_search(
-        history.mode,
-        v.native_knowledge.0.is_some(),
-    ) {
+    if !history.supports_continuity(v.native_knowledge.0.is_some()) {
         return sk::hint(s.t(i18n("rune.controls.rag-topic-mode", "Для удержания темы выберите Vector или Fusion с моделью эмбеддингов либо Keyword или FTS без неё.")));
     }
     let mut body = col().w_full().gap(8.0).child(models_toggle(

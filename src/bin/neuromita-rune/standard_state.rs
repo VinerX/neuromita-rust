@@ -950,10 +950,10 @@ impl ModelsEdit {
                 Some(Section::History(history))
             }
             Self::TopicEnabled { observed }
-                if KnowledgeFeature::joint_search(
-                    values.history_generation.mode,
-                    values.native_knowledge.0.is_some(),
-                ) && values.history_generation.continuity.enabled == observed =>
+                if values
+                    .history_generation
+                    .supports_continuity(values.native_knowledge.0.is_some())
+                    && values.history_generation.continuity.enabled == observed =>
             {
                 let mut history = values.history_generation;
                 history.continuity.enabled = !observed;
@@ -1061,10 +1061,9 @@ impl State {
                         v.history_generation.mode != HistoryGenerationMode::Off
                     }
                     Number::RagTopicTurns | Number::RagTopicRecords | Number::RagTopicDecay => {
-                        KnowledgeFeature::joint_search(
-                            v.history_generation.mode,
-                            v.native_knowledge.0.is_some(),
-                        ) && v.history_generation.continuity.enabled
+                        v.history_generation
+                            .supports_continuity(v.native_knowledge.0.is_some())
+                            && v.history_generation.continuity.enabled
                     }
                     Number::RagTailMessages | Number::RagTailChars => {
                         v.history_generation.mode != HistoryGenerationMode::Off
@@ -1861,6 +1860,43 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topic_edit_follows_the_active_retrieval_sources() {
+        let mut settings = AppSettings::initial_profile();
+        let toggle = |values: &AppSettings| {
+            ModelsEdit::TopicEnabled {
+                observed: values.history_generation.continuity.enabled,
+            }
+            .candidate(values)
+            .is_some()
+        };
+        settings.history_generation.mode = HistoryGenerationMode::Keyword;
+        settings.history_generation.search_history = true;
+        settings.history_generation.search_memory = true;
+        assert!(toggle(&settings));
+        settings.native_knowledge.0 = Some(NativeKnowledgeSelection {
+            embedding: neuromita::settings::InstalledWorkerReference {
+                package_id: "semantic".into(),
+                model_id: "fixture".into(),
+            },
+            cache_entries: 1024,
+            fusion: FusionMode::Union,
+            reranker: None,
+        });
+        for mode in [HistoryGenerationMode::Keyword, HistoryGenerationMode::Fts] {
+            settings.history_generation.mode = mode;
+            settings.history_generation.search_memory = true;
+            assert!(!toggle(&settings));
+            settings.history_generation.search_memory = false;
+            assert!(toggle(&settings));
+        }
+        settings.history_generation.mode = HistoryGenerationMode::Vector;
+        assert!(toggle(&settings));
+        settings.history_generation.search_history = false;
+        assert!(!toggle(&settings));
+    }
+
     #[test]
     fn memory_profile_and_forgetting_are_independent_revision_checked_edits() {
         use neuromita::settings::MemoryProfile;

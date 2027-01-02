@@ -740,6 +740,15 @@ fn history_runtime_is_loaded_only_for_model_backed_searches() {
 }
 
 impl HistoryGenerationSettings {
+    /// Continuity needs a single ranking shared by all enabled sources.
+    pub fn supports_continuity(&self, has_embedding: bool) -> bool {
+        if self.mode == HistoryGenerationMode::Off || !(self.search_history || self.search_memory) {
+            return false;
+        }
+        let semantic = has_embedding && self.requires_model_runtime();
+        self.mode.vector() == semantic
+    }
+
     pub(crate) fn for_generation(mut self) -> Self {
         if self.mode.vector() && !self.search_history && !self.search_memory {
             // Disabling both sources must not expose the archived turns to the model.
