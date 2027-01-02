@@ -61,6 +61,12 @@ pub struct ChatPresenter {
 }
 
 impl ChatPresenter {
+    pub(super) async fn wait_for_reply_trace(&self, id: RequestId) {
+        if let Some(record) = self.api.registry.get(id) {
+            let _ = record.handle().wait().await;
+        }
+    }
+
     pub(super) fn archived_reply_text(
         &self,
         id: RequestId,

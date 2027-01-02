@@ -1073,6 +1073,19 @@ fn game_request_progress_tracks_retrieval_until_model_generation() {
 }
 
 #[test]
+fn all_mitas_explains_how_to_enable_the_composer() {
+    let (mut rt, _, _) = stream_runtime((1120.0, 680.0), 1.0, 1);
+    for all in [true, false] {
+        rt.update(|s, _| s.sandbox_ui.set_all_mitas_history(all));
+        rt.frame(0.016);
+        rt.settle_all();
+        frame(&mut rt);
+        assert_eq!(rt.presented("sandbox-choose-mita").is_some(), all);
+        assert_eq!(rt.presented("chat-composer").is_some(), !all);
+    }
+}
+
+#[test]
 fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
     let (mut rt, origin, mut current) = stream_runtime((1120.0, 680.0), 1.0, 1);
     let game = RequestSource::Game(uuid::Uuid::new_v4());
@@ -1116,6 +1129,7 @@ fn game_request_progress_tracks_text_and_voice_without_sandbox_actions() {
             visible,
             "revision {revision}"
         );
+        assert!(rt.presented("sandbox-choose-mita").is_none());
         assert!(rt.presented("chat-composer").is_none());
         assert!(rt.presented("sandbox-request-status").is_none());
         assert_eq!(

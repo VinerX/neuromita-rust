@@ -1159,9 +1159,7 @@ async fn observe_input(
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadReplyText(ticket, selection, event, request, compact)) => {
                     let history = administration.conversation.clone();
-                    background_jobs.reply_text(ticket, event, move || {
-                        history.archived_reply_text(selection, event, request, compact)
-                    });
+                    background_jobs.reply_text(ticket, event, history.reply_text_when_ready(selection, event, request, compact));
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => conversation.read_message_image(origin, fence, event, part, ticket, publish).await,

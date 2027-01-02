@@ -1432,6 +1432,23 @@ impl ConversationPresenter {
         })
     }
 
+    pub async fn reply_text_when_ready(
+        self,
+        selection: TimelineSelection,
+        event: crate::timeline::EventId,
+        request: RequestId,
+        compact: bool,
+    ) -> Option<String> {
+        // The message can be visible during speech synthesis, before the trace is complete.
+        self.chat.wait_for_reply_trace(request).await;
+        tokio::task::spawn_blocking(move || {
+            self.archived_reply_text(selection, event, request, compact)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub fn archived_reply_text(
         &self,
         selection: TimelineSelection,

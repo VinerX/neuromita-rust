@@ -69,11 +69,11 @@ impl BackgroundJobs {
         &mut self,
         ticket: Uuid,
         event: EventId,
-        work: impl FnOnce() -> Option<String> + Send + 'static,
+        work: impl Future<Output = Option<String>> + Send + 'static,
     ) {
         self.tasks
-            .start_blocking(BackgroundKey::ReplyText(ticket, event), move || {
-                Ok(Update::ReplyText(ticket, event, work()))
+            .start(BackgroundKey::ReplyText(ticket, event), async move {
+                Ok(Update::ReplyText(ticket, event, work.await))
             });
     }
 
@@ -254,7 +254,7 @@ mod tests {
         let read = Uuid::new_v4();
         let event = EventId(Uuid::new_v4());
         let remove = Uuid::new_v4();
-        jobs.reply_text(read, event, || panic!("archive panic"));
+        jobs.reply_text(read, event, async { panic!("archive panic") });
         jobs.remove_archive_copy(remove, std::future::pending());
         assert!(matches!(
             jobs.next().await,

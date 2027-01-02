@@ -3996,6 +3996,10 @@
     "source": "Просмотр",
     "translation": "Viewing as"
   },
+  "rune.conversation.choose-mita": {
+    "source": "Чтобы написать сообщение, выберите Миту в списке сверху.",
+    "translation": "To send a message, select a Mita from the list above."
+  },
   "rune.conversation.game-readonly": {
     "source": "Игровая история доступна только для чтения. Режим задаёт Unity. Выбор персонажа меняет только просмотр.",
     "translation": "Game history is read-only. Unity sets the mode. Selecting a character only changes the view."

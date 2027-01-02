@@ -2900,8 +2900,23 @@ async fn cancelling_voice_preserves_accepted_history_and_effects_for_the_next_tu
         .unwrap();
     assert_eq!(preview.accepted_request(), request.id());
     assert_eq!(preview.accepted_message(), event_id);
+    let expanded =
+        conversation
+            .clone()
+            .reply_text_when_ready(before.selection, event_id, request.id(), false);
+    tokio::pin!(expanded);
+    assert!(
+        timeout(Duration::from_millis(50), &mut expanded)
+            .await
+            .is_err()
+    );
     assert_eq!(request.cancel(), CancelResult::Requested);
     let response = interrupted_voice(&request, CancelReason::User, event_id).await;
+    let raw = timeout(Duration::from_secs(5), expanded)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw.contains("attitude_change") && raw.contains("accepted reply"));
     assert_eq!(response.text.as_ref(), "accepted reply");
     assert_eq!(response.effects.len(), 3);
     assert!(release.is_closed());
