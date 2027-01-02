@@ -1218,11 +1218,11 @@ mod tests {
     #[test]
     fn real_child_readiness_requires_exact_pid_creation_and_nonce() {
         for (mode, timeout, expected) in [
-            ("valid", Duration::from_millis(700), "success"),
-            ("partial", Duration::from_secs(2), "success"),
-            ("mismatch", Duration::from_millis(700), "not-ready"),
+            ("valid", READY_WAIT, "success"),
+            ("partial", READY_WAIT, "success"),
+            ("mismatch", READY_WAIT, "not-ready"),
             ("none", Duration::from_millis(250), "timeout"),
-            ("exit", Duration::from_millis(700), "not-ready"),
+            ("exit", READY_WAIT, "not-ready"),
         ] {
             let base = std::env::temp_dir().join(format!("neuromita-health-{}", Uuid::new_v4()));
             fs::create_dir_all(&base).unwrap();
@@ -1244,7 +1244,7 @@ mod tests {
             let identity = child_process_identity(child.id()).unwrap();
             let result = wait_for_readiness(&mut child, identity, &path, nonce, timeout);
             match expected {
-                "success" => assert!(result.is_ok(), "{result:?}"),
+                "success" => assert!(result.is_ok(), "{mode}: {result:?}"),
                 "not-ready" => assert!(matches!(result, Err(HandoffError::NotReady))),
                 "timeout" => assert!(matches!(result, Err(HandoffError::ReadinessTimeout))),
                 _ => unreachable!(),
