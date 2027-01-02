@@ -1,6 +1,6 @@
 use super::super::{
     components::{button, header},
-    log_state::{self, Order, Scope},
+    log_state::{self, Column, Order, Scope},
     resource_state::LogsIntent,
     settings_kit as sk,
     state::{Page, State},
@@ -8,6 +8,217 @@ use super::super::{
 };
 use neuromita::localization::i18n;
 use rune::{El, TextStyle, col, row};
+
+fn cell(column: Column, content: El) -> El {
+    let slot = col().min_w(0.0).px(5.0).child(content);
+    match column {
+        Column::Time => slot.w(150.0),
+        Column::Level => slot.w(102.0),
+        Column::System => slot.w(0.0).grow(1.25),
+        Column::Provider => slot.w(0.0).grow(1.05),
+        Column::Model => slot.w(0.0).grow(1.55),
+        Column::Event => slot.w(0.0).grow(2.6),
+    }
+}
+
+fn columns(s: &State, u: &super::super::resource_state::LogsRead<'_>, layer: &mut Vec<El>) -> El {
+    let binding = u.binding;
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .fill(c(CONTROL))
+        .py(5.0)
+        .px(6.0);
+    let mut filters = row()
+        .w_full()
+        .items_center()
+        .px(6.0)
+        .py(6.0)
+        .fill(c(PANEL_DARK));
+    for column in Column::ALL {
+        let title = s.t(match column {
+            Column::Time => i18n("rune.logs.col.time", "Дата и время"),
+            Column::Level => i18n("rune.logs.col.level", "Уровень"),
+            Column::System => i18n("rune.logs.col.system", "Подсистема"),
+            Column::Provider => i18n("rune.logs.col.provider", "Провайдер"),
+            Column::Model => i18n("rune.logs.col.model", "Модель"),
+            Column::Event => i18n("rune.logs.col.event", "Событие"),
+        });
+        let active = u.sort.filter(|(key, _)| *key == column);
+        let mut visual = row()
+            .key(format!("logs-sort-{column:?}"))
+            .w_full()
+            .h(28.0)
+            .items_center()
+            .gap(4.0)
+            .radius(4.0)
+            .hover_fill(c(ACCENT_SOFT))
+            .child(
+                label(
+                    &title,
+                    12.0,
+                    650.0,
+                    if active.is_some() { TEXT } else { MUTED },
+                )
+                .truncate()
+                .help(title.clone()),
+            );
+        if let Some((_, desc)) = active {
+            visual = visual.child(sk::glyph(
+                if desc { '\u{f063}' } else { '\u{f062}' },
+                10.0,
+                TEXT,
+            ));
+        }
+        let sort = rune_kit::headless::Button::new(visual)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.logs_intent(binding, LogsIntent::Sort(column), tx)
+            })
+            .build();
+        header = header.child(cell(column, sort));
+        if column == Column::Level {
+            const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+            let key = "logs-filter-Level";
+            let current = u.filters[column as usize].text.as_str();
+            let all = s.t(i18n("rune.logs.level_all", "Все"));
+            let caption = if current.is_empty() {
+                all.clone()
+            } else {
+                current.to_owned()
+            };
+            let options = std::iter::once(rune_kit::headless::SelectOption::new("all", all))
+                .chain(LEVELS.map(|v| rune_kit::headless::SelectOption::new(v, v)));
+            let open = u.level_open;
+            let select = sk::form_select(
+                key,
+                sk::field_trigger(s, key, caption.clone(), None)
+                    .h(30.0)
+                    .px(7.0),
+                title,
+                Some(if current.is_empty() { "all" } else { current }),
+                options,
+                true,
+                145.0,
+            )
+            .current_label(Some(caption))
+            .open(open)
+            .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                s.logs_intent(binding, LogsIntent::LevelMenu(!open), tx)
+            })
+            .on_close_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                s.logs_intent(binding, LogsIntent::LevelMenu(false), tx)
+            })
+            .on_choose(move |s: &mut State, value, tx| {
+                if let Some(level) = LEVELS.into_iter().find(|level| *level == value) {
+                    s.logs_intent(binding, LogsIntent::Level(level), tx);
+                } else if value == "all" {
+                    s.logs_intent(binding, LogsIntent::Level(""), tx);
+                }
+            });
+            filters = filters.child(cell(column, select.build(layer)));
+            continue;
+        }
+        let input = rune_kit::TextInput::new(&u.filters[column as usize])
+            .label(title)
+            .placeholder(s.t(i18n("rune.logs.col.filter", "Отбор")))
+            .width(None)
+            .height(30.0)
+            .text_style(TextStyle::new(12.0, 400.0))
+            .on_edit_opt(move |s: &mut State| s.log_filter_at(binding, column))
+            .on_change(move |s: &mut State, tx: &mut rune::Tx| {
+                s.logs_intent(binding, LogsIntent::Search, tx)
+            })
+            .build(&sk::form_kit())
+            .key(format!("logs-filter-{column:?}"));
+        filters = filters.child(cell(column, input));
+    }
+    col()
+        .key("logs-columns")
+        .w_full()
+        .child(header)
+        .child(filters)
+}
+
+fn table_row(s: &State, index: usize) -> El {
+    let Some(entry) = s.log_row(index) else {
+        return rune::el();
+    };
+    let mut line = row()
+        .w_full()
+        .items_center()
+        .min_h(38.0)
+        .py(7.0)
+        .px(6.0)
+        .fill(c(if index.is_multiple_of(2) {
+            PANEL
+        } else {
+            PANEL_DARK
+        }))
+        .hover_fill(c(CONTROL));
+    for column in Column::ALL {
+        let value = entry.cell(column);
+        let view = match column {
+            _ if value.is_empty() => label("—", 12.0, 400.0, SUBTLE),
+            Column::Level => {
+                let color = match value {
+                    "ERROR" => DANGER,
+                    "WARN" => "#FFC66B",
+                    "INFO" => SUCCESS,
+                    _ => MUTED,
+                };
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(rune::el().size(6.0, 6.0).radius(3.0).fill(c(color)))
+                    .child(label(value, 11.5, 700.0, color))
+            }
+            Column::Event => label(value, 13.0, 450.0, TEXT).wrap().selectable(true),
+            _ => label(
+                value,
+                12.0,
+                450.0,
+                if column == Column::Time { MUTED } else { TEXT },
+            )
+            .truncate()
+            .help(value.to_owned()),
+        };
+        line = line.child(cell(column, view));
+    }
+    line
+}
+
+fn journal(s: &State, u: &super::super::resource_state::LogsRead<'_>) -> El {
+    let tail = s.logs_document().line(u.shown - 1).map(|l| l.seq());
+    let list = col()
+        .w_full()
+        .key("logs-rows")
+        .virtual_rows(
+            u.shown,
+            38.0,
+            |s: &State, i| {
+                let seq = s.logs_document().line(i).map_or(i as u64, |l| l.seq());
+                format!("l-{seq}").into()
+            },
+            table_row,
+        )
+        .virtual_rows_version((u.document_epoch, u.revision, u.shown, tail));
+    col()
+        .key(format!("logs-document-{}-{}", u.document_epoch, u.revision))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            col()
+                .key("scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: u.order == Order::Chronological && u.sort.is_none(),
+                })
+                .child(list),
+        )
+}
 
 fn background(s: &State, binding: super::super::resource_state::LogsBinding) -> Option<El> {
     use super::super::state::activity::Activity;
@@ -107,6 +318,9 @@ pub fn view(s: &State) -> El {
             button(
                 "logs-order",
                 s.t(match u.order {
+                    _ if !u.technical && u.sort.is_some() => {
+                        i18n("rune.logs.sort_column", "По колонке")
+                    }
                     Order::Chronological => i18n("rune.logs.sort_oldest", "Сначала старые"),
                     Order::Newest => i18n("rune.logs.sort_newest", "Сначала новые"),
                     Order::IssuesFirst => i18n("rune.logs.sort_issues", "Сначала ошибки"),
@@ -218,6 +432,8 @@ pub fn view(s: &State) -> El {
                 "В журнале пока нет записей.",
             ))
         })
+    } else if !u.technical {
+        journal(s, &u)
     } else {
         let k = kit();
         rune_kit::LogView::new(State::logs_document)
@@ -236,7 +452,8 @@ pub fn view(s: &State) -> El {
                 format!("logs-document-{}-{}", u.document_epoch, u.revision)
             })
     };
-    col()
+    let mut layer = Vec::new();
+    let page = col()
         .key("page-logs")
         .w_full()
         .h_full()
@@ -338,7 +555,9 @@ pub fn view(s: &State) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .padding(14.0)
+                .padding(if u.technical { 14.0 } else { 5.0 })
+                .children((!u.technical).then(|| columns(s, &u, &mut layer)))
                 .child(message),
-        )
+        );
+    rune_kit::root(page, layer)
 }

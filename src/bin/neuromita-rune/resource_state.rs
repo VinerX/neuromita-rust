@@ -83,6 +83,9 @@ pub(super) struct LogsBinding {
 }
 
 pub(super) enum LogsIntent {
+    LevelMenu(bool),
+    Level(&'static str),
+    Sort(super::log_state::Column),
     InspectHttp(super::log_state::HttpFailure),
     Toggle,
     ToggleIssues,
@@ -98,6 +101,7 @@ pub(super) enum LogsIntent {
 }
 
 pub(super) struct LogsRead<'a> {
+    pub level_open: bool,
     pub binding: LogsBinding,
     pub failure: Option<super::log_state::HttpFailure>,
     pub path: Option<&'a Path>,
@@ -109,6 +113,8 @@ pub(super) struct LogsRead<'a> {
     pub technical: bool,
     pub issues_only: bool,
     pub search: &'a rune::TextEdit,
+    pub filters: &'a [rune::TextEdit],
+    pub sort: Option<(super::log_state::Column, bool)>,
     pub scope: super::log_state::Scope,
     pub order: super::log_state::Order,
     pub filtered: bool,
@@ -190,6 +196,7 @@ impl State {
         let mount = self.mount_lease(super::shell_route::Mount::Page(Page::Logs))?;
         let log = self.log_ui.model();
         Some(LogsRead {
+            level_open: self.log_ui.level_menu == Some(mount),
             failure: self.log_ui.last_failure(),
             binding: LogsBinding {
                 mount,
@@ -204,6 +211,8 @@ impl State {
             technical: self.log_ui.technical(),
             issues_only: self.log_ui.issues_only(),
             search: &self.log_ui.search,
+            filters: &self.log_ui.filters,
+            sort: self.log_ui.sort(),
             scope: self.log_ui.scope(),
             order: self.log_ui.order(),
             filtered: self.log_ui.filtered(),
@@ -216,6 +225,21 @@ impl State {
 
     pub(super) fn logs_document(&self) -> &rune_kit::AnsiLog {
         self.log_ui.document()
+    }
+
+    pub(super) fn log_row(&self, index: usize) -> Option<&super::log_state::Row> {
+        self.log_ui.rows.get(index)
+    }
+
+    pub(super) fn log_filter_at(
+        &mut self,
+        binding: LogsBinding,
+        column: super::log_state::Column,
+    ) -> Option<&mut rune::TextEdit> {
+        (self.admits_mount(binding.mount)
+            && self.log_ui.model().source_epoch() == binding.source
+            && !self.log_ui.technical())
+        .then_some(&mut self.log_ui.filters[column as usize])
     }
 
     pub(super) fn log_search_at(&mut self, binding: LogsBinding) -> Option<&mut rune::TextEdit> {
@@ -235,6 +259,8 @@ impl State {
             return;
         }
         match intent {
+            LogsIntent::LevelMenu(open) => self.log_ui.level_menu = open.then_some(binding.mount),
+            LogsIntent::Level(level) => self.log_ui.set_level(level),
             LogsIntent::Refresh => {
                 if !self.refresh_resource(Page::Logs) {
                     tx.live_only();
@@ -244,6 +270,7 @@ impl State {
             LogsIntent::ToggleIssues => self.log_ui.toggle_issues(),
             LogsIntent::Scope => self.log_ui.cycle_scope(),
             LogsIntent::Order => self.log_ui.cycle_order(),
+            LogsIntent::Sort(column) => self.log_ui.sort_column(column),
             LogsIntent::Search => self.log_ui.set_query(),
             LogsIntent::ResetQuery => self.log_ui.reset_query(),
             LogsIntent::Copy => {

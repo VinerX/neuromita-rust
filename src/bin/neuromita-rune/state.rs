@@ -14005,6 +14005,34 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.find("logs-copy").is_some());
         let mut shots = Screenshots::new();
         shots.capture(&mut rt, "logs-live-tail");
+        tap(&mut rt, "logs-sort-Model");
+        tap(&mut rt, "logs-sort-Model");
+        assert!(
+            rt.state
+                .log_ui
+                .copy_text()
+                .starts_with("WARN  28.12.2026 22:40:00")
+        );
+        tap(&mut rt, "logs-filter-Level-trigger");
+        shots.capture(&mut rt, "logs-level-menu");
+        tap(&mut rt, "logs-filter-Level-option-WARN");
+        tap(&mut rt, "logs-filter-Provider");
+        for ch in "open".chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.log_ui.copy_text().lines().count(), 1);
+        assert!(rt.state.log_ui.copy_text().contains("503"));
+        shots.capture(&mut rt, "logs-column-filters");
+        tap(&mut rt, "logs-filter-Level-trigger");
+        tap(&mut rt, "logs-filter-Level-option-all");
+        assert_eq!(rt.state.log_ui.copy_text().lines().count(), 2);
+        tap(&mut rt, "logs-reset");
         tap(&mut rt, "logs-order");
         assert!(
             rt.state
@@ -14030,6 +14058,17 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.log_ui.copy_text().contains("http_status=200"));
         tap(&mut rt, "logs-issues");
         assert_eq!(rt.state.log_ui.copy_text().lines().count(), 5);
+        tap(&mut rt, "logs-toggle");
+        rt.update_if(|s,_|s.log_ui.observe(Ok(super::super::log_reader::LogDelta::fixture(false,concat!(
+            "2026-12-28T19:41:00Z INFO neuromita::diagnostics: lifecycle boundary stage=gui_start outcome=started\n",
+            "2026-12-28T19:41:01Z INFO neuromita::diagnostics::desktop: first conversation snapshot ready\n",
+            "2026-12-28T19:41:02Z INFO neuromita::diagnostics::capture: ASR restart requested\n",
+            "2026-12-28T19:41:03Z INFO neuromita::diagnostics::worker: RVC session initialized"
+        )))));
+        shots.capture(&mut rt, "logs-mixed");
+        tap(&mut rt, "logs-scope");
+        tap(&mut rt, "logs-scope");
+        assert_eq!(rt.state.log_ui.copy_text().lines().count(), 4);
         tap(&mut rt, "logs-sandbox-debug");
         assert_eq!(rt.state.page, Page::Sandbox);
         assert_eq!(rt.state.sandbox_ui.inspector_tab(), InspectorTab::Debug);

@@ -96,16 +96,56 @@ pub(crate) enum Order {
     IssuesFirst,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Column {
+    Time,
+    Level,
+    System,
+    Provider,
+    Model,
+    Event,
+}
+
+impl Column {
+    pub const ALL: [Self; 6] = [
+        Self::Time,
+        Self::Level,
+        Self::System,
+        Self::Provider,
+        Self::Model,
+        Self::Event,
+    ];
+}
+
+#[derive(Default)]
+pub(crate) struct Row {
+    pub cells: [String; Column::ALL.len()],
+    pub timestamp: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub display: String,
+}
+
+impl Row {
+    pub fn cell(&self, column: Column) -> &str {
+        &self.cells[column as usize]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Query {
     pub(super) scope: Scope,
     pub(super) order: Order,
     pub(super) needle: String,
+    pub(super) filters: [String; Column::ALL.len()],
+    pub(super) sort: Option<(Column, bool)>,
 }
 
 impl Query {
     pub(super) fn active(&self) -> bool {
-        !self.needle.is_empty() || self.scope != Scope::All || self.order != Order::Chronological
+        !self.needle.is_empty()
+            || self.scope != Scope::All
+            || self.order != Order::Chronological
+            || self.sort.is_some()
+            || self.filters.iter().any(|f| !f.is_empty())
     }
 
     pub(super) fn cycle_scope(&mut self) {
@@ -117,6 +157,7 @@ impl Query {
     }
 
     pub(super) fn cycle_order(&mut self) {
+        self.sort = None;
         self.order = match self.order {
             Order::Chronological => Order::Newest,
             Order::Newest => Order::IssuesFirst,
@@ -124,7 +165,7 @@ impl Query {
         };
     }
 
-    fn visible(&self, format: &Format, line: &str) -> Option<String> {
+    fn visible(&self, format: &Format, line: &str) -> Option<Row> {
         if format.issues_only && !is_issue(line) {
             return None;
         }
@@ -144,10 +185,23 @@ impl Query {
                 return None;
             }
         }
-        let display = format.line(line);
+        let row = format.row(line);
+        if !format.technical
+            && self
+                .filters
+                .iter()
+                .zip(&row.cells)
+                .any(|(needle, cell)| !needle.is_empty() && !cell.to_lowercase().contains(needle))
+        {
+            return None;
+        }
         // Search only the allowlisted text visible on screen.
         if !self.needle.is_empty() {
-            let folded = display.to_lowercase();
+            let folded = if format.technical {
+                row.display.to_lowercase()
+            } else {
+                row.cells.join(" ").to_lowercase()
+            };
             if !self
                 .needle
                 .split_whitespace()
@@ -156,7 +210,7 @@ impl Query {
                 return None;
             }
         }
-        Some(display)
+        Some(row)
     }
 
     pub(super) fn last_failure<'a>(
@@ -178,15 +232,38 @@ impl Query {
         format: &Format,
         lines: impl Iterator<Item = &'a str>,
     ) -> Vec<String> {
+        self.rows(format, lines)
+            .into_iter()
+            .map(|row| row.display)
+            .collect()
+    }
+
+    pub(super) fn rows<'a>(
+        &self,
+        format: &Format,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> Vec<Row> {
         let mut visible: Vec<_> = lines
             .filter_map(|line| self.visible(format, line))
             .collect();
+        if !format.technical
+            && let Some((column, descending)) = self.sort
+        {
+            visible.sort_by(|a, b| {
+                let order = match column {
+                    Column::Time => a.timestamp.cmp(&b.timestamp),
+                    _ => a.cell(column).cmp(b.cell(column)),
+                };
+                if descending { order.reverse() } else { order }
+            });
+            return visible;
+        }
         match self.order {
             Order::Chronological => {}
             Order::Newest => visible.reverse(),
             Order::IssuesFirst => {
                 visible.reverse();
-                visible.sort_by_key(|row| match super::level_and_time(row).0 {
+                visible.sort_by_key(|row| match row.cell(Column::Level) {
                     "ERROR" => 0,
                     "WARN" => 1,
                     _ => 2,

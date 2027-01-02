@@ -20,7 +20,7 @@ use neuromita::{
     diagnostics::attempt::ResultKind, generation_contract::ProviderFailureDetail,
     localization::i18n,
 };
-pub(super) use query::{HttpFailure, Order, Scope};
+pub(super) use query::{Column, HttpFailure, Order, Row, Scope};
 
 #[derive(Default)]
 struct Format {
@@ -30,6 +30,7 @@ struct Format {
     labels: Labels,
 }
 struct Labels {
+    events: Vec<(&'static str, &'static str, String)>,
     number: String,
     success: String,
     busy: String,
@@ -83,6 +84,134 @@ impl Labels {
     fn new(t: impl Fn(neuromita::localization::LocalizedText) -> String) -> Self {
         use ProviderFailureDetail::*;
         Self {
+            events: vec![
+                (
+                    "desktop",
+                    "desktop runtime thread started",
+                    t(i18n("rune.logs.event.runtime_start", "Интерфейс запущен")),
+                ),
+                (
+                    "desktop",
+                    "desktop runtime thread finished",
+                    t(i18n(
+                        "rune.logs.event.runtime_end",
+                        "Работа интерфейса завершена",
+                    )),
+                ),
+                (
+                    "desktop",
+                    "first conversation snapshot ready",
+                    t(i18n(
+                        "rune.logs.event.history_ready",
+                        "История диалога загружена",
+                    )),
+                ),
+                (
+                    "desktop",
+                    "desktop operation reported a failure",
+                    t(i18n(
+                        "rune.logs.event.operation_failed",
+                        "Ошибка операции в приложении",
+                    )),
+                ),
+                (
+                    "capture",
+                    "ASR restart requested",
+                    t(i18n(
+                        "rune.logs.event.asr_restart",
+                        "Запрошен перезапуск распознавания речи",
+                    )),
+                ),
+                (
+                    "capture",
+                    "ASR restart could not be scheduled",
+                    t(i18n(
+                        "rune.logs.event.asr_failed",
+                        "Не удалось перезапустить распознавание речи",
+                    )),
+                ),
+                (
+                    "worker",
+                    "RVC session initialized",
+                    t(i18n(
+                        "rune.logs.event.rvc_ready",
+                        "Голосовой модуль RVC готов",
+                    )),
+                ),
+                (
+                    "context_preparation",
+                    "character context preparation invalidated",
+                    t(i18n(
+                        "rune.logs.event.context_changed",
+                        "Контекст изменился во время подготовки",
+                    )),
+                ),
+                (
+                    "acceptance",
+                    "response rejected after context changed",
+                    t(i18n(
+                        "rune.logs.event.stale",
+                        "Ответ отклонён после изменения контекста",
+                    )),
+                ),
+                (
+                    "acceptance",
+                    "discarded forbidden relationship fields under mind control",
+                    t(i18n(
+                        "rune.logs.event.relationships",
+                        "Изменения отношений отфильтрованы",
+                    )),
+                ),
+                (
+                    "retrieval",
+                    "private history reranked",
+                    t(i18n(
+                        "rune.logs.event.reranked",
+                        "Результаты поиска по личной истории пересортированы",
+                    )),
+                ),
+                (
+                    "system",
+                    "process panic",
+                    t(i18n("rune.logs.event.panic", "Критический сбой приложения")),
+                ),
+                (
+                    "system",
+                    "lifecycle boundary stage=gui_start",
+                    t(i18n("rune.logs.event.gui_start", "Запуск приложения")),
+                ),
+                (
+                    "system",
+                    "lifecycle boundary stage=gui_finish",
+                    t(i18n("rune.logs.event.gui_finish", "Завершение приложения")),
+                ),
+                (
+                    "system",
+                    "lifecycle boundary stage=cli_start",
+                    t(i18n(
+                        "rune.logs.event.cli_start",
+                        "Запуск консольной команды",
+                    )),
+                ),
+                (
+                    "system",
+                    "lifecycle boundary stage=cli_finish",
+                    t(i18n(
+                        "rune.logs.event.cli_finish",
+                        "Завершение консольной команды",
+                    )),
+                ),
+                (
+                    "startup",
+                    "slow application startup phase",
+                    t(i18n("rune.logs.event.slow_start", "Долгий этап запуска")),
+                ),
+                (
+                    "provider",
+                    "provider retry scheduled",
+                    t(i18n("rune.logs.event.retry", "Запланирован повтор запроса")),
+                ),
+            ],
             number: t(i18n("rune.logs.number", "Попытка")),
             success: t(i18n("rune.logs.success", "Ответ получен")),
             busy: t(i18n(
@@ -362,8 +491,21 @@ fn level_and_time(line: &str) -> (&str, Option<chrono::DateTime<chrono::FixedOff
 }
 
 impl Format {
+    #[cfg(test)]
     fn line(&self, line: &str) -> String {
+        self.row(line).display
+    }
+
+    fn row(&self, line: &str) -> Row {
+        let mut row = Row::default();
+        row.display = self.render(line, &mut row);
+        row
+    }
+
+    fn render(&self, line: &str, row: &mut Row) -> String {
         let (level, timestamp) = level_and_time(line);
+        row.timestamp = timestamp;
+        row.cells[Column::Level as usize] = level.into();
         let prefix = match timestamp {
             None => level.to_owned(),
             Some(time) if self.technical => format!("{} {level}", time.to_rfc3339()),
@@ -376,6 +518,9 @@ impl Format {
             },
         };
         let labels = &self.labels;
+        if !self.technical && timestamp.is_some() {
+            row.cells[Column::Time as usize] = prefix[level.len()..].trim().to_owned();
+        }
         if target(line) == Some("attempt")
             && let Some((event, request)) = query::attempt(line)
         {
@@ -424,10 +569,15 @@ impl Format {
             let detail = detail
                 .map(|(_, _, reason)| format!(" · {reason}"))
                 .unwrap_or_default();
-            return format!(
-                "{prefix} {} · {} · {} {} · {reason}{detail}{retry}",
-                event.provider, event.model, labels.number, event.number
+            let summary = format!(
+                "{} {} · {reason}{detail}{retry}",
+                labels.number, event.number
             );
+            row.cells[Column::System as usize] = labels.generation.clone();
+            row.cells[Column::Provider as usize] = event.provider.to_string();
+            row.cells[Column::Model as usize] = event.model.to_string();
+            row.cells[Column::Event as usize] = summary.clone();
+            return format!("{prefix} {} · {} · {summary}", event.provider, event.model);
         }
         let (name, title) = match target(line) {
             Some("provider") => ("provider", labels.provider.clone()),
@@ -586,6 +736,15 @@ impl Format {
             output
         } else {
             let mut output = format!("{prefix} · {title}");
+            let start = output.len();
+            row.cells[Column::System as usize] = title;
+            if let Some((_, _, caption)) = labels
+                .events
+                .iter()
+                .find(|(source, event, _)| *source == name && line.contains(event))
+            {
+                output.push_str(&format!(" · {caption}"));
+            }
             if let Some((_, phase)) = phase {
                 output.push_str(&format!(" · {phase}"));
             }
@@ -644,30 +803,50 @@ impl Format {
                     output.push_str(&format!(" · {} {delay} {}", labels.retry, labels.ms));
                 }
             }
+            row.cells[Column::Event as usize] =
+                output[start..].trim_start_matches(" · ").to_owned();
             output
         }
     }
-    fn project(&self, document: &mut LogDocument, change: Projection<'_>) {
+    fn project(
+        &self,
+        document: &mut LogDocument,
+        rows: &mut std::collections::VecDeque<Row>,
+        change: Projection<'_>,
+    ) {
         match change {
-            Projection::Reset => document.reset(),
+            Projection::Reset => {
+                document.reset();
+                rows.clear();
+            }
             Projection::Append { line, issues, .. } if self.issues_only && !is_issue(line) => {
                 document.retain_last(issues);
+                rows.drain(..rows.len().saturating_sub(issues));
             }
             Projection::Append {
                 line,
                 retained,
                 issues,
-            } => document.apply(Projection::Append {
-                line: &self.line(line),
-                retained: if self.issues_only { issues } else { retained },
-                issues,
-            }),
+            } => {
+                let retained = if self.issues_only { issues } else { retained };
+                let row = self.row(line);
+                document.apply(Projection::Append {
+                    line: &row.display,
+                    retained,
+                    issues,
+                });
+                rows.push_back(row);
+                rows.drain(..rows.len().saturating_sub(retained));
+            }
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct LogUi {
+    pub(super) level_menu: Option<super::shell_route::MountLease>,
+    pub(super) rows: std::collections::VecDeque<Row>,
+    pub(super) filters: [rune::TextEdit; Column::ALL.len()],
     model: Logs,
     pub(super) search: rune::TextEdit,
     query: query::Query,
@@ -719,15 +898,38 @@ impl LogUi {
         self.query.active() || self.issues_only()
     }
     pub fn toggle_issues(&mut self) {
+        self.filters[Column::Level as usize].clear();
+        self.query.filters[Column::Level as usize].clear();
         self.format.issues_only = !self.format.issues_only;
+        self.rebuild();
+    }
+    pub(super) fn set_level(&mut self, value: &str) {
+        self.level_menu = None;
+        self.format.issues_only = false;
+        self.filters[Column::Level as usize].text = value.into();
+        self.query.filters[Column::Level as usize] = value.to_lowercase();
         self.rebuild();
     }
     pub(super) fn set_query(&mut self) {
         let needle = self.search.text.trim().to_lowercase();
-        if needle != self.query.needle {
+        let filters = std::array::from_fn(|i| self.filters[i].text.trim().to_lowercase());
+        if needle != self.query.needle || filters != self.query.filters {
+            self.query.filters = filters;
             self.query.needle = needle;
             self.rebuild();
         }
+    }
+    pub(super) fn sort(&self) -> Option<(Column, bool)> {
+        self.query.sort
+    }
+    pub(super) fn sort_column(&mut self, column: Column) {
+        self.query.sort = match self.query.sort {
+            Some((c, true)) if c == column => None,
+            Some((c, false)) if c == column => Some((column, true)),
+            _ => Some((column, false)),
+        };
+        self.query.order = Order::Chronological;
+        self.rebuild();
     }
     pub(super) fn cycle_scope(&mut self) {
         self.query.cycle_scope();
@@ -738,7 +940,11 @@ impl LogUi {
         self.rebuild();
     }
     pub(super) fn reset_query(&mut self) {
+        self.level_menu = None;
         self.search.clear();
+        for field in &mut self.filters {
+            field.clear();
+        }
         self.format.issues_only = false;
         self.query = query::Query::default();
         self.rebuild();
@@ -747,6 +953,7 @@ impl LogUi {
         self.revision
     }
     pub fn toggle(&mut self) {
+        self.level_menu = None;
         self.format.technical = !self.format.technical;
         self.rebuild();
     }
@@ -756,14 +963,10 @@ impl LogUi {
     }
     fn refresh_projection(&mut self) {
         self.document.reset();
-        for (index, line) in self
-            .query
-            .project(&self.format, self.model.lines())
-            .into_iter()
-            .enumerate()
-        {
+        self.rows = self.query.rows(&self.format, self.model.lines()).into();
+        for (index, row) in self.rows.iter().enumerate() {
             self.document.apply(Projection::Append {
-                line: &line,
+                line: &row.display,
                 retained: index + 1,
                 issues: self.model.issues(),
             });
@@ -840,8 +1043,9 @@ impl LogUi {
             return changed;
         }
         let document = &mut self.document;
-        self.model
-            .observe(result, |change| self.format.project(document, change))
+        self.model.observe(result, |change| {
+            self.format.project(document, &mut self.rows, change)
+        })
     }
 }
 
@@ -1204,6 +1408,36 @@ mod tests {
             ui.query.needle.clear();
             ui.toggle();
         }
+    }
+
+    #[test]
+    fn table_handles_non_request_events_and_filters_incoming_lines() {
+        let mut ui = LogUi::default();
+        let lines = concat!(
+            "2027-01-02T10:00:00Z INFO neuromita::diagnostics: src/diagnostics.rs:84: lifecycle boundary stage=gui_start outcome=started\n",
+            "2027-01-02T10:00:01Z INFO neuromita::diagnostics::desktop: first conversation snapshot ready phases=private\n",
+            "2027-01-02T10:00:02Z INFO neuromita::diagnostics::worker: RVC session initialized session_id=private\n",
+            "2027-01-02T10:00:03Z INFO neuromita::diagnostics::capture: ASR restart requested"
+        );
+        ui.observe(Ok(LogDelta::fixture(true, lines)));
+        assert_eq!(ui.rows.len(), 4);
+        assert!(ui.rows.iter().all(|r| !r.cell(Column::Event).is_empty()
+            && r.cell(Column::Model).is_empty()
+            && r.cell(Column::Provider).is_empty()));
+        assert!(!ui.copy_text().contains("private"));
+        ui.filters[Column::System as usize].text = "прилож".into();
+        ui.set_query();
+        assert_eq!(ui.rows.len(), 1);
+        ui.observe(Ok(LogDelta::fixture(
+            false,
+            "WARN neuromita::diagnostics::desktop: desktop operation reported a failure",
+        )));
+        assert_eq!(ui.rows.len(), 2);
+        ui.filters[Column::Event as usize].text = "private".into();
+        ui.set_query();
+        assert!(ui.is_empty() && ui.copy_text().is_empty());
+        ui.reset_query();
+        assert_eq!(ui.rows.len(), 5);
     }
 
     #[test]
